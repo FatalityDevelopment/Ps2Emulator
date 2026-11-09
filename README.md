@@ -9,8 +9,8 @@ A PlayStation 2 emulator written in Rust.
 | EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
 | Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
-| DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP |
-| GS | Privileged registers (CSR/IMR/display), vsync interrupt; no rendering yet |
+| DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP; GIF (channel 2, normal + chain) |
+| GS | Privileged registers (CSR/IMR/display), vsync interrupt; general registers, 4 MiB swizzled VRAM, host→local and local→local transfers, SIGNAL/FINISH/LABEL; no rendering yet |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
@@ -19,7 +19,8 @@ A PlayStation 2 emulator written in Rust.
 | CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VU, GIF/rasterizer | Not started |
+| GIF | PATH3 (DMA and FIFO): PACKED/REGLIST/IMAGE unpacking, GIF registers; PATH1/2 need VU1/VIF |
+| VU, rasterizer | Not started |
 
 ## Building
 
