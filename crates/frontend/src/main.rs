@@ -112,6 +112,15 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
         }
     }
 
+    let dmac = &system.bus.dmac;
+    let started: Vec<_> = (0..dmac.starts.len())
+        .filter(|&n| dmac.starts[n] > 0)
+        .map(|n| format!("{} x{}", ps2_system::dmac::CHANNEL_NAMES[n], dmac.starts[n]))
+        .collect();
+    if !started.is_empty() {
+        println!("DMA started (transfers not emulated yet): {}", started.join(", "));
+    }
+
     let mips = executed as f64 / seconds.max(f64::EPSILON) / 1e6;
     println!(
         "executed {executed} instructions in {seconds:.3}s ({mips:.1} MIPS), pc = {:#010x}",
