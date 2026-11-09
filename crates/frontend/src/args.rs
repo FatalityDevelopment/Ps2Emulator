@@ -13,7 +13,8 @@ options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000)
   --trace N          print the last N executed instructions when execution stops
   --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
-  --disc <path>      ISO disc image to insert into the drive";
+  --disc <path>      ISO disc image to insert into the drive
+  --screenshot <path> write the displayed frame as a PPM image when execution stops";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -29,6 +30,7 @@ pub(crate) struct Args {
     pub(crate) trace: usize,
     pub(crate) memcard: Option<PathBuf>,
     pub(crate) disc: Option<PathBuf>,
+    pub(crate) screenshot: Option<PathBuf>,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -36,6 +38,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let name = args.next().ok_or("missing command")?;
     let mut positional = Vec::new();
     let (mut steps, mut trace, mut bios, mut memcard, mut disc) = (None, 0, None, None, None);
+    let mut screenshot = None;
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -45,6 +48,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--bios" => bios = Some(PathBuf::from(value("--bios")?)),
             "--memcard" => memcard = Some(PathBuf::from(value("--memcard")?)),
             "--disc" => disc = Some(PathBuf::from(value("--disc")?)),
+            "--screenshot" => screenshot = Some(PathBuf::from(value("--screenshot")?)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -57,7 +61,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         "bench" => (Command::Bench, 200_000_000),
         other => return Err(format!("unknown command `{other}`")),
     };
-    Ok(Args { command, steps: steps.unwrap_or(default_steps), trace, memcard, disc })
+    let steps = steps.unwrap_or(default_steps);
+    Ok(Args { command, steps, trace, memcard, disc, screenshot })
 }
 
 fn number(text: &str) -> Result<u64, String> {
@@ -83,6 +88,7 @@ mod tests {
                 trace: 5,
                 memcard: None,
                 disc: None,
+                screenshot: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);

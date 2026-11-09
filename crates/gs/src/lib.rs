@@ -1,9 +1,24 @@
 //! Graphics Synthesizer (GS).
 //!
-//! Currently models the privileged register file mapped at `0x1200_0000`
-//! (display configuration, `CSR`, `IMR`) and the vertical sync behaviour the
-//! BIOS and games synchronise on. Rendering (GIF packets, the rasterizer)
-//! is not implemented yet.
+//! - Privileged registers at `0x1200_0000` (display configuration, `CSR`,
+//!   `IMR`) and the vsync behaviour software synchronises on.
+//! - GIF packets ([`Gs::write_gif`]) and general-purpose register writes
+//!   ([`Gs::write_register`]) driving a reference software rasterizer into
+//!   4 MiB of swizzled local memory (see [`draw`] for what is covered).
+//! - Host→local image transfers and display capture ([`Gs::frame`]).
+
+mod display;
+pub mod draw;
+mod gif;
+pub mod memory;
+mod transfer;
+
+pub use display::Frame;
+pub use memory::LocalMemory;
+pub use transfer::Transfers;
+
+use draw::DrawState;
+use gif::{Gif, GifOutput};
 
 /// Base physical address of the privileged registers.
 pub const GS_BASE: u32 = 0x1200_0000;
@@ -44,6 +59,8 @@ pub mod reg {
 
 /// `CSR` bits.
 mod csr {
+    pub(super) const SIGNAL: u64 = 1 << 0;
+    pub(super) const FINISH: u64 = 1 << 1;
     pub(super) const VSINT: u64 = 1 << 3;
     /// SIGNAL, FINISH, HSINT, VSINT, EDWINT: write 1 to clear.
     pub(super) const EVENTS: u64 = 0x1f;
@@ -53,8 +70,16 @@ mod csr {
     pub(super) const CONSTANT: u64 = (1 << 14) | (0x1b << 16) | (0x55 << 24);
 }
 
-/// `IMR` bit masking the vsync interrupt.
+/// `IMR` bits masking interrupts.
+const IMR_SIGMSK: u64 = 1 << 8;
+const IMR_FINISHMSK: u64 = 1 << 9;
 const IMR_VSMSK: u64 = 1 << 11;
+/// Display register indices (offset / 0x10).
+const PMODE_INDEX: usize = 0;
+const DISPFB1_INDEX: usize = 7;
+const DISPLAY1_INDEX: usize = 8;
+const DISPFB2_INDEX: usize = 9;
+const DISPLAY2_INDEX: usize = 10;
 const IMR_RESET: u64 = 0x7f00;
 const DISPLAY_REGISTERS: usize = (reg::BGCOLOR / 0x10) as usize + 1;
 
@@ -66,11 +91,36 @@ pub struct Gs {
     imr: u64,
     busdir: u64,
     siglblid: u64,
+    /// Drawing registers and rasterizer state.
+    pub draw: DrawState,
+    /// Host↔local transfers.
+    pub transfers: Transfers,
+    /// Local memory (frame/texture buffers).
+    pub memory: LocalMemory,
+    /// Registers stored but not interpreted yet (textures, tests, ...).
+    general: Box<[u64; 0x80]>,
+    gif: Gif,
+    gif_output: Vec<GifOutput>,
+    /// A SIGNAL/FINISH event wants the GS interrupt.
+    interrupt: bool,
 }
 
 impl Default for Gs {
     fn default() -> Self {
-        Self { display: [0; DISPLAY_REGISTERS], csr: 0, imr: IMR_RESET, busdir: 0, siglblid: 0 }
+        Self {
+            display: [0; DISPLAY_REGISTERS],
+            csr: 0,
+            imr: IMR_RESET,
+            busdir: 0,
+            siglblid: 0,
+            draw: DrawState::default(),
+            transfers: Transfers::default(),
+            memory: LocalMemory::default(),
+            general: Box::new([0; 0x80]),
+            gif: Gif::default(),
+            gif_output: Vec::with_capacity(32),
+            interrupt: false,
+        }
     }
 }
 
@@ -130,9 +180,79 @@ impl Gs {
         self.csr ^= csr::FIELD;
     }
 
+    /// Feeds one quadword of GIF data (PATH1/2/3).
+    pub fn write_gif(&mut self, qword: u128) {
+        let mut output = std::mem::take(&mut self.gif_output);
+        self.gif.write(qword, &mut output);
+        for item in output.drain(..) {
+            match item {
+                GifOutput::Register(register, value) => self.write_register(register, value),
+                GifOutput::Image(data) => {
+                    self.transfers.write(&data.to_le_bytes(), &mut self.memory);
+                }
+            }
+        }
+        self.gif_output = output;
+    }
+
+    /// Writes a general-purpose register (as A+D or REGLIST data would).
+    pub fn write_register(&mut self, register: u8, value: u64) {
+        use draw::reg;
+        if self.draw.write(register, value, &mut self.memory) {
+            return;
+        }
+        match register {
+            reg::BITBLTBUF => self.transfers.set_bitbltbuf(value),
+            reg::TRXPOS => self.transfers.set_trxpos(value),
+            reg::TRXREG => self.transfers.set_trxreg(value),
+            reg::TRXDIR => self.transfers.start(value, &mut self.memory),
+            reg::HWREG => self.transfers.write(&value.to_le_bytes(), &mut self.memory),
+            reg::SIGNAL => {
+                let mask = (value >> 32) as u32;
+                let id = (self.siglblid as u32 & !mask) | (value as u32 & mask);
+                self.siglblid = (self.siglblid & !0xffff_ffff) | u64::from(id);
+                self.raise(csr::SIGNAL, IMR_SIGMSK);
+            }
+            reg::FINISH => self.raise(csr::FINISH, IMR_FINISHMSK),
+            reg::LABEL => {
+                let mask = value >> 32;
+                let label = (self.siglblid >> 32 & !mask) | ((value & 0xffff_ffff) & mask);
+                self.siglblid = (self.siglblid & 0xffff_ffff) | (label << 32);
+            }
+            _ => self.general[usize::from(register & 0x7f)] = value,
+        }
+    }
+
+    /// Takes a pending SIGNAL/FINISH interrupt request.
+    pub fn take_interrupt(&mut self) -> bool {
+        std::mem::take(&mut self.interrupt)
+    }
+
+    /// The frame shown by the enabled read circuit (circuit 1 first).
+    pub fn frame(&self) -> Option<Frame> {
+        let pmode = self.display[PMODE_INDEX];
+        let (dispfb, display) = if pmode & 1 != 0 {
+            (DISPFB1_INDEX, DISPLAY1_INDEX)
+        } else if pmode & 2 != 0 {
+            (DISPFB2_INDEX, DISPLAY2_INDEX)
+        } else {
+            return None;
+        };
+        display::capture(&self.memory, self.display[dispfb], self.display[display])
+    }
+
+    fn raise(&mut self, event: u64, mask: u64) {
+        self.csr |= event;
+        if self.imr & mask == 0 {
+            self.interrupt = true;
+        }
+    }
+
     fn write_csr(&mut self, value: u64) {
         if value & csr::RESET != 0 {
-            *self = Self::default();
+            // Registers reset; local memory keeps its contents.
+            let memory = std::mem::take(&mut self.memory);
+            *self = Self { memory, ..Self::default() };
             return;
         }
         self.csr &= !(value & csr::EVENTS);
@@ -161,6 +281,75 @@ mod tests {
         let field = gs.read64(reg::CSR) & csr::FIELD;
         gs.vblank_end();
         assert_ne!(gs.read64(reg::CSR) & csr::FIELD, field);
+    }
+
+    #[test]
+    fn gif_packet_draws_a_sprite_that_the_display_shows() {
+        use crate::{draw::reg as gp, gif::tests::tag};
+        let mut gs = Gs::default();
+        // PMODE: circuit 1; DISPFB1 at 0, 640 px wide, CT32; DISPLAY1 640×448.
+        gs.write64(reg::PMODE, 1);
+        gs.write64(0x0070, 10 << 9);
+        gs.write64(0x0080, (639u64 << 32) | (447u64 << 44));
+
+        let ad = |register: u8, value: u64| u128::from(value) | (u128::from(register) << 64);
+        let setup = [
+            tag(4, false, None, 0, &[0xe]),
+            ad(gp::FRAME_1, 10 << 16),
+            ad(gp::SCISSOR_1, (639 << 16) | (447 << 48)),
+            ad(gp::PRMODECONT, 1),
+            ad(gp::FINISH, 0),
+        ];
+        let rgba = 0xffu128 | (0x80 << 32) | (0x40 << 64);
+        let xyz = |x: u128, y: u128| (x * 16) | ((y * 16) << 32);
+        let sprite = [tag(1, true, Some(6), 0, &[0x1, 0x5, 0x5]), rgba, xyz(2, 2), xyz(6, 4)];
+        gs.write64(reg::IMR, 0);
+        for qword in setup.into_iter().chain(sprite) {
+            gs.write_gif(qword);
+        }
+        assert!(gs.take_interrupt(), "FINISH raises the GS interrupt when unmasked");
+
+        let frame = gs.frame().unwrap();
+        assert_eq!((frame.width, frame.height), (640, 448));
+        let pixel = |x: usize, y: usize| &frame.rgba[(y * 640 + x) * 4..][..4];
+        assert_eq!(pixel(2, 2), [0xff, 0x80, 0x40, 0xff]);
+        assert_eq!(pixel(5, 3), [0xff, 0x80, 0x40, 0xff]);
+        assert_eq!(pixel(6, 3), [0, 0, 0, 0xff]);
+    }
+
+    #[test]
+    fn host_to_local_upload_then_display() {
+        use crate::draw::reg as gp;
+        let mut gs = Gs::default();
+        // Upload a 2×2 CT32 image at (10, 20) in a 64-wide buffer at block 0.
+        gs.write_register(gp::BITBLTBUF, 1 << 48);
+        gs.write_register(gp::TRXPOS, (10 << 32) | (20 << 48));
+        gs.write_register(gp::TRXREG, 2 | (2 << 32));
+        gs.write_register(gp::TRXDIR, 0);
+        gs.write_register(gp::HWREG, 0x2222_2222_1111_1111);
+        gs.write_register(gp::HWREG, 0x4444_4444_3333_3333);
+        assert_eq!(gs.memory.read_32(0, 1, 10, 20), 0x1111_1111);
+        assert_eq!(gs.memory.read_32(0, 1, 11, 20), 0x2222_2222);
+        assert_eq!(gs.memory.read_32(0, 1, 10, 21), 0x3333_3333);
+        assert_eq!(gs.memory.read_32(0, 1, 11, 21), 0x4444_4444);
+
+        // Local→local copy of that rectangle to (0, 0).
+        gs.write_register(gp::BITBLTBUF, 1 << 16 | 1 << 48);
+        gs.write_register(gp::TRXPOS, 10 | (20 << 16));
+        gs.write_register(gp::TRXDIR, 2);
+        assert_eq!(gs.memory.read_32(0, 1, 1, 1), 0x4444_4444);
+    }
+
+    #[test]
+    fn csr_reset_keeps_local_memory() {
+        let mut gs = Gs::default();
+        gs.write_register(draw::reg::BITBLTBUF, 1 << 48);
+        gs.write_register(draw::reg::TRXREG, 1 | (1 << 32));
+        gs.write_register(draw::reg::TRXDIR, 0);
+        gs.write_register(draw::reg::HWREG, 0xabcd);
+        gs.write64(reg::CSR, csr::RESET);
+        assert_eq!(gs.memory.read_32(0, 1, 0, 0), 0xabcd);
+        assert_eq!(gs.read64(reg::IMR), IMR_RESET);
     }
 
     #[test]

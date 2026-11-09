@@ -62,7 +62,11 @@ crates/
              `SystemBus` (EE physical memory map), `Memory<SIZE>`, BIOS/ROMDIR,
              `Scheduler`, EE timers, INTC, DMAC + SIF register files, MCH
              (RDRAM init handshake), ELF loader.
-  gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`.
+  gs/        ps2-gs: privileged registers, vsync/field, `VideoTiming`; GIF
+             parser (PACKED/REGLIST/IMAGE); 4 MiB local memory with PSMCT32
+             swizzle; reference rasterizer (points, lines, flat/Gouraud
+             triangles, strips, fans, sprites; XYOFFSET, scissor, FBMSK);
+             host→local and local→local transfers; display capture.
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
@@ -107,8 +111,10 @@ per-step work.
 1. SPU2 DMA (IOP channels 4/7) and IRQ; dual-layer DVDs and CD audio/TOC;
    CDVD read timing (reads currently complete within one IOP sync).
    All IOP-side register files the BIOS touches at boot now exist.
-2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
-   (`sif_dma.rs`).
+2. GS features: textures (TEX0/CLUT and the other PSM swizzles), depth
+   test, alpha blending/test, fog; then VIF/VU1 (PATH1/2), SPR and IPU DMA.
+   SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
+   done; EE DMA tag helpers are shared in `ee_dma.rs`.
 3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
 
 ## Design rules
