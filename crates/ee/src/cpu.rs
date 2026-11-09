@@ -101,7 +101,7 @@ impl Ee {
             }
         }
 
-        self.cop0.tick(1);
+        self.cop0.tick();
         self.cycles += 1;
         Ok(())
     }
