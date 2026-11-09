@@ -20,11 +20,14 @@ pub enum Event {
     IopTimer(usize),
     /// The DMA transfer of SPU2 core `n` completes.
     Spu2Dma(usize),
+    /// EE DMA channel 2 (GIF) may run.
+    GifDma,
 }
 
 impl Event {
     const SPU2_DMA: usize = 7 + crate::iop_timers::COUNT;
-    const COUNT: usize = Self::SPU2_DMA + 2;
+    const GIF_DMA: usize = Self::SPU2_DMA + 2;
+    const COUNT: usize = Self::GIF_DMA + 1;
 
     fn slot(self) -> usize {
         match self {
@@ -34,6 +37,7 @@ impl Event {
             Self::IopSync => 6,
             Self::IopTimer(n) => 7 + n,
             Self::Spu2Dma(n) => Self::SPU2_DMA + n,
+            Self::GifDma => Self::GIF_DMA,
         }
     }
 
@@ -43,6 +47,7 @@ impl Event {
             4 => Self::VblankStart,
             5 => Self::VblankEnd,
             6 => Self::IopSync,
+            Self::GIF_DMA => Self::GifDma,
             n if n >= Self::SPU2_DMA => Self::Spu2Dma(n - Self::SPU2_DMA),
             n => Self::IopTimer(n - 7),
         }

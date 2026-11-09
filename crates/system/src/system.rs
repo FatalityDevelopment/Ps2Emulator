@@ -131,6 +131,7 @@ impl System {
                     bus.iop_lines_dirty = true;
                 }
                 Event::Spu2Dma(core) => self.complete_spu2_dma(core),
+                Event::GifDma => self.run_gif_dma(at),
                 Event::VblankStart => {
                     bus.intc.raise(Interrupt::VblankStart);
                     bus.iop_intc.raise(IopInterrupt::VblankStart);

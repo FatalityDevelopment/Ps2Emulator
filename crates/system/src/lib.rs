@@ -8,6 +8,8 @@ mod counter;
 pub mod dmac;
 mod ee_dma;
 pub mod elf;
+pub mod gif;
+mod gif_dma;
 pub mod intc;
 pub mod iop_bus;
 pub mod iop_dma;
