@@ -1,0 +1,125 @@
+//! End-to-end PATH3: GIF packets from EE memory to pixels on the display.
+
+use ps2_ee::Bus;
+use ps2_system::{BIOS_SIZE, Bios, System, intc::Interrupt};
+
+const D_CTRL: u32 = 0x1000_e000;
+const GIF_CHCR: u32 = 0x1000_a000;
+const GIF_MADR: u32 = 0x1000_a010;
+const GIF_QWC: u32 = 0x1000_a020;
+const GIF_TADR: u32 = 0x1000_a030;
+const GIF_FIFO: u32 = 0x1000_6000;
+const CHCR_STR: u32 = 1 << 8;
+const CHCR_CHAIN: u32 = 1 << 2;
+
+// GS general registers and PACKED descriptors.
+const FRAME_1: u64 = 0x4c;
+const SCISSOR_1: u64 = 0x40;
+const PRMODECONT: u64 = 0x1a;
+const FINISH: u64 = 0x61;
+const AD: u64 = 0xe;
+const RGBAQ: u64 = 0x1;
+const XYZ2: u64 = 0x5;
+const SPRITE: u64 = 6;
+
+fn system() -> System {
+    let mut system = System::new(Bios::new(vec![0; BIOS_SIZE]).unwrap());
+    let spin = [0x1000_ffffu32, 0];
+    for (n, word) in spin.into_iter().enumerate() {
+        system.bus.write32(0x1000 + 4 * n as u32, word);
+    }
+    system.ee.set_pc(0x8000_1000);
+    // Display circuit 1: 640×448 CT32 framebuffer at 0; GS interrupts unmasked.
+    system.bus.write64(0x1200_0000, 1);
+    system.bus.write64(0x1200_0070, 10 << 9);
+    system.bus.write64(0x1200_0080, (639u64 << 32) | (447u64 << 44));
+    system.bus.write64(0x1200_1010, 0);
+    system
+}
+
+fn giftag(loops: u64, eop: bool, prim: Option<u64>, regs: &[u64]) -> u128 {
+    let mut low = loops | (u64::from(eop) << 15) | ((regs.len() as u64) << 60);
+    if let Some(prim) = prim {
+        low |= (1 << 46) | (prim << 47);
+    }
+    let high = regs.iter().enumerate().fold(0, |acc, (n, &r)| acc | (r << (4 * n)));
+    u128::from(low) | (u128::from(high) << 64)
+}
+
+fn ad(register: u64, value: u64) -> u128 {
+    u128::from(value) | (u128::from(register) << 64)
+}
+
+/// A packet that sets up context 1 and draws a 4×2 sprite at (8, 8).
+fn sprite_packet(color: u128) -> Vec<u128> {
+    let xyz = |x: u128, y: u128| (x * 16) | ((y * 16) << 32);
+    vec![
+        giftag(4, false, None, &[AD]),
+        ad(FRAME_1, 10 << 16),
+        ad(SCISSOR_1, (639 << 16) | (447 << 48)),
+        ad(PRMODECONT, 1),
+        ad(FINISH, 0),
+        giftag(1, true, Some(SPRITE), &[RGBAQ, XYZ2, XYZ2]),
+        color,
+        xyz(8, 8),
+        xyz(12, 10),
+    ]
+}
+
+fn store(system: &mut System, addr: u32, qwords: &[u128]) {
+    for (n, &qword) in qwords.iter().enumerate() {
+        system.bus.write128(addr + 16 * n as u32, qword);
+    }
+}
+
+fn pixel(system: &System, x: usize, y: usize) -> [u8; 4] {
+    let frame = system.bus.gs.frame().expect("display enabled");
+    frame.rgba[(y * frame.width as usize + x) * 4..][..4].try_into().unwrap()
+}
+
+const RED: u128 = 0xff;
+
+#[test]
+fn gif_dma_normal_mode_draws_and_raises_finish() {
+    let mut system = system();
+    let packet = sprite_packet(RED);
+    store(&mut system, 0x10000, &packet);
+    system.bus.write32(D_CTRL, 1);
+    system.bus.write32(GIF_MADR, 0x10000);
+    system.bus.write32(GIF_QWC, packet.len() as u32);
+    system.bus.write32(GIF_CHCR, CHCR_STR);
+    system.run(10).unwrap();
+
+    assert_eq!(pixel(&system, 8, 8), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&system, 11, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&system, 12, 9), [0, 0, 0, 0xff]);
+    assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
+    assert_ne!(system.bus.intc.stat() & (1 << Interrupt::Gs as u32), 0, "FINISH");
+}
+
+#[test]
+fn gif_dma_source_chain_follows_tags() {
+    let mut system = system();
+    let packet = sprite_packet(0xff << 64); // blue
+    // CNT tag with the packet inline, then END.
+    let cnt = u128::from((1u64 << 28) | packet.len() as u64);
+    let end = u128::from(7u64 << 28);
+    let mut chain = vec![cnt];
+    chain.extend(&packet);
+    chain.push(end);
+    store(&mut system, 0x20000, &chain);
+    system.bus.write32(D_CTRL, 1);
+    system.bus.write32(GIF_TADR, 0x20000);
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
+    system.run(10).unwrap();
+    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+}
+
+#[test]
+fn quadword_stores_to_the_gif_fifo_draw_directly() {
+    let mut system = system();
+    for qword in sprite_packet(0xff << 32) {
+        system.bus.write128(GIF_FIFO, qword); // green
+    }
+    assert_eq!(pixel(&system, 10, 9), [0, 0xff, 0, 0xff]);
+}
