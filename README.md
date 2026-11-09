@@ -10,7 +10,7 @@ A PlayStation 2 emulator written in Rust.
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
 | Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
 | DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP |
-| GS | Privileged registers (CSR/IMR/display), vsync interrupt; no rendering yet |
+| GS | GIF PATH3 (DMA + FIFO), software rasterizer (untextured points/lines/triangles/sprites), PSMCT32/24 transfers, display capture |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
@@ -19,7 +19,7 @@ A PlayStation 2 emulator written in Rust.
 | CDVD | ISO disc images (PS2 CD/DVD detection, sector reads via DMA, DVD TOC); MechaCon S-commands |
 | SPU2 | Register file, sound RAM data port; no audio output/DMA yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VU, GIF/rasterizer | Not started |
+| VU/VIF, GS textures, depth and blending | Not started |
 
 ## Building
 
@@ -36,6 +36,7 @@ cargo test --workspace
 ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
          [--memcard card.ps2]                    # slot 1 card; created if missing, saved on exit
          [--disc game.iso]                       # insert an ISO disc image
+         [--screenshot frame.ppm]                # save the displayed frame on exit
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 ```
