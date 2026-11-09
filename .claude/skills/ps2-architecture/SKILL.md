@@ -72,7 +72,12 @@ crates/
              RTC in emulated time. Reads run as jobs pumped by
              `system/src/cdvd_dma.rs` (IOP DMA channel 3).
   spu2/      ps2-spu2: SPU2 register file (reset values, ATTR/STATX), 2 MiB
-             sound RAM via the TSA data port. No synthesis/DMA/IRQ yet.
+             sound RAM via the TSA data port and DMA blocks (plain at TSA,
+             24 IOP cycles/word; auto-DMA into the 0x2000/0x2400 input
+             buffer, timed at 48 kHz). IRQA: DMA passes fire at completion,
+             data-port hits at once; flags in SPDIF IRQINFO. Transfers run
+             in `system/src/spu2_dma.rs` (IOP channels 4/7, completion via
+             `Event::Spu2Dma`). No voices/reverb/audio output yet.
   sio2/      ps2-sio2: SIO2 command queue/FIFOs, a DualShock 2 (poll,
              config, mode switch, response bytes, motors) and an 8 MiB memory
              card (PCSX2 protocol, flash AND-writes, block erase, standard
@@ -104,8 +109,9 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. SPU2 DMA (IOP channels 4/7) and IRQ; dual-layer DVDs and CD audio/TOC;
-   CDVD read timing (reads currently complete within one IOP sync).
+1. Dual-layer DVDs and CD audio/TOC; CDVD read timing (reads currently
+   complete within one IOP sync); SPU2 voices (KON/ENDX and voice IRQA
+   hits) once drivers wait on them.
    All IOP-side register files the BIOS touches at boot now exist.
 2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
    (`sif_dma.rs`).
