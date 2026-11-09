@@ -9,6 +9,7 @@ mod alu;
 mod branch;
 mod cop0;
 mod cop1;
+mod cop2;
 mod load_store;
 mod mmi;
 mod muldiv;
@@ -40,7 +41,7 @@ impl Ee {
             0x0f => self.set_gpr32(rt, i.imm() << 16),
             0x10 => self.cop0_group(i),
             0x11 => self.cop1_group(i),
-            0x12 => return Err(self.unimplemented(i, "COP2 (VU0 macro mode)")),
+            0x12 => return self.cop2_group(bus, i),
             0x14 => self.branch_likely(self.gpr64(rs) == self.gpr64(rt), i),
             0x15 => self.branch_likely(self.gpr64(rs) != self.gpr64(rt), i),
             0x16 => self.branch_likely(self.gpr64(rs) as i64 <= 0, i),
@@ -70,10 +71,10 @@ impl Ee {
             // CACHE and PREF: caches are not modelled.
             0x2f | 0x33 => {}
             0x31 => self.op_lwc1(bus, i),
-            0x36 => return Err(self.unimplemented(i, "LQC2")),
+            0x36 => return self.op_lqc2(bus, i),
             0x37 => self.load_unsigned::<u64, B>(bus, i),
             0x39 => self.op_swc1(bus, i),
-            0x3e => return Err(self.unimplemented(i, "SQC2")),
+            0x3e => return self.op_sqc2(bus, i),
             0x3f => self.store_gpr::<u64, B>(bus, i),
             _ => self.raise(Exception::ReservedInstruction),
         }

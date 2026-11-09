@@ -6,9 +6,10 @@
 use ps2_cdvd::{Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
+use ps2_ipu::{IN_FIFO, IPU_BASE, Ipu, OUT_FIFO};
 use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
-use ps2_vu::{Vif, VifOutput, Vu, VuMemory, VuOutput, vif_reg};
+use ps2_vu::{MICRO_BUDGET, Vif, VifOutput, Vu, Vu1Request, VuMemory, VuOutput, vif_reg};
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
@@ -40,6 +41,8 @@ pub(crate) const BIOS_BASE: u32 = 0x1fc0_0000;
 pub(crate) const BIOS_END: u32 = 0x2000_0000;
 /// GIF FIFO (PATH3 by direct stores).
 const GIF_FIFO: u32 = 0x1000_6000;
+/// End of the IPU register window (registers repeat every 0x100).
+const IPU_END: u32 = 0x1000_3000;
 /// VIF0/VIF1 register blocks.
 const VIF0_BASE: u32 = 0x1000_3800;
 const VIF1_BASE: u32 = 0x1000_3c00;
@@ -51,9 +54,6 @@ const VIF1_FIFO: u32 = 0x1000_5000;
 /// VU1 micro, VU1 data (16 KiB each).
 const VU_BASE: u32 = 0x1100_0000;
 const VU_END: u32 = 0x1101_0000;
-/// Instruction pairs a microprogram may run per start before it is
-/// abandoned (a runaway program must not hang the emulator).
-const VU_BUDGET: u64 = 1 << 24;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
 
@@ -77,6 +77,10 @@ pub struct SystemBus {
     pub gs: Gs,
     /// VU0 and VU1 memories.
     pub vu: [VuMemory; 2],
+    /// Image processing unit (MPEG decoder).
+    pub ipu: Ipu,
+    /// IPU_TO (channel 4) progress: the current block is the last.
+    pub(crate) ipu_to_last_block: Option<bool>,
     /// VIF0 and VIF1.
     pub vif: [Vif; 2],
     /// VU0 and VU1 cores (micro mode).
@@ -132,6 +136,8 @@ impl SystemBus {
             sif: Sif::default(),
             gs: Gs::default(),
             vu: [VuMemory::vu0(), VuMemory::vu1()],
+            ipu: Ipu::default(),
+            ipu_to_last_block: None,
             vif: [Vif::new(0), Vif::new(1)],
             vu_core: [Vu::default(), Vu::default()],
             vu_output: Vec::new(),
@@ -279,7 +285,7 @@ impl SystemBus {
         core.itop = vif.read(vif_reg::ITOP);
         core.start(pc);
         let mut output = std::mem::take(&mut self.vu_output);
-        core.run(&mut self.vu[unit], VU_BUDGET, &mut output);
+        core.run(&mut self.vu[unit], MICRO_BUDGET, &mut output);
         for item in output.drain(..) {
             match item {
                 VuOutput::Kick(addr) => self.xgkick(addr),
@@ -310,9 +316,25 @@ impl SystemBus {
         self.vif_output = output;
     }
 
-    /// MMIO reads are performed per 32-bit register.
+    /// Raises the IPU interrupt if a command finished; IPU activity may
+    /// also let its DMA channels continue.
+    pub(crate) fn sync_ipu(&mut self) {
+        if self.ipu.take_interrupt() {
+            self.intc.raise(Interrupt::Ipu);
+        }
+        self.mark_lines_dirty();
+    }
+
+    /// MMIO reads are performed per 32-bit register; quadword reads of the
+    /// IPU output FIFO take one quadword.
     fn io_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let mut out = [0u8; N];
+        if N == 16 && addr & !0xf == OUT_FIFO {
+            let qword = self.ipu.pop_output().unwrap_or(0);
+            out.copy_from_slice(&qword.to_le_bytes()[..N]);
+            self.sync_ipu();
+            return out;
+        }
         if N >= 4 {
             for (k, chunk) in out.chunks_exact_mut(4).enumerate() {
                 chunk.copy_from_slice(&self.io_read32(addr + 4 * k as u32).to_le_bytes());
@@ -329,9 +351,16 @@ impl SystemBus {
     /// shifted into position with zeroes elsewhere. Quadword stores to the
     /// GIF FIFO go straight to the GS.
     fn io_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
-        if N == 16 && matches!(addr & !0xf, GIF_FIFO | VIF0_FIFO | VIF1_FIFO) {
+        if N == 16 && matches!(addr & !0xf, GIF_FIFO | VIF0_FIFO | VIF1_FIFO | IN_FIFO) {
             let qword = u128::from_le_bytes(bytes[..16].try_into().expect("N == 16"));
             match addr & !0xf {
+                IN_FIFO => {
+                    // A full FIFO would stall the store; here it is dropped.
+                    if self.ipu.input_space() {
+                        self.ipu.push_input(qword);
+                    }
+                    self.sync_ipu();
+                }
                 GIF_FIFO => {
                     self.gs.write_gif(qword);
                     if self.gs.take_interrupt() {
@@ -360,6 +389,10 @@ impl SystemBus {
     fn io_read32(&mut self, addr: u32) -> u32 {
         let value = match addr {
             TIMERS_BASE..TIMERS_END => Some(self.timers.read(addr, self.now)),
+            IPU_BASE..IPU_END => {
+                let value = self.ipu.read(addr & 0xf0);
+                Some(if addr & 4 != 0 { (value >> 32) as u32 } else { value as u32 })
+            }
             VIF0_BASE..VIF_END => {
                 let unit = usize::from(addr >= VIF1_BASE);
                 Some(self.vif[unit].read(addr & 0x3ff))
@@ -390,6 +423,14 @@ impl SystemBus {
             }
             VIF0_BASE..VIF_END => {
                 self.vif_register_write(usize::from(addr >= VIF1_BASE), addr & 0x3ff, value);
+                true
+            }
+            IPU_BASE..IPU_END => {
+                // Only the low words are writable (CMD and CTRL).
+                if addr & 0xc == 0 {
+                    self.ipu.write(addr & 0xf0, value);
+                    self.sync_ipu();
+                }
                 true
             }
             _ => {
@@ -475,6 +516,19 @@ impl Bus for SystemBus {
     bus_access!(read32, write32, u32);
     bus_access!(read64, write64, u64);
     bus_access!(read128, write128, u128);
+
+    fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {
+        let [vu0, _] = &mut self.vu_core;
+        let [memory, _] = &mut self.vu;
+        Some((vu0, memory))
+    }
+
+    fn vu1_request(&mut self, request: Vu1Request) {
+        match request {
+            Vu1Request::Start(pc) => self.run_microprogram(1, Some(pc)),
+            Vu1Request::Reset => self.vu_core[1] = Vu::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -518,9 +572,10 @@ mod tests {
             bus.write8(KPUTCHAR, *byte);
         }
         assert_eq!(bus.take_console_output(), b"hi");
-        assert_eq!(bus.read32(0x1000_2000), 0);
-        bus.write32(0x1000_2000, 7);
-        let access = bus.unhandled().entries()[&0x1000_2000];
+        // Between the VIF0 and VIF1 FIFOs: nothing is mapped.
+        assert_eq!(bus.read32(0x1000_4800), 0);
+        bus.write32(0x1000_4800, 7);
+        let access = bus.unhandled().entries()[&0x1000_4800];
         assert_eq!((access.reads, access.writes, access.last_write), (1, 1, 7));
     }
 }

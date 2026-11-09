@@ -19,6 +19,9 @@ version = "0.1.0"
 [[package]]
 name = "ps2-ee"
 version = "0.1.0"
+dependencies = [
+ "ps2-vu",
+]
 
 [[package]]
 name = "ps2-gs"
@@ -26,6 +29,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ps2-iop"
+version = "0.1.0"
+
+[[package]]
+name = "ps2-ipu"
 version = "0.1.0"
 
 [[package]]
@@ -44,6 +51,7 @@ dependencies = [
  "ps2-ee",
  "ps2-gs",
  "ps2-iop",
+ "ps2-ipu",
  "ps2-sio2",
  "ps2-spu2",
  "ps2-vu",
