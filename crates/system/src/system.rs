@@ -119,7 +119,8 @@ impl System {
                 self.run_iop(at);
                 self.run_sif_dma();
                 self.run_sio2_dma();
-                self.run_cdvd_dma();
+                self.run_cdvd_dma(at);
+                self.run_spu2_dma(at);
                 self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
                 continue;
             }
@@ -131,6 +132,7 @@ impl System {
                     bus.iop_timers.on_event(n, at, &mut bus.iop_intc, &mut bus.scheduler);
                     bus.iop_lines_dirty = true;
                 }
+                Event::Spu2Dma(core) => self.complete_spu2_dma(core),
                 Event::VblankStart => {
                     bus.intc.raise(Interrupt::VblankStart);
                     bus.iop_intc.raise(IopInterrupt::VblankStart);

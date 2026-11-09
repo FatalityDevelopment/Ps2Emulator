@@ -71,12 +71,20 @@ crates/
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
              (seek/stop/pause/standby, CD and DVD reads, GetToc) over
-             `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF);
-             S-commands (version, RTC, NVRAM, config, IDs); 1 KiB NVRAM;
-             RTC in emulated time. Reads run as jobs pumped by
-             `system/src/cdvd_dma.rs` (IOP DMA channel 3).
+             `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF,
+             dual-layer PTP from layer 1's volume descriptor); S-commands
+             (version, RTC, NVRAM, config, IDs); 1 KiB NVRAM; RTC in
+             emulated time. Reads/seeks/stop are timed jobs (`timing.rs`:
+             PCSX2's spin-up, seek, rotation and CLV/CAV sector model, in
+             EE cycles) pumped by `system/src/cdvd_dma.rs` (IOP DMA channel
+             3) once `Cdvd::next_due` has passed.
   spu2/      ps2-spu2: SPU2 register file (reset values, ATTR/STATX), 2 MiB
-             sound RAM via the TSA data port. No synthesis/DMA/IRQ yet.
+             sound RAM via the TSA data port and DMA blocks (plain at TSA,
+             24 IOP cycles/word; auto-DMA into the 0x2000/0x2400 input
+             buffer, timed at 48 kHz). IRQA: DMA passes fire at completion,
+             data-port hits at once; flags in SPDIF IRQINFO. Transfers run
+             in `system/src/spu2_dma.rs` (IOP channels 4/7, completion via
+             `Event::Spu2Dma`). No voices/reverb/audio output yet.
   sio2/      ps2-sio2: SIO2 command queue/FIFOs, a DualShock 2 (poll,
              config, mode switch, response bytes, motors) and an 8 MiB memory
              card (PCSX2 protocol, flash AND-writes, block erase, standard
@@ -108,14 +116,15 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. SPU2 DMA (IOP channels 4/7) and IRQ; dual-layer DVDs and CD audio/TOC;
-   CDVD read timing (reads currently complete within one IOP sync).
+1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
+   CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
 2. GS features: textures (TEX0/CLUT and the other PSM swizzles), depth
    test, alpha blending/test, fog; then VIF/VU1 (PATH1/2), SPR and IPU DMA.
    SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
    done; EE DMA tag helpers are shared in `ee_dma.rs`.
-3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
+3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), local →
+   host transfers, then pads/memcards polish.
 
 ## Design rules
 

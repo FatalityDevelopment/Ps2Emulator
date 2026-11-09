@@ -133,6 +133,11 @@ impl IopBus<'_> {
             };
             self.bus.spu2.write((first - SPU2_BASE) as u16 + 2 * k as u16, value);
         }
+        // Data-port writes can hit IRQA.
+        if self.bus.spu2.take_interrupt() {
+            self.bus.iop_intc.raise(crate::iop_intc::IopInterrupt::Spu2);
+            self.bus.iop_lines_dirty = true;
+        }
     }
 
     fn io_read32(&mut self, addr: u32) -> u32 {
@@ -283,6 +288,19 @@ mod tests {
         assert_eq!(iop.read16(SPU2_BASE + 0x762), 0x2222);
         assert_eq!(iop.read8(SPU2_BASE + 0x763), 0x22);
         assert_eq!(iop.read16(SPU2_BASE + 0x198), 0xff0, "MMIX reset value");
+    }
+
+    #[test]
+    fn spu2_data_port_write_at_irqa_raises_its_interrupt() {
+        let mut system_bus = bus();
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        iop.write16(SPU2_BASE + 0x19a, 1 << 6); // ATTR: IRQ enable
+        iop.write32(SPU2_BASE + 0x19c, 0x0040_0000); // IRQA = 0x40
+        iop.write32(SPU2_BASE + 0x1a8, 0x0040_0000); // TSA = 0x40
+        iop.write16(SPU2_BASE + 0x1ac, 0x1234);
+        let spu2_bit = 1 << crate::iop_intc::IopInterrupt::Spu2 as u32;
+        assert_eq!(system_bus.iop_intc.stat() & spu2_bit, spu2_bit);
+        assert_eq!(system_bus.spu2.sound_ram()[0x40], 0x1234);
     }
 
     #[test]

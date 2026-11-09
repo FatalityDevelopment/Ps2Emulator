@@ -69,9 +69,10 @@ reason is documented on the same line.
 
 ## Commits and PRs
 
-- **Author every commit as `TylerDev888 <212452325+TylerDev888@users.noreply.github.com>`** — never as an AI.
-  The committer may be `Claude <noreply@anthropic.com>` where tooling needs it;
-  never `--reset-author`. Verify with `git log -1 --format='%an <%ae> / %cn <%ce>'`.
+- **Author *and* commit as `TylerDev888 <212452325+TylerDev888@users.noreply.github.com>`** — never as an AI.
+  No `Co-Authored-By`/`Claude-Session` trailers or AI footers in commits or
+  PRs; nothing on the repository may show Claude. See CLAUDE.md for the git
+  config to set. Verify with `git log -1 --format='%an <%ae> / %cn <%ce>'`.
 
 - Small, focused commits with an imperative subject (`ee: implement PDIVBW`).
 - Each commit builds and passes `cargo test --workspace` by itself. A change

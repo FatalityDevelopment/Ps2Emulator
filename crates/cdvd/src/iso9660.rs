@@ -10,12 +10,36 @@ const ROOT_RECORD: usize = 156;
 /// Largest file this reader will load (SYSTEM.CNF is tiny).
 const MAX_FILE_SIZE: u32 = 64 * 1024;
 
+/// Offset of the little-endian volume space size (sectors) in a PVD.
+const VOLUME_SIZE: usize = 80;
+
+/// Start of layer 1 on a dual-layer (PTP) DVD image, as PCSX2 finds it:
+/// the image is longer than layer 0's volume, and layer 1 begins right
+/// after it with its own primary volume descriptor.
+pub(crate) fn layer1_start(source: &mut dyn SectorSource) -> Option<u32> {
+    let mut sector = [0u8; SECTOR_SIZE];
+    source.read_sector(PVD_SECTOR, &mut sector).ok()?;
+    if !is_pvd(&sector) {
+        return None;
+    }
+    let size = u32::from_le_bytes(sector[VOLUME_SIZE..VOLUME_SIZE + 4].try_into().ok()?);
+    if size <= PVD_SECTOR || size >= source.sector_count() {
+        return None;
+    }
+    source.read_sector(size, &mut sector).ok()?;
+    is_pvd(&sector).then_some(size)
+}
+
+fn is_pvd(sector: &[u8; SECTOR_SIZE]) -> bool {
+    sector[0] == 1 && &sector[1..6] == b"CD001"
+}
+
 /// Reads `name` (case-insensitive, version suffix ignored) from the root
 /// directory, or `None` if the image is not ISO 9660 or lacks the file.
 pub(crate) fn read_file(source: &mut dyn SectorSource, name: &str) -> Option<Vec<u8>> {
     let mut sector = [0u8; SECTOR_SIZE];
     source.read_sector(PVD_SECTOR, &mut sector).ok()?;
-    if sector[0] != 1 || &sector[1..6] != b"CD001" {
+    if !is_pvd(&sector) {
         return None;
     }
     let (root_lba, root_size) = extent(&sector[ROOT_RECORD..])?;

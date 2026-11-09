@@ -81,6 +81,7 @@ scripts/bench-ab.sh main 9         # wall clock vs another ref
 | Infallible dispatch groups return `()` (inlines `special`) | 100.49 → 94.13 | |
 | COP0 deadline: derived COUNT, one compare per step; lean step | 94.13 → 83.55 | |
 | EE input-line sync folded into the scheduler deadline | 83.55 → 81.54 | |
+| SPU2 DMA (idle gate per IOP sync, 2 scheduler slots) | 81.60 → 81.71 | |
 
 `bench` counts EE instructions only; the IOP runs an idle loop beside them,
 so IOP costs show up per EE instruction.
@@ -109,6 +110,11 @@ Earlier lessons:
   runaway IOP 3× slower and grew memory without limit (`UnhandledLog` caps
   at 1024 addresses).
 - Per-sync device work needs a cheap idle gate (see `System::run_sif_dma`).
+
+Measuring: only compare icount numbers from the same `bench-ab.sh` run.
+Absolute values shift by ~0.8% between checkout directories (the same
+commit measured 81.55 in a worktree and 82.19 in the main checkout), so a
+number from another session or path is not a baseline.
 
 Experiments that did **not** help (don't retry without new evidence):
 `panic = "abort"` (±0), `lto = "fat"` (−7%), removing the per-step INT0 sync
