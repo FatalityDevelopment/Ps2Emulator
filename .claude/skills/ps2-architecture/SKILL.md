@@ -67,10 +67,13 @@ crates/
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
              (seek/stop/pause/standby, CD and DVD reads, GetToc) over
-             `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF);
-             S-commands (version, RTC, NVRAM, config, IDs); 1 KiB NVRAM;
-             RTC in emulated time. Reads run as jobs pumped by
-             `system/src/cdvd_dma.rs` (IOP DMA channel 3).
+             `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF,
+             dual-layer PTP from layer 1's volume descriptor); S-commands
+             (version, RTC, NVRAM, config, IDs); 1 KiB NVRAM; RTC in
+             emulated time. Reads/seeks/stop are timed jobs (`timing.rs`:
+             PCSX2's spin-up, seek, rotation and CLV/CAV sector model, in
+             EE cycles) pumped by `system/src/cdvd_dma.rs` (IOP DMA channel
+             3) once `Cdvd::next_due` has passed.
   spu2/      ps2-spu2: SPU2 register file (reset values, ATTR/STATX), 2 MiB
              sound RAM via the TSA data port and DMA blocks (plain at TSA,
              24 IOP cycles/word; auto-DMA into the 0x2000/0x2400 input
@@ -109,9 +112,8 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. Dual-layer DVDs and CD audio/TOC; CDVD read timing (reads currently
-   complete within one IOP sync); SPU2 voices (KON/ENDX and voice IRQA
-   hits) once drivers wait on them.
+1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
+   CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
 2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
    (`sif_dma.rs`).
