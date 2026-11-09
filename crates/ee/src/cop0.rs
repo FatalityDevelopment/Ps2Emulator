@@ -113,19 +113,40 @@ impl TlbEntry {
     }
 }
 
-/// COP0 register file and TLB.
+/// COP0 register file, TLB and the EE cycle counter.
 ///
 /// The TLB contents are stored and can be read back/probed, but address
 /// translation currently uses a fixed mapping (see `Ee::translate`).
+///
+/// `Count` is not ticked per instruction: it is derived from the cycle
+/// counter, and the cycle at which it next equals `Compare` is precomputed.
+/// `Ee::step` therefore only compares `cycle` with `next_event`; any write
+/// that may change interrupt state resets `next_event` so the next step
+/// re-evaluates interrupts ([`Cop0::service`]).
 #[derive(Debug, Clone)]
 pub struct Cop0 {
     regs: [u32; 32],
     tlb: [TlbEntry; TLB_ENTRIES],
+    /// EE cycles (instructions) executed since reset.
+    pub(crate) cycle: u64,
+    /// `Count` = low 32 bits of `cycle` + `count_offset`.
+    count_offset: u32,
+    /// Cycle at which `Count` next equals `Compare`.
+    compare_cycle: u64,
+    /// Cycle at which `Ee::step` must call [`Cop0::service`].
+    pub(crate) next_event: u64,
 }
 
 impl Default for Cop0 {
     fn default() -> Self {
-        let mut cop0 = Self { regs: [0; 32], tlb: [TlbEntry::default(); TLB_ENTRIES] };
+        let mut cop0 = Self {
+            regs: [0; 32],
+            tlb: [TlbEntry::default(); TLB_ENTRIES],
+            cycle: 0,
+            count_offset: 0,
+            compare_cycle: 0,
+            next_event: 0,
+        };
         cop0.reset();
         cop0
     }
@@ -140,20 +161,31 @@ impl Cop0 {
         self.regs[reg::PRID] = PRID_R5900;
         self.regs[reg::CONFIG] = CONFIG_RESET;
         self.regs[reg::RANDOM] = (TLB_ENTRIES - 1) as u32;
+        (self.cycle, self.count_offset) = (0, 0);
+        self.reschedule_compare();
+        self.next_event = 0;
     }
 
     /// Reads a register as seen by `MFC0`.
     pub fn read(&self, index: usize) -> u32 {
-        self.regs[index]
+        match index {
+            reg::COUNT => self.count(),
+            _ => self.regs[index],
+        }
     }
 
     /// Writes a register as `MTC0` does, honouring side effects.
     pub fn write(&mut self, index: usize, value: u32) {
         match index {
             reg::RANDOM | reg::PRID | reg::BAD_VADDR => {}
+            reg::COUNT => {
+                self.count_offset = value.wrapping_sub(self.cycle as u32);
+                self.reschedule_compare();
+            }
             reg::COMPARE => {
                 self.regs[reg::CAUSE] &= !cause::IP7;
                 self.regs[index] = value;
+                self.reschedule_compare();
             }
             reg::WIRED => {
                 self.regs[index] = value % TLB_ENTRIES as u32;
@@ -161,11 +193,40 @@ impl Cop0 {
             }
             _ => self.regs[index] = value,
         }
+        self.next_event = 0;
     }
 
     /// Writes a register bypassing `MTC0` restrictions (for the core itself).
     pub(crate) fn set(&mut self, index: usize, value: u32) {
         self.regs[index] = value;
+        self.next_event = 0;
+    }
+
+    /// Current `Count`.
+    #[inline]
+    fn count(&self) -> u32 {
+        (self.cycle as u32).wrapping_add(self.count_offset)
+    }
+
+    /// Recomputes when `Count` next reaches `Compare` (a full 2^32 cycles
+    /// away when they are equal now, since the match fires on increment).
+    fn reschedule_compare(&mut self) {
+        let delta = self.regs[reg::COMPARE].wrapping_sub(self.count());
+        let delta = if delta == 0 { 1 << 32 } else { u64::from(delta) };
+        self.compare_cycle = self.cycle + delta;
+    }
+
+    /// Applies a due `Count == Compare` match and schedules the next check.
+    /// Returns whether an interrupt should be taken now.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn service(&mut self) -> bool {
+        if self.cycle >= self.compare_cycle {
+            self.regs[reg::CAUSE] |= cause::IP7;
+            self.compare_cycle += 1 << 32;
+        }
+        self.next_event = self.compare_cycle;
+        self.interrupt_pending()
     }
 
     /// Current `Status` value.
@@ -180,10 +241,12 @@ impl Cop0 {
 
     pub(crate) fn set_status(&mut self, value: u32) {
         self.regs[reg::STATUS] = value;
+        self.next_event = 0;
     }
 
     pub(crate) fn set_cause(&mut self, value: u32) {
         self.regs[reg::CAUSE] = value;
+        self.next_event = 0;
     }
 
     /// Sets or clears an interrupt-pending bit in `Cause`.
@@ -211,16 +274,6 @@ impl Cop0 {
             && status & (status::EXL | status::ERL) == 0;
         let lines = status::IM2 | status::IM3 | status::IM7;
         enabled && (status & self.cause() & lines) != 0
-    }
-
-    /// Advances `Count` by one cycle, raising IP7 when it reaches `Compare`.
-    #[inline]
-    pub(crate) fn tick(&mut self) {
-        let count = self.regs[reg::COUNT].wrapping_add(1);
-        self.regs[reg::COUNT] = count;
-        if count == self.regs[reg::COMPARE] {
-            self.regs[reg::CAUSE] |= cause::IP7;
-        }
     }
 
     /// `TLBR`: loads the entry selected by `Index` into the COP0 registers.
@@ -294,12 +347,27 @@ mod tests {
     fn timer_interrupt_fires_when_count_reaches_compare() {
         let mut cop0 = Cop0::default();
         cop0.write(reg::COMPARE, 10);
-        (0..9).for_each(|_| cop0.tick());
+        cop0.cycle = 9;
+        cop0.service();
+        assert_eq!(cop0.read(reg::COUNT), 9);
         assert_eq!(cop0.cause() & cause::IP7, 0);
-        cop0.tick();
+        assert_eq!(cop0.next_event, 10);
+        cop0.cycle = 10;
+        cop0.service();
         assert_ne!(cop0.cause() & cause::IP7, 0);
         cop0.write(reg::COMPARE, 20);
         assert_eq!(cop0.cause() & cause::IP7, 0);
+    }
+
+    #[test]
+    fn count_writes_rebase_the_derived_counter() {
+        let mut cop0 = Cop0 { cycle: 1000, ..Cop0::default() };
+        cop0.write(reg::COUNT, 5);
+        cop0.write(reg::COMPARE, 8);
+        cop0.cycle = 1002;
+        assert_eq!(cop0.read(reg::COUNT), 7);
+        cop0.service();
+        assert_eq!(cop0.next_event, 1003, "COUNT reaches 8 at cycle 1003");
     }
 
     #[test]

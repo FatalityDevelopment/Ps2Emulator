@@ -42,7 +42,6 @@ pub struct Ee {
     pub(crate) scratchpad: Box<[u8; SCRATCHPAD_SIZE]>,
     /// CPCOND0 input line, tested by `BC0T`/`BC0F` (driven by the DMAC).
     pub(crate) cpcond0: bool,
-    cycles: u64,
 }
 
 impl Default for Ee {
@@ -68,7 +67,6 @@ impl Ee {
             fpu: Fpu::default(),
             scratchpad: Box::new([0; SCRATCHPAD_SIZE]),
             cpcond0: false,
-            cycles: 0,
         }
     }
 
@@ -82,27 +80,30 @@ impl Ee {
     /// On error the program counter is left pointing at the offending
     /// instruction so the host can inspect or report it.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<(), EeError> {
-        if self.cop0.interrupt_pending() {
+        if self.cop0.cycle >= self.cop0.next_event && self.cop0.service() {
             self.current_pc = self.pc;
             self.in_delay_slot = self.branch_pending;
             self.raise(Exception::Interrupt);
         }
 
-        let (pc, next_pc, branch_pending) = (self.pc, self.next_pc, self.branch_pending);
+        let pc = self.pc;
         self.current_pc = pc;
         self.in_delay_slot = std::mem::take(&mut self.branch_pending);
-        self.pc = next_pc;
-        self.next_pc = next_pc.wrapping_add(4);
+        self.pc = self.next_pc;
+        self.next_pc = self.pc.wrapping_add(4);
 
         if let Some(word) = self.load::<u32, B>(bus, pc) {
             if let Err(error) = self.execute(bus, Instruction(word)) {
-                (self.pc, self.next_pc, self.branch_pending) = (pc, next_pc, branch_pending);
+                // Unimplemented instructions fail before touching state, so
+                // the pre-step state can be rebuilt from what step derived.
+                self.next_pc = self.pc;
+                self.pc = self.current_pc;
+                self.branch_pending = self.in_delay_slot;
                 return Err(error);
             }
         }
 
-        self.cop0.tick();
-        self.cycles += 1;
+        self.cop0.cycle += 1;
         Ok(())
     }
 
@@ -181,7 +182,7 @@ impl Ee {
 
     /// Number of instructions executed since reset.
     pub fn cycles(&self) -> u64 {
-        self.cycles
+        self.cop0.cycle
     }
 
     /// Drives the INT0 line (interrupt controller, `Cause.IP2`).
@@ -322,7 +323,7 @@ impl std::fmt::Debug for Ee {
             .field("sa", &self.sa)
             .field("cop0", &self.cop0)
             .field("fpu", &self.fpu)
-            .field("cycles", &self.cycles)
+            .field("cycles", &self.cop0.cycle)
             .finish_non_exhaustive()
     }
 }
