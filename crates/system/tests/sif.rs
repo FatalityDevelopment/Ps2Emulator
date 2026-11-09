@@ -179,7 +179,7 @@ fn sio2_dma_polls_the_pad_through_iop_ram() {
 
 #[test]
 fn cdvd_read_lands_in_iop_ram_through_dma() {
-    use ps2_cdvd::{Disc, MemoryImage, SECTOR_SIZE};
+    use ps2_cdvd::{Disc, EE_CLOCK_HZ, MemoryImage, SECTOR_SIZE};
     const CDVD: u32 = 0x1f40_2000;
     const DMA3: u32 = 0x1f80_10b0;
     const DPCR: u32 = 0x1f80_10f0;
@@ -202,13 +202,18 @@ fn cdvd_read_lands_in_iop_ram_through_dma() {
         ps2_iop::Bus::write8(&mut iop, CDVD + 0x05, byte);
     }
     ps2_iop::Bus::write8(&mut iop, CDVD + 0x04, 0x06);
-    system.run(1_000).unwrap();
+    let cdvd_bit = 1 << IopInterrupt::Cdvd as u32;
+    let done = |system: &System| system.bus.iop_intc.stat() & cdvd_bit != 0;
+    // LSN 5 is next to the head: half a revolution plus two sector reads
+    // at the capped 10.3x CLV rate, about 7 ms.
+    system.run(EE_CLOCK_HZ / 200).unwrap();
+    assert!(!done(&system), "the drive takes its time");
+    system.run(EE_CLOCK_HZ / 200).unwrap();
+    assert!(done(&system));
 
     let sector = |system: &System, n: u32| system.bus.iop_ram.read::<4>(0x8000 + n * 2048);
     assert_eq!(sector(&system, 0), [5; 4]);
     assert_eq!(sector(&system, 1), [6; 4]);
-    let cdvd_bit = 1 << IopInterrupt::Cdvd as u32;
-    assert_eq!(system.bus.iop_intc.stat() & cdvd_bit, cdvd_bit);
     assert_eq!(iop_read(&mut system, DMA3 + 8) & IOP_START, 0, "DMA released");
 }
 
