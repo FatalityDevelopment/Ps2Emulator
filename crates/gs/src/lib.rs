@@ -4,11 +4,14 @@
 //! configuration, `CSR`, `IMR`), the vertical sync behaviour the BIOS and
 //! games synchronise on, the general registers written through the GIF,
 //! 4 MiB of swizzled local memory with host → local and local → local
-//! transfers, and the SIGNAL/FINISH/LABEL events. Drawing (the rasterizer)
+//! transfers, the SIGNAL/FINISH/LABEL events, and the [`Gif`] that unpacks
+//! GIF packets into register writes. Drawing (the rasterizer)
 //! and local → host transfers are not implemented yet.
 
+mod gif;
 mod memory;
 
+pub use gif::{Gif, GifFormat, GifTag};
 pub use memory::{LocalMemory, Psm, VRAM_SIZE};
 
 /// Base physical address of the privileged registers.
