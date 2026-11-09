@@ -16,7 +16,8 @@ A PlayStation 2 emulator written in Rust.
 | TLB translation | Registers/instructions only; fixed mapping used |
 | IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
 | IOP DMA | Register file, DICR/DICR2 interrupts; SIF channels transfer |
-| IOP devices (CDVD, SPU2, SIO2) | Not started |
+| CDVD | Empty drive; MechaCon S-commands (version, RTC, NVRAM, config); no disc images yet |
+| IOP devices (SPU2, SIO2) | Not started |
 | VU, GIF/rasterizer | Not started |
 
 ## Building
@@ -45,6 +46,7 @@ crates/ee        ps2-ee — Emotion Engine core (reference interpreter)
 crates/system    ps2-system — memory map, BIOS, scheduler, EE devices, wiring
 crates/gs        ps2-gs — Graphics Synthesizer
 crates/iop       ps2-iop — I/O processor (R3000A) core
+crates/cdvd      ps2-cdvd — CDVD drive and MechaCon
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
 .claude/    AI assistant skills describing architecture and conventions
