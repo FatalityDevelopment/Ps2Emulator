@@ -102,6 +102,7 @@ impl System {
         while let Some((event, at)) = self.bus.scheduler.pop_due(now) {
             if event == Event::IopSync {
                 self.run_iop(at);
+                self.run_sif_dma();
                 self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
                 continue;
             }

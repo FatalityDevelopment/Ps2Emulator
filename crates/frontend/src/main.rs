@@ -109,7 +109,18 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
         .map(|n| format!("{} x{}", ps2_system::dmac::CHANNEL_NAMES[n], dmac.starts[n]))
         .collect();
     if !started.is_empty() {
-        println!("DMA started (transfers not emulated yet): {}", started.join(", "));
+        println!("EE DMA started: {}", started.join(", "));
+    }
+    let iop_dma = &system.bus.iop_dma;
+    let iop_started: Vec<_> = (0..iop_dma.starts.len())
+        .filter(|&n| iop_dma.starts[n] > 0)
+        .map(|n| format!("{} x{}", ps2_system::iop_dma::CHANNEL_NAMES[n], iop_dma.starts[n]))
+        .collect();
+    if !iop_started.is_empty() {
+        println!("IOP DMA started: {}", iop_started.join(", "));
+    }
+    if !started.is_empty() || !iop_started.is_empty() {
+        println!("(only SIF0/SIF1 transfers are emulated so far)");
     }
 
     let mips = executed as f64 / seconds.max(f64::EPSILON) / 1e6;
