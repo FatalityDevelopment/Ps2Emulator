@@ -90,3 +90,34 @@ fn vblank_toggles_gs_field_and_sets_intc_status() {
     let both = (1 << Interrupt::VblankStart as u32) | (1 << Interrupt::VblankEnd as u32);
     assert_eq!(system.bus.intc.stat() & both, both);
 }
+
+#[test]
+fn iop_signals_the_ee_through_sif() {
+    const LW: u32 = 0x23;
+    const T2: u32 = 10;
+    let mut system = system();
+
+    // IOP (IOP RAM 0x1000): SMFLG (0xbd00_0030) |= 0x1_0000, then spin.
+    let iop_program = [i(LUI, 0, T0, 0xbd00), i(LUI, 0, T1, 0x0001), i(SW, T0, T1, 0x0030)];
+    let iop_code: Vec<u8> =
+        [&iop_program[..], &SPIN[..]].concat().iter().flat_map(|w| w.to_le_bytes()).collect();
+    system.bus.iop_ram.as_mut_slice()[0x1000..0x1000 + iop_code.len()].copy_from_slice(&iop_code);
+    system.iop.set_pc(0x8000_1000);
+
+    // EE: poll SMFLG (0xb000_f230) until non-zero, then print 'S'.
+    let ee_program = [
+        i(LUI, 0, T0, 0xb001),
+        i(LW, T0, T1, 0xf230),
+        i(BEQ, T1, 0, 0xfffe),
+        0,
+        i(ORI, 0, T2, u16::from(b'S')),
+        i(SB, T0, T2, 0xf180),
+    ];
+    load(&mut system, CODE, &[&ee_program[..], &SPIN[..]].concat());
+    system.ee.set_pc(CODE);
+
+    system.run(2_000).unwrap();
+    assert_eq!(system.bus.take_console_output(), b"S");
+    assert!(system.iop.cycles() > 0);
+    assert!(system.iop.cycles() <= 2_000 / ps2_system::EE_CYCLES_PER_IOP_CYCLE);
+}
