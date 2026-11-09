@@ -61,8 +61,15 @@ crates/
   system/    ps2-system: `System` (owns every component, runs events),
              `SystemBus` (EE physical memory map), `Memory<SIZE>`, BIOS/ROMDIR,
              `Scheduler`, EE timers, INTC, DMAC + SIF register files, MCH
-             (RDRAM init handshake), ELF loader.
-  gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`.
+             (RDRAM init handshake), ELF loader. `ee_dma.rs` holds DMA
+             tag/source-chain helpers; `gif_dma.rs` runs channel 2 from
+             `Event::GifDma`, `gif.rs` the GIF registers and FIFO port.
+  gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`;
+             general registers (as written; XYZ2/XYZF2 kicks only
+             counted), 4 MiB VRAM with every PSM swizzle (`memory.rs`,
+             bit permutations of PCSX2's tables), TRXDIR host→local and
+             local→local transfers, SIGNAL/FINISH/LABEL; `Gif`
+             (`gif.rs`) unpacks PACKED/REGLIST/IMAGE packets into it.
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
@@ -115,9 +122,10 @@ per-step work.
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
-   (`sif_dma.rs`).
-3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
+2. GS rasterizer (sprites/triangles into VRAM, then the display
+   circuit reading PMODE/DISPFB to show a frame), local → host transfers.
+3. DMAC transfers: SPR, VIF, IPU; VIF/VU1 (PATH1/PATH2). SIF0/SIF1 and
+   GIF/PATH3 are done.
 
 ## Design rules
 
