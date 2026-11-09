@@ -9,7 +9,7 @@ A PlayStation 2 emulator written in Rust.
 | EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
 | Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
-| DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP |
+| DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 (EE↔IOP), GIF, VIF0/VIF1 and scratchpad (normal, chain, interleave) transfers; no IPU or MFIFO |
 | GS | GIF PATH3 (DMA + FIFO), software rasterizer (points/lines/triangles/sprites; textures with CLUTs and bilinear filtering; fog, alpha/depth tests, blending), every pixel format in transfers, 32/16-bit display capture; no mipmapping or dithering |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | QMFC2/QMTC2/CFC2/CTC2, LQC2/SQC2, BC2, every macro op, VCALLMS(R), CMSAR1 starts VU1 |
