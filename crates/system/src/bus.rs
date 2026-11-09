@@ -8,11 +8,12 @@ use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
 use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
+use ps2_vu::{Vif, VifOutput, VuMemory};
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
-    intc::Intc,
+    intc::{Intc, Interrupt},
     iop_dma::IopDma,
     iop_intc::IopIntc,
     iop_timers::IopTimers,
@@ -39,6 +40,17 @@ pub(crate) const BIOS_BASE: u32 = 0x1fc0_0000;
 pub(crate) const BIOS_END: u32 = 0x2000_0000;
 /// GIF FIFO (PATH3 by direct stores).
 const GIF_FIFO: u32 = 0x1000_6000;
+/// VIF0/VIF1 register blocks.
+const VIF0_BASE: u32 = 0x1000_3800;
+const VIF1_BASE: u32 = 0x1000_3c00;
+const VIF_END: u32 = 0x1000_4000;
+/// VIF0/VIF1 FIFOs (quadword stores).
+const VIF0_FIFO: u32 = 0x1000_4000;
+const VIF1_FIFO: u32 = 0x1000_5000;
+/// VU memories: VU0 micro, VU0 data (4 KiB each, mirrored over 16 KiB),
+/// VU1 micro, VU1 data (16 KiB each).
+const VU_BASE: u32 = 0x1100_0000;
+const VU_END: u32 = 0x1101_0000;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
 
@@ -60,6 +72,14 @@ pub struct SystemBus {
     pub sif: Sif,
     /// Graphics Synthesizer.
     pub gs: Gs,
+    /// VU0 and VU1 memories.
+    pub vu: [VuMemory; 2],
+    /// VIF0 and VIF1.
+    pub vif: [Vif; 2],
+    /// Scratch buffer for VIF outputs.
+    vif_output: Vec<VifOutput>,
+    /// VIF DMA progress (channels 0 and 1).
+    pub(crate) vif_dma: [crate::vif_dma::VifDma; 2],
     /// Pending timed events.
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
@@ -104,6 +124,10 @@ impl SystemBus {
             timers: Timers::default(),
             sif: Sif::default(),
             gs: Gs::default(),
+            vu: [VuMemory::vu0(), VuMemory::vu1()],
+            vif: [Vif::new(0), Vif::new(1)],
+            vif_output: Vec::new(),
+            vif_dma: Default::default(),
             scheduler: Scheduler::default(),
             now: 0,
             mch: Mch::default(),
@@ -167,6 +191,10 @@ impl SystemBus {
             BIOS_BASE..BIOS_END => self.bios.read(addr - BIOS_BASE),
             IO_BASE..IO_END => self.io_read(addr),
             GS_BASE..GS_END => self.gs_read(addr),
+            VU_BASE..VU_END => {
+                let (memory, offset) = self.vu_memory(addr);
+                std::array::from_fn(|k| memory[(offset + k) & (memory.len() - 1)])
+            }
             _ if in_window(addr, IOP_RAM_BASE, IOP_RAM_SIZE) => {
                 self.iop_ram.read(addr - IOP_RAM_BASE)
             }
@@ -182,12 +210,62 @@ impl SystemBus {
         match addr {
             IO_BASE..IO_END => self.io_write(addr, bytes),
             GS_BASE..GS_END => self.gs_write(addr, bytes),
+            VU_BASE..VU_END => {
+                let (memory, offset) = self.vu_memory(addr);
+                let mask = memory.len() - 1;
+                for (k, byte) in bytes.into_iter().enumerate() {
+                    memory[(offset + k) & mask] = byte;
+                }
+            }
             _ if in_window(addr, IOP_RAM_BASE, IOP_RAM_SIZE) => {
                 self.iop_ram.write(addr - IOP_RAM_BASE, bytes);
             }
             // The boot ROM is read-only; unmapped writes are recorded.
             _ => self.unhandled.record(addr, Some(low_word(&bytes))),
         }
+    }
+
+    /// The VU memory at `addr` and the offset into it.
+    fn vu_memory(&mut self, addr: u32) -> (&mut [u8], usize) {
+        let offset = (addr & 0x3fff) as usize;
+        let unit = &mut self.vu[((addr >> 15) & 1) as usize];
+        let memory = if addr & 0x4000 == 0 { &mut unit.micro } else { &mut unit.data };
+        (memory, offset)
+    }
+
+    /// Feeds words to VIF `unit` and carries out what it asks for.
+    pub(crate) fn write_vif(&mut self, unit: usize, words: &[u32], from_dma: bool) {
+        let mut output = std::mem::take(&mut self.vif_output);
+        self.vif[unit].write(words, &mut self.vu[unit], &mut output, from_dma);
+        self.apply_vif_output(unit, &mut output);
+        self.vif_output = output;
+    }
+
+    fn apply_vif_output(&mut self, unit: usize, output: &mut Vec<VifOutput>) {
+        for item in output.drain(..) {
+            match item {
+                VifOutput::Gif(qword) => self.gs.write_gif(qword),
+                VifOutput::Interrupt => {
+                    let line = if unit == 0 { Interrupt::Vif0 } else { Interrupt::Vif1 };
+                    self.intc.raise(line);
+                }
+                // No VU execution yet: the program counts as finished.
+                VifOutput::Microprogram(_) => {}
+                // Unmasking lets a waiting GIF DMA run at the next event batch.
+                VifOutput::MaskPath3(_) => {}
+            }
+        }
+        if self.gs.take_interrupt() {
+            self.intc.raise(Interrupt::Gs);
+        }
+        self.mark_lines_dirty();
+    }
+
+    fn vif_register_write(&mut self, unit: usize, offset: u32, value: u32) {
+        let mut output = std::mem::take(&mut self.vif_output);
+        self.vif[unit].write_register(offset, value, &mut self.vu[unit], &mut output);
+        self.apply_vif_output(unit, &mut output);
+        self.vif_output = output;
     }
 
     /// MMIO reads are performed per 32-bit register.
@@ -209,13 +287,21 @@ impl SystemBus {
     /// shifted into position with zeroes elsewhere. Quadword stores to the
     /// GIF FIFO go straight to the GS.
     fn io_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
-        if N == 16 && addr & !0xf == GIF_FIFO {
+        if N == 16 && matches!(addr & !0xf, GIF_FIFO | VIF0_FIFO | VIF1_FIFO) {
             let qword = u128::from_le_bytes(bytes[..16].try_into().expect("N == 16"));
-            self.gs.write_gif(qword);
-            if self.gs.take_interrupt() {
-                self.intc.raise(crate::intc::Interrupt::Gs);
+            match addr & !0xf {
+                GIF_FIFO => {
+                    self.gs.write_gif(qword);
+                    if self.gs.take_interrupt() {
+                        self.intc.raise(Interrupt::Gs);
+                    }
+                    self.mark_lines_dirty();
+                }
+                fifo => {
+                    let words: [u32; 4] = std::array::from_fn(|k| (qword >> (32 * k)) as u32);
+                    self.write_vif(usize::from(fifo == VIF1_FIFO), &words, false);
+                }
             }
-            self.mark_lines_dirty();
             return;
         }
         if N >= 4 {
@@ -232,6 +318,10 @@ impl SystemBus {
     fn io_read32(&mut self, addr: u32) -> u32 {
         let value = match addr {
             TIMERS_BASE..TIMERS_END => Some(self.timers.read(addr, self.now)),
+            VIF0_BASE..VIF_END => {
+                let unit = usize::from(addr >= VIF1_BASE);
+                Some(self.vif[unit].read(addr & 0x3ff))
+            }
             _ => self
                 .intc
                 .read(addr)
@@ -254,6 +344,10 @@ impl SystemBus {
             }
             TIMERS_BASE..TIMERS_END => {
                 self.timers.write(addr, value, self.now, &mut self.scheduler);
+                true
+            }
+            VIF0_BASE..VIF_END => {
+                self.vif_register_write(usize::from(addr >= VIF1_BASE), addr & 0x3ff, value);
                 true
             }
             _ => {

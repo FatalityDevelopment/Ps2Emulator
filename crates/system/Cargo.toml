@@ -14,6 +14,7 @@ ps2-iop = { path = "../iop" }
 ps2-cdvd = { path = "../cdvd" }
 ps2-sio2 = { path = "../sio2" }
 ps2-spu2 = { path = "../spu2" }
+ps2-vu = { path = "../vu" }
 
 [lints]
 workspace = true
