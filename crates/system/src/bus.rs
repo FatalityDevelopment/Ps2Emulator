@@ -8,7 +8,7 @@ use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
 use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
-use ps2_vu::{Vif, VifOutput, Vu, VuMemory, VuOutput, vif_reg};
+use ps2_vu::{MICRO_BUDGET, Vif, VifOutput, Vu, Vu1Request, VuMemory, VuOutput, vif_reg};
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
@@ -51,9 +51,6 @@ const VIF1_FIFO: u32 = 0x1000_5000;
 /// VU1 micro, VU1 data (16 KiB each).
 const VU_BASE: u32 = 0x1100_0000;
 const VU_END: u32 = 0x1101_0000;
-/// Instruction pairs a microprogram may run per start before it is
-/// abandoned (a runaway program must not hang the emulator).
-const VU_BUDGET: u64 = 1 << 24;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
 
@@ -279,7 +276,7 @@ impl SystemBus {
         core.itop = vif.read(vif_reg::ITOP);
         core.start(pc);
         let mut output = std::mem::take(&mut self.vu_output);
-        core.run(&mut self.vu[unit], VU_BUDGET, &mut output);
+        core.run(&mut self.vu[unit], MICRO_BUDGET, &mut output);
         for item in output.drain(..) {
             match item {
                 VuOutput::Kick(addr) => self.xgkick(addr),
@@ -475,6 +472,19 @@ impl Bus for SystemBus {
     bus_access!(read32, write32, u32);
     bus_access!(read64, write64, u64);
     bus_access!(read128, write128, u128);
+
+    fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {
+        let [vu0, _] = &mut self.vu_core;
+        let [memory, _] = &mut self.vu;
+        Some((vu0, memory))
+    }
+
+    fn vu1_request(&mut self, request: Vu1Request) {
+        match request {
+            Vu1Request::Start(pc) => self.run_microprogram(1, Some(pc)),
+            Vu1Request::Reset => self.vu_core[1] = Vu::default(),
+        }
+    }
 }
 
 #[cfg(test)]

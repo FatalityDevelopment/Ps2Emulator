@@ -131,11 +131,10 @@ per-step work.
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. VU0 macro mode (COP2 in the EE: QMFC2/QMTC2/CFC2/CTC2, VCALLMS, the
-   VPU_STAT/FBRST control registers) and VU timing (Q/P latency, flag
-   delays) where games depend on it; then SPR and IPU DMA. GS leftovers:
+2. SPR (scratchpad) DMA and IPU DMA; VU timing (Q/P latency, flag
+   delays, concurrent VU execution) where games depend on it. GS leftovers:
    mipmapping, dithering, antialiasing, local→host transfers.
-   VIF0/VIF1, VU micro mode and PATH1/2/3 are done.
+   VIF0/VIF1, VU micro and macro mode (COP2) and PATH1/2/3 are done.
    SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
    done; EE DMA tag helpers are shared in `ee_dma.rs`.
 3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), then

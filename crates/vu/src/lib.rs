@@ -14,5 +14,5 @@ mod micro;
 mod vif;
 
 pub use memory::VuMemory;
-pub use micro::{Vu, VuOutput};
+pub use micro::{MICRO_BUDGET, Vu, Vu1Request, VuOutput, control};
 pub use vif::{Vif, VifOutput, reg as vif_reg};

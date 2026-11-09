@@ -16,9 +16,16 @@
 //! round-toward-zero.
 
 mod lower;
+mod macro_mode;
 mod upper;
 
+pub use macro_mode::{Vu1Request, control};
+
 use crate::{VuMemory, float};
+
+/// Instruction pairs a microprogram may run per start before it is
+/// abandoned (a runaway program must not hang the emulator).
+pub const MICRO_BUDGET: u64 = 1 << 24;
 
 /// `1.0` in VF0.w.
 const ONE: u32 = 0x3f80_0000;
@@ -70,6 +77,10 @@ pub struct Vu {
     pub top: u32,
     /// See `top`.
     pub itop: u32,
+    /// `CMSAR0`: start address for `VCALLMSR` (VU0, instruction units).
+    pub cmsar0: u16,
+    /// `FBRST`: the DE/TE enable bits that are kept (VU0 register).
+    pub fbrst: u32,
     running: bool,
     /// Target of a branch taken by the previous pair.
     delayed_branch: Option<u32>,
@@ -97,6 +108,8 @@ impl Default for Vu {
             pc: 0,
             top: 0,
             itop: 0,
+            cmsar0: 0,
+            fbrst: 0,
             running: false,
             delayed_branch: None,
             ending: false,
