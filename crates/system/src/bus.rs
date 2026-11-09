@@ -5,16 +5,14 @@
 
 use ps2_cdvd::{Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
-use ps2_gs::{GS_BASE, GS_END, Gif, Gs};
+use ps2_gs::{GS_BASE, GS_END, Gs};
 use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
-    gif::{GIF_FIFO, GifRegs},
-    gif_dma::GIF_CHANNEL,
-    intc::{Intc, Interrupt},
+    intc::Intc,
     iop_dma::IopDma,
     iop_intc::IopIntc,
     iop_timers::IopTimers,
@@ -39,11 +37,10 @@ const IO_END: u32 = 0x1001_0000;
 const IOP_RAM_BASE: u32 = 0x1c00_0000;
 pub(crate) const BIOS_BASE: u32 = 0x1fc0_0000;
 pub(crate) const BIOS_END: u32 = 0x2000_0000;
+/// GIF FIFO (PATH3 by direct stores).
+const GIF_FIFO: u32 = 0x1000_6000;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
-/// GIF channel `CHCR` and its start bit.
-const GIF_CHCR: u32 = 0x1000_a000;
-const GIF_STR: u32 = 1 << 8;
 
 /// The EE system bus: memories and memory-mapped devices.
 #[derive(Debug)]
@@ -63,12 +60,6 @@ pub struct SystemBus {
     pub sif: Sif,
     /// Graphics Synthesizer.
     pub gs: Gs,
-    /// GIF packet unpacker (feeds `gs`).
-    pub gif: Gif,
-    /// GIF control registers.
-    pub gif_regs: GifRegs,
-    /// The GIF DMA chain has seen its last tag.
-    pub(crate) gif_chain_end: bool,
     /// Pending timed events.
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
@@ -113,9 +104,6 @@ impl SystemBus {
             timers: Timers::default(),
             sif: Sif::default(),
             gs: Gs::default(),
-            gif: Gif::default(),
-            gif_regs: GifRegs::default(),
-            gif_chain_end: false,
             scheduler: Scheduler::default(),
             now: 0,
             mch: Mch::default(),
@@ -218,11 +206,19 @@ impl SystemBus {
     }
 
     /// MMIO writes are performed per 32-bit register; narrow writes are
-    /// shifted into position with zeroes elsewhere.
+    /// shifted into position with zeroes elsewhere. Quadword stores to the
+    /// GIF FIFO go straight to the GS.
     fn io_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
-        if addr & !0xf == GIF_FIFO {
-            self.gif_fifo_write(addr, bytes);
-        } else if N >= 4 {
+        if N == 16 && addr & !0xf == GIF_FIFO {
+            let qword = u128::from_le_bytes(bytes[..16].try_into().expect("N == 16"));
+            self.gs.write_gif(qword);
+            if self.gs.take_interrupt() {
+                self.intc.raise(crate::intc::Interrupt::Gs);
+            }
+            self.mark_lines_dirty();
+            return;
+        }
+        if N >= 4 {
             for (k, chunk) in bytes.chunks_exact(4).enumerate() {
                 let value = u32::from_le_bytes(chunk.try_into().unwrap());
                 self.io_write32(addr + 4 * k as u32, value);
@@ -239,7 +235,6 @@ impl SystemBus {
             _ => self
                 .intc
                 .read(addr)
-                .or_else(|| self.gif_regs.read(addr, &self.gif))
                 .or_else(|| self.dmac.read(addr))
                 .or_else(|| self.sif.read(addr))
                 .or_else(|| self.mch.read(addr)),
@@ -266,47 +261,14 @@ impl SystemBus {
                     self.iop_intc.raise(crate::iop_intc::IopInterrupt::Sbus);
                     self.iop_lines_dirty = true;
                 }
-                if let Some(reset) = self.gif_regs.write(addr, value) {
-                    if reset {
-                        self.gif = Gif::default();
-                    }
-                    self.schedule_gif_dma();
-                    true
-                } else if self.dmac.write(addr, value) {
-                    if addr == GIF_CHCR && value & GIF_STR != 0 {
-                        self.gif_chain_end = false;
-                    }
-                    self.schedule_gif_dma();
-                    true
-                } else {
-                    self.intc.write(addr, value)
-                        || self.sif.write(addr, value)
-                        || self.mch.write(addr, value)
-                }
+                self.intc.write(addr, value)
+                    || self.dmac.write(addr, value)
+                    || self.sif.write(addr, value)
+                    || self.mch.write(addr, value)
             }
         };
         if !handled {
             self.unhandled.record(addr, Some(value));
-        }
-    }
-
-    /// Lets a started GIF channel run at the next event check (it may have
-    /// just been started, enabled or unmasked).
-    fn schedule_gif_dma(&mut self) {
-        if self.dmac.channels[GIF_CHANNEL].chcr & GIF_STR != 0 {
-            self.scheduler.schedule(crate::scheduler::Event::GifDma, self.now);
-        }
-    }
-
-    /// PATH3 FIFO: only whole-quadword writes carry GIF data.
-    fn gif_fifo_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
-        let Ok(qword) = <[u8; 16]>::try_from(&bytes[..]) else {
-            self.unhandled.record(addr, Some(low_word(&bytes)));
-            return;
-        };
-        if self.gif.write(&mut self.gs, u128::from_le_bytes(qword)) {
-            self.intc.raise(Interrupt::Gs);
-            self.mark_lines_dirty();
         }
     }
 

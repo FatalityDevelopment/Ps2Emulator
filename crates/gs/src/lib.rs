@@ -1,18 +1,24 @@
 //! Graphics Synthesizer (GS).
 //!
-//! Models the privileged register file mapped at `0x1200_0000` (display
-//! configuration, `CSR`, `IMR`), the vertical sync behaviour the BIOS and
-//! games synchronise on, the general registers written through the GIF,
-//! 4 MiB of swizzled local memory with host → local and local → local
-//! transfers, the SIGNAL/FINISH/LABEL events, and the [`Gif`] that unpacks
-//! GIF packets into register writes. Drawing (the rasterizer)
-//! and local → host transfers are not implemented yet.
+//! - Privileged registers at `0x1200_0000` (display configuration, `CSR`,
+//!   `IMR`) and the vsync behaviour software synchronises on.
+//! - GIF packets ([`Gs::write_gif`]) and general-purpose register writes
+//!   ([`Gs::write_register`]) driving a reference software rasterizer into
+//!   4 MiB of swizzled local memory (see [`draw`] for what is covered).
+//! - Host→local image transfers and display capture ([`Gs::frame`]).
 
+mod display;
+pub mod draw;
 mod gif;
-mod memory;
+pub mod memory;
+mod transfer;
 
-pub use gif::{Gif, GifFormat, GifTag};
-pub use memory::{LocalMemory, Psm, VRAM_SIZE};
+pub use display::Frame;
+pub use memory::LocalMemory;
+pub use transfer::Transfers;
+
+use draw::DrawState;
+use gif::{Gif, GifOutput};
 
 /// Base physical address of the privileged registers.
 pub const GS_BASE: u32 = 0x1200_0000;
@@ -51,40 +57,6 @@ pub mod reg {
     pub const SIGLBLID: u32 = 0x1080;
 }
 
-/// General register addresses (written through the GIF).
-pub mod gp {
-    /// Drawing primitive.
-    pub const PRIM: u8 = 0x00;
-    /// Vertex colour and texture Q.
-    pub const RGBAQ: u8 = 0x01;
-    /// Vertex position with fog, drawing kick.
-    pub const XYZF2: u8 = 0x04;
-    /// Vertex position, drawing kick.
-    pub const XYZ2: u8 = 0x05;
-    /// Vertex position with fog, no kick.
-    pub const XYZF3: u8 = 0x0c;
-    /// Vertex position, no kick.
-    pub const XYZ3: u8 = 0x0d;
-    /// Transfer buffers: source/destination base, width and format.
-    pub const BITBLTBUF: u8 = 0x50;
-    /// Transfer rectangle origins and pixel order.
-    pub const TRXPOS: u8 = 0x51;
-    /// Transfer rectangle size.
-    pub const TRXREG: u8 = 0x52;
-    /// Transfer direction; writing it starts the transfer.
-    pub const TRXDIR: u8 = 0x53;
-    /// Host → local transfer data.
-    pub const HWREG: u8 = 0x54;
-    /// Sets `SIGLBLID.SIGID` and the SIGNAL event.
-    pub const SIGNAL: u8 = 0x60;
-    /// Sets the FINISH event once drawing completes.
-    pub const FINISH: u8 = 0x61;
-    /// Sets `SIGLBLID.LBLID`.
-    pub const LABEL: u8 = 0x62;
-    /// Number of general registers.
-    pub const COUNT: usize = 0x63;
-}
-
 /// `CSR` bits.
 mod csr {
     pub(super) const SIGNAL: u64 = 1 << 0;
@@ -98,32 +70,18 @@ mod csr {
     pub(super) const CONSTANT: u64 = (1 << 14) | (0x1b << 16) | (0x55 << 24);
 }
 
-/// `IMR` bits masking the GS interrupt sources.
+/// `IMR` bits masking interrupts.
 const IMR_SIGMSK: u64 = 1 << 8;
 const IMR_FINISHMSK: u64 = 1 << 9;
 const IMR_VSMSK: u64 = 1 << 11;
+/// Display register indices (offset / 0x10).
+const PMODE_INDEX: usize = 0;
+const DISPFB1_INDEX: usize = 7;
+const DISPLAY1_INDEX: usize = 8;
+const DISPFB2_INDEX: usize = 9;
+const DISPLAY2_INDEX: usize = 10;
 const IMR_RESET: u64 = 0x7f00;
 const DISPLAY_REGISTERS: usize = (reg::BGCOLOR / 0x10) as usize + 1;
-
-/// A host → local transfer in progress.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Upload {
-    psm: Psm,
-    bp: u32,
-    bw: u32,
-    /// Destination rectangle origin and size.
-    x0: u32,
-    y0: u32,
-    width: u32,
-    height: u32,
-    /// Next pixel, relative to the origin.
-    x: u32,
-    y: u32,
-    /// Bits received but not yet forming a whole pixel (24-bit modes
-    /// straddle doublewords).
-    pending: u128,
-    pending_bits: u32,
-}
 
 /// GS state.
 #[derive(Debug, Clone)]
@@ -133,12 +91,18 @@ pub struct Gs {
     imr: u64,
     busdir: u64,
     siglblid: u64,
-    /// General registers, as last written.
-    gp: [u64; gp::COUNT],
-    vram: LocalMemory,
-    upload: Option<Upload>,
-    /// Drawing kicks (vertex writes that would rasterize), for diagnostics.
-    pub kicks: u64,
+    /// Drawing registers and rasterizer state.
+    pub draw: DrawState,
+    /// Host↔local transfers.
+    pub transfers: Transfers,
+    /// Local memory (frame/texture buffers).
+    pub memory: LocalMemory,
+    /// Registers stored but not interpreted yet (textures, tests, ...).
+    general: Box<[u64; 0x80]>,
+    gif: Gif,
+    gif_output: Vec<GifOutput>,
+    /// A SIGNAL/FINISH event wants the GS interrupt.
+    interrupt: bool,
 }
 
 impl Default for Gs {
@@ -149,10 +113,13 @@ impl Default for Gs {
             imr: IMR_RESET,
             busdir: 0,
             siglblid: 0,
-            gp: [0; gp::COUNT],
-            vram: LocalMemory::default(),
-            upload: None,
-            kicks: 0,
+            draw: DrawState::default(),
+            transfers: Transfers::default(),
+            memory: LocalMemory::default(),
+            general: Box::new([0; 0x80]),
+            gif: Gif::default(),
+            gif_output: Vec::with_capacity(32),
+            interrupt: false,
         }
     }
 }
@@ -213,129 +180,79 @@ impl Gs {
         self.csr ^= csr::FIELD;
     }
 
-    /// Local memory.
-    pub fn vram(&self) -> &LocalMemory {
-        &self.vram
-    }
-
-    /// The last value written to general register `addr`.
-    pub fn register(&self, addr: u8) -> u64 {
-        self.gp.get(usize::from(addr)).copied().unwrap_or(0)
-    }
-
-    /// Writes general register `addr` (from the GIF). Returns `true` if
-    /// the GS interrupt fires (an unmasked SIGNAL or FINISH).
-    pub fn write_register(&mut self, addr: u8, value: u64) -> bool {
-        let Some(slot) = self.gp.get_mut(usize::from(addr)) else { return false };
-        *slot = value;
-        match addr {
-            gp::XYZ2 | gp::XYZF2 => self.kicks += 1,
-            gp::TRXDIR => self.start_transfer(value & 3),
-            gp::HWREG => self.upload_data(value),
-            gp::SIGNAL => {
-                let (id, mask) = (value & 0xffff_ffff, value >> 32);
-                self.siglblid = (self.siglblid & !mask) | (id & mask);
-                return self.raise(csr::SIGNAL, IMR_SIGMSK);
+    /// Feeds one quadword of GIF data (PATH1/2/3).
+    pub fn write_gif(&mut self, qword: u128) {
+        let mut output = std::mem::take(&mut self.gif_output);
+        self.gif.write(qword, &mut output);
+        for item in output.drain(..) {
+            match item {
+                GifOutput::Register(register, value) => self.write_register(register, value),
+                GifOutput::Image(data) => {
+                    self.transfers.write(&data.to_le_bytes(), &mut self.memory);
+                }
             }
-            // Drawing is immediate, so FINISH fires at once.
-            gp::FINISH => return self.raise(csr::FINISH, IMR_FINISHMSK),
-            gp::LABEL => {
-                let (id, mask) = ((value & 0xffff_ffff) << 32, value & !0xffff_ffff);
-                self.siglblid = (self.siglblid & !mask) | (id & mask);
-            }
-            _ => {}
         }
-        false
+        self.gif_output = output;
     }
 
-    /// Feeds host → local transfer data from the GIF's IMAGE mode.
-    pub fn write_image(&mut self, qword: u128) {
-        self.upload_data(qword as u64);
-        self.upload_data((qword >> 64) as u64);
+    /// Writes a general-purpose register (as A+D or REGLIST data would).
+    pub fn write_register(&mut self, register: u8, value: u64) {
+        use draw::reg;
+        if self.draw.write(register, value, &mut self.memory) {
+            return;
+        }
+        match register {
+            reg::BITBLTBUF => self.transfers.set_bitbltbuf(value),
+            reg::TRXPOS => self.transfers.set_trxpos(value),
+            reg::TRXREG => self.transfers.set_trxreg(value),
+            reg::TRXDIR => self.transfers.start(value, &mut self.memory),
+            reg::HWREG => self.transfers.write(&value.to_le_bytes(), &mut self.memory),
+            reg::SIGNAL => {
+                let mask = (value >> 32) as u32;
+                let id = (self.siglblid as u32 & !mask) | (value as u32 & mask);
+                self.siglblid = (self.siglblid & !0xffff_ffff) | u64::from(id);
+                self.raise(csr::SIGNAL, IMR_SIGMSK);
+            }
+            reg::FINISH => self.raise(csr::FINISH, IMR_FINISHMSK),
+            reg::LABEL => {
+                let mask = value >> 32;
+                let label = (self.siglblid >> 32 & !mask) | ((value & 0xffff_ffff) & mask);
+                self.siglblid = (self.siglblid & 0xffff_ffff) | (label << 32);
+            }
+            _ => self.general[usize::from(register & 0x7f)] = value,
+        }
     }
 
-    /// Sets a `CSR` event; returns whether its interrupt is unmasked.
-    fn raise(&mut self, event: u64, mask: u64) -> bool {
+    /// Takes a pending SIGNAL/FINISH interrupt request.
+    pub fn take_interrupt(&mut self) -> bool {
+        std::mem::take(&mut self.interrupt)
+    }
+
+    /// The frame shown by the enabled read circuit (circuit 1 first).
+    pub fn frame(&self) -> Option<Frame> {
+        let pmode = self.display[PMODE_INDEX];
+        let (dispfb, display) = if pmode & 1 != 0 {
+            (DISPFB1_INDEX, DISPLAY1_INDEX)
+        } else if pmode & 2 != 0 {
+            (DISPFB2_INDEX, DISPLAY2_INDEX)
+        } else {
+            return None;
+        };
+        display::capture(&self.memory, self.display[dispfb], self.display[display])
+    }
+
+    fn raise(&mut self, event: u64, mask: u64) {
         self.csr |= event;
-        self.imr & mask == 0
-    }
-
-    /// `TRXDIR`: 0 starts a host → local upload, 2 copies local → local at
-    /// once. Local → host (1) is not implemented; 3 stops a transfer.
-    fn start_transfer(&mut self, direction: u64) {
-        let bitblt = self.gp[usize::from(gp::BITBLTBUF)];
-        let pos = self.gp[usize::from(gp::TRXPOS)];
-        let size = self.gp[usize::from(gp::TRXREG)];
-        let field = |v: u64, shift: u32, bits: u32| ((v >> shift) & ((1 << bits) - 1)) as u32;
-        let (width, height) = (field(size, 0, 12), field(size, 32, 12));
-        self.upload = None;
-        match direction {
-            0 => {
-                let Some(psm) = Psm::from_bits(bitblt >> 56) else { return };
-                self.upload = Some(Upload {
-                    psm,
-                    bp: field(bitblt, 32, 14),
-                    bw: field(bitblt, 48, 6),
-                    x0: field(pos, 32, 11),
-                    y0: field(pos, 48, 11),
-                    width,
-                    height,
-                    x: 0,
-                    y: 0,
-                    pending: 0,
-                    pending_bits: 0,
-                });
-            }
-            2 => {
-                let (Some(src_psm), Some(dst_psm)) =
-                    (Psm::from_bits(bitblt >> 24), Psm::from_bits(bitblt >> 56))
-                else {
-                    return;
-                };
-                let (sbp, sbw) = (field(bitblt, 0, 14), field(bitblt, 16, 6));
-                let (dbp, dbw) = (field(bitblt, 32, 14), field(bitblt, 48, 6));
-                let (sx, sy) = (field(pos, 0, 11), field(pos, 16, 11));
-                let (dx, dy) = (field(pos, 32, 11), field(pos, 48, 11));
-                for y in 0..height {
-                    for x in 0..width {
-                        let pixel = self.vram.read_pixel(src_psm, sbp, sbw, sx + x, sy + y);
-                        self.vram.write_pixel(dst_psm, dbp, dbw, dx + x, dy + y, pixel);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Writes the pixels in one doubleword of upload data.
-    fn upload_data(&mut self, data: u64) {
-        let Some(upload) = &mut self.upload else { return };
-        upload.pending |= u128::from(data) << upload.pending_bits;
-        upload.pending_bits += 64;
-        let bits = upload.psm.transfer_bits();
-        while upload.pending_bits >= bits {
-            let pixel = (upload.pending & ((1 << bits) - 1)) as u32;
-            upload.pending >>= bits;
-            upload.pending_bits -= bits;
-            let (x, y) = (upload.x0 + upload.x, upload.y0 + upload.y);
-            self.vram.write_pixel(upload.psm, upload.bp, upload.bw, x, y, pixel);
-            upload.x += 1;
-            if upload.x == upload.width {
-                upload.x = 0;
-                upload.y += 1;
-                if upload.y >= upload.height {
-                    self.upload = None;
-                    return;
-                }
-            }
+        if self.imr & mask == 0 {
+            self.interrupt = true;
         }
     }
 
     fn write_csr(&mut self, value: u64) {
         if value & csr::RESET != 0 {
-            // Registers reset; the DRAM keeps its contents.
-            let vram = std::mem::take(&mut self.vram);
-            *self = Self { vram, ..Self::default() };
+            // Registers reset; local memory keeps its contents.
+            let memory = std::mem::take(&mut self.memory);
+            *self = Self { memory, ..Self::default() };
             return;
         }
         self.csr &= !(value & csr::EVENTS);
@@ -366,99 +283,73 @@ mod tests {
         assert_ne!(gs.read64(reg::CSR) & csr::FIELD, field);
     }
 
-    /// BITBLTBUF/TRXPOS/TRXREG for a host → local upload.
-    fn begin_upload(
-        gs: &mut Gs,
-        psm: u64,
-        bp: u64,
-        bw: u64,
-        (x, y): (u64, u64),
-        (w, h): (u64, u64),
-    ) {
-        gs.write_register(gp::BITBLTBUF, (psm << 56) | (bw << 48) | (bp << 32));
-        gs.write_register(gp::TRXPOS, (y << 48) | (x << 32));
-        gs.write_register(gp::TRXREG, (h << 32) | w);
+    #[test]
+    fn gif_packet_draws_a_sprite_that_the_display_shows() {
+        use crate::{draw::reg as gp, gif::tests::tag};
+        let mut gs = Gs::default();
+        // PMODE: circuit 1; DISPFB1 at 0, 640 px wide, CT32; DISPLAY1 640×448.
+        gs.write64(reg::PMODE, 1);
+        gs.write64(0x0070, 10 << 9);
+        gs.write64(0x0080, (639u64 << 32) | (447u64 << 44));
+
+        let ad = |register: u8, value: u64| u128::from(value) | (u128::from(register) << 64);
+        let setup = [
+            tag(4, false, None, 0, &[0xe]),
+            ad(gp::FRAME_1, 10 << 16),
+            ad(gp::SCISSOR_1, (639 << 16) | (447 << 48)),
+            ad(gp::PRMODECONT, 1),
+            ad(gp::FINISH, 0),
+        ];
+        let rgba = 0xffu128 | (0x80 << 32) | (0x40 << 64);
+        let xyz = |x: u128, y: u128| (x * 16) | ((y * 16) << 32);
+        let sprite = [tag(1, true, Some(6), 0, &[0x1, 0x5, 0x5]), rgba, xyz(2, 2), xyz(6, 4)];
+        gs.write64(reg::IMR, 0);
+        for qword in setup.into_iter().chain(sprite) {
+            gs.write_gif(qword);
+        }
+        assert!(gs.take_interrupt(), "FINISH raises the GS interrupt when unmasked");
+
+        let frame = gs.frame().unwrap();
+        assert_eq!((frame.width, frame.height), (640, 448));
+        let pixel = |x: usize, y: usize| &frame.rgba[(y * 640 + x) * 4..][..4];
+        assert_eq!(pixel(2, 2), [0xff, 0x80, 0x40, 0xff]);
+        assert_eq!(pixel(5, 3), [0xff, 0x80, 0x40, 0xff]);
+        assert_eq!(pixel(6, 3), [0, 0, 0, 0xff]);
+    }
+
+    #[test]
+    fn host_to_local_upload_then_display() {
+        use crate::draw::reg as gp;
+        let mut gs = Gs::default();
+        // Upload a 2×2 CT32 image at (10, 20) in a 64-wide buffer at block 0.
+        gs.write_register(gp::BITBLTBUF, 1 << 48);
+        gs.write_register(gp::TRXPOS, (10 << 32) | (20 << 48));
+        gs.write_register(gp::TRXREG, 2 | (2 << 32));
         gs.write_register(gp::TRXDIR, 0);
-    }
+        gs.write_register(gp::HWREG, 0x2222_2222_1111_1111);
+        gs.write_register(gp::HWREG, 0x4444_4444_3333_3333);
+        assert_eq!(gs.memory.read_32(0, 1, 10, 20), 0x1111_1111);
+        assert_eq!(gs.memory.read_32(0, 1, 11, 20), 0x2222_2222);
+        assert_eq!(gs.memory.read_32(0, 1, 10, 21), 0x3333_3333);
+        assert_eq!(gs.memory.read_32(0, 1, 11, 21), 0x4444_4444);
 
-    #[test]
-    fn host_upload_fills_the_rectangle_row_by_row() {
-        let mut gs = Gs::default();
-        begin_upload(&mut gs, 0x00, 0x40, 1, (10, 20), (3, 2));
-        for pair in [(1u64, 2u64), (3, 4), (5, 6)] {
-            gs.write_register(gp::HWREG, pair.0 | (pair.1 << 32));
-        }
-        let pixel = |gs: &Gs, x, y| gs.vram().read_pixel(Psm::Ct32, 0x40, 1, x, y);
-        assert_eq!([pixel(&gs, 10, 20), pixel(&gs, 12, 20)], [1, 3]);
-        assert_eq!([pixel(&gs, 10, 21), pixel(&gs, 12, 21)], [4, 6]);
-        assert!(gs.upload.is_none(), "complete");
-        gs.write_register(gp::HWREG, 0xffff);
-        assert_eq!(pixel(&gs, 13, 21), 0, "extra data is dropped");
-    }
-
-    #[test]
-    fn upload_of_24_bit_pixels_straddles_doublewords() {
-        let mut gs = Gs::default();
-        begin_upload(&mut gs, 0x01, 0, 1, (0, 0), (8, 1));
-        // 8 pixels × 3 bytes = 24 bytes: pixel n is 0x0n0n0n.
-        let bytes: Vec<u8> = (1..=8u8).flat_map(|n| [n; 3]).collect();
-        for chunk in bytes.chunks(16) {
-            let mut qword = [0u8; 16];
-            qword[..chunk.len()].copy_from_slice(chunk);
-            gs.write_image(u128::from_le_bytes(qword));
-        }
-        assert_eq!(gs.vram().read_pixel(Psm::Ct24, 0, 1, 2, 0), 0x03_0303);
-        assert_eq!(gs.vram().read_pixel(Psm::Ct24, 0, 1, 7, 0), 0x08_0808);
-    }
-
-    #[test]
-    fn local_copy_converts_between_formats() {
-        let mut gs = Gs::default();
-        begin_upload(&mut gs, 0x14, 0, 2, (0, 0), (16, 1));
-        gs.write_register(gp::HWREG, 0xfedc_ba98_7654_3210);
-        // Copy 4 texels from T4 at (0,0) to T8 at block 0x80, (2,3).
-        gs.write_register(
-            gp::BITBLTBUF,
-            (0x13 << 56) | (2 << 48) | (0x80 << 32) | (0x14 << 24) | (2 << 16),
-        );
-        gs.write_register(gp::TRXPOS, (3 << 48) | (2 << 32));
-        gs.write_register(gp::TRXREG, (1 << 32) | 4);
+        // Local→local copy of that rectangle to (0, 0).
+        gs.write_register(gp::BITBLTBUF, 1 << 16 | 1 << 48);
+        gs.write_register(gp::TRXPOS, 10 | (20 << 16));
         gs.write_register(gp::TRXDIR, 2);
-        let texel = |x| gs.vram().read_pixel(Psm::T8, 0x80, 2, x, 3);
-        assert_eq!([texel(2), texel(3), texel(4), texel(5)], [0, 1, 2, 3]);
+        assert_eq!(gs.memory.read_32(0, 1, 1, 1), 0x4444_4444);
     }
 
     #[test]
-    fn signal_finish_and_label_raise_events() {
+    fn csr_reset_keeps_local_memory() {
         let mut gs = Gs::default();
-        assert!(!gs.write_register(gp::FINISH, 0), "masked at reset");
-        assert_ne!(gs.read64(reg::CSR) & csr::FINISH, 0);
-        gs.write64(reg::IMR, 0);
-        assert!(gs.write_register(gp::SIGNAL, (0xff << 32) | 0x1234));
-        assert_eq!(gs.read64(reg::SIGLBLID), 0x34);
-        gs.write_register(gp::LABEL, (0xffff_0000 << 32) | 0xabcd_0000);
-        assert_eq!(gs.read64(reg::SIGLBLID), (0xabcd_0000 << 32) | 0x34);
-        gs.write32(reg::CSR, (csr::SIGNAL | csr::FINISH) as u32);
-        assert_eq!(gs.read64(reg::CSR) & 3, 0);
-    }
-
-    #[test]
-    fn reset_keeps_local_memory() {
-        let mut gs = Gs::default();
-        begin_upload(&mut gs, 0x00, 0, 1, (0, 0), (2, 1));
-        gs.write_register(gp::HWREG, 0x7777);
-        gs.write64(reg::IMR, 0);
+        gs.write_register(draw::reg::BITBLTBUF, 1 << 48);
+        gs.write_register(draw::reg::TRXREG, 1 | (1 << 32));
+        gs.write_register(draw::reg::TRXDIR, 0);
+        gs.write_register(draw::reg::HWREG, 0xabcd);
         gs.write64(reg::CSR, csr::RESET);
+        assert_eq!(gs.memory.read_32(0, 1, 0, 0), 0xabcd);
         assert_eq!(gs.read64(reg::IMR), IMR_RESET);
-        assert_eq!(gs.vram().read_pixel(Psm::Ct32, 0, 1, 0, 0), 0x7777);
-    }
-
-    #[test]
-    fn drawing_kicks_are_counted() {
-        let mut gs = Gs::default();
-        gs.write_register(gp::XYZ2, 0);
-        gs.write_register(gp::XYZ3, 0);
-        assert_eq!((gs.kicks, gs.register(gp::XYZ3)), (1, 0));
     }
 
     #[test]

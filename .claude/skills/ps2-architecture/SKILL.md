@@ -61,15 +61,12 @@ crates/
   system/    ps2-system: `System` (owns every component, runs events),
              `SystemBus` (EE physical memory map), `Memory<SIZE>`, BIOS/ROMDIR,
              `Scheduler`, EE timers, INTC, DMAC + SIF register files, MCH
-             (RDRAM init handshake), ELF loader. `ee_dma.rs` holds DMA
-             tag/source-chain helpers; `gif_dma.rs` runs channel 2 from
-             `Event::GifDma`, `gif.rs` the GIF registers and FIFO port.
-  gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`;
-             general registers (as written; XYZ2/XYZF2 kicks only
-             counted), 4 MiB VRAM with every PSM swizzle (`memory.rs`,
-             bit permutations of PCSX2's tables), TRXDIR host→local and
-             local→local transfers, SIGNAL/FINISH/LABEL; `Gif`
-             (`gif.rs`) unpacks PACKED/REGLIST/IMAGE packets into it.
+             (RDRAM init handshake), ELF loader.
+  gs/        ps2-gs: privileged registers, vsync/field, `VideoTiming`; GIF
+             parser (PACKED/REGLIST/IMAGE); 4 MiB local memory with PSMCT32
+             swizzle; reference rasterizer (points, lines, flat/Gouraud
+             triangles, strips, fans, sprites; XYOFFSET, scissor, FBMSK);
+             host→local and local→local transfers; display capture.
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
@@ -122,10 +119,12 @@ per-step work.
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. GS rasterizer (sprites/triangles into VRAM, then the display
-   circuit reading PMODE/DISPFB to show a frame), local → host transfers.
-3. DMAC transfers: SPR, VIF, IPU; VIF/VU1 (PATH1/PATH2). SIF0/SIF1 and
-   GIF/PATH3 are done.
+2. GS features: textures (TEX0/CLUT and the other PSM swizzles), depth
+   test, alpha blending/test, fog; then VIF/VU1 (PATH1/2), SPR and IPU DMA.
+   SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
+   done; EE DMA tag helpers are shared in `ee_dma.rs`.
+3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), local →
+   host transfers, then pads/memcards polish.
 
 ## Design rules
 

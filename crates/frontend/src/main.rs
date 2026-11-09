@@ -63,6 +63,22 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(path) = &args.memcard {
         save_memcard(&system, path)?;
     }
+    if let Some(path) = &args.screenshot {
+        save_screenshot(&system, path)?;
+    }
+    Ok(())
+}
+
+/// Writes the displayed frame as a binary PPM (P6) image.
+fn save_screenshot(system: &System, path: &Path) -> Result<(), String> {
+    let Some(frame) = system.bus.gs.frame() else {
+        println!("no screenshot: the display is off or uses an unsupported format");
+        return Ok(());
+    };
+    let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+    ppm.extend(frame.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+    std::fs::write(path, ppm).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("screenshot {}x{} saved to {}", frame.width, frame.height, path.display());
     Ok(())
 }
 
