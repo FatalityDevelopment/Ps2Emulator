@@ -74,5 +74,7 @@ reason is documented on the same line.
   never `--reset-author`. Verify with `git log -1 --format='%an <%ae> / %cn <%ce>'`.
 
 - Small, focused commits with an imperative subject (`ee: implement PDIVBW`).
+- Each commit builds and passes `cargo test --workspace` by itself. A change
+  to a shared API and its callers belong in the same commit.
 - Prefix with the crate/area: `ee:`, `iop:`, `gs:`, `ci:`, `docs:`.
 - Never commit BIOS images, game ISOs or other copyrighted binaries.

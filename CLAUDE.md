@@ -24,6 +24,10 @@ devices), `crates/gs` (Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
   `--author="TylerDev888 <212452325+TylerDev888@users.noreply.github.com>"` and verify with
   `git log -1 --format='%an <%ae> / %cn <%ce>'`. Co-author trailers are fine.
 - Run fmt, clippy (`-D warnings`) and tests before every commit.
+- **Every commit must build and pass tests on its own** (keeps `git bisect`
+  usable). When splitting work into several commits, check each one before
+  pushing, e.g. with a throwaway `git worktree` per commit running
+  `cargo test --workspace`.
 - Touching a hot path? Run the benchmark before and after and report both.
 - Never commit BIOS dumps, game images or other copyrighted binaries.
 
