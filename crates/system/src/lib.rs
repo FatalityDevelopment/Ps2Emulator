@@ -16,6 +16,7 @@ pub mod memory;
 pub mod scheduler;
 pub mod sif;
 pub mod sif_dma;
+mod sio2_dma;
 mod system;
 pub mod timers;
 pub mod unhandled;
