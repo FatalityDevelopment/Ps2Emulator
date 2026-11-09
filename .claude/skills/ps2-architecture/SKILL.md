@@ -1,0 +1,65 @@
+---
+name: ps2-architecture
+description: PS2 hardware overview, memory map and how this Rust emulator's crates map onto it. Use before designing or adding any new emulated component (EE, IOP, GS, VU, DMAC, timers, SIF, BIOS loading) or when deciding which crate a change belongs in.
+---
+
+# PS2 architecture and project layout
+
+## Hardware at a glance
+
+| Component | Role | Notes |
+|---|---|---|
+| EE (Emotion Engine) | Main CPU, MIPS R5900 @ ~294.912 MHz | 128-bit GPRs, MMI SIMD, COP0, COP1 (FPU), 16 KiB scratchpad |
+| VU0 / VU1 | Vector units | VU0 also usable as COP2 ("macro mode") from the EE |
+| GS | Graphics Synthesizer | Fed by the GIF (PATH1/2/3) |
+| IPU | MPEG-2 decoder | |
+| DMAC | EE DMA controller | 10 channels, drives `INT1` and `CPCOND0` |
+| INTC | EE interrupt controller | drives `INT0` |
+| IOP | I/O processor, MIPS R3000A @ ~36.864 MHz | PS1 CPU; runs SPU2, CDVD, pads, memcards, USB |
+| SIF | EE <-> IOP link | |
+
+## EE physical memory map
+
+| Range | Contents |
+|---|---|
+| `0x0000_0000..0x0200_0000` | Main RAM, 32 MiB |
+| `0x1000_0000..0x1001_0000` | EE hardware registers (timers `0x1000_0000`, IPU `0x1000_2000`, GIF `0x1000_3000`, VIF0/1 `0x1000_3800`/`0x1000_3c00`, DMAC `0x1000_8000`, INTC `0x1000_f000`, SIF `0x1000_f200`) |
+| `0x1100_0000..0x1101_0000` | VU0/VU1 micro and data memory |
+| `0x1200_0000..0x1200_2000` | GS privileged registers |
+| `0x1c00_0000..0x1c20_0000` | IOP RAM (2 MiB) as seen from the EE |
+| `0x1fc0_0000..0x2000_0000` | BIOS ROM (4 MiB) |
+
+Virtual: KSEG0 `0x8000_0000` (cached) and KSEG1 `0xa000_0000` (uncached) map
+the low 512 MiB; `0x7000_0000` is the scratchpad. The core currently uses a
+fixed translation (see `crates/ee/src/memory.rs`); the TLB is stored but not
+yet consulted.
+
+## Crate layout
+
+```
+crates/
+  ee/      ps2-ee: R5900 core (interpreter, COP0, FPU, scratchpad). Talks to the
+           rest of the system only through the `Bus` trait (physical addresses).
+```
+
+Planned crates follow the same pattern (one crate per chip, no cross-crate
+globals): `iop`, `gs`, `vu`, `dmac`, and a `system` crate that owns the bus,
+scheduler and wires components together, plus a frontend binary.
+
+## Design rules
+
+- Each component owns its state; communication happens through narrow traits
+  (`Bus`) or explicit signals (`Ee::set_int0`, `Ee::set_cpcond0`).
+- The interpreter is the reference implementation. Any future cached
+  interpreter or recompiler must be validated against it.
+- Never commit BIOS dumps or game images.
+
+## References
+
+- PS2 dev wiki: https://www.psdevwiki.com/ps2/Main_Page
+- Sibling repos checked out next to this one (read-only references):
+  - `../iris/src/ee/ee_uncached.c` — compact C interpreter, good for decode tables.
+  - `../pcsx2/pcsx2/R5900OpcodeImpl.cpp`, `MMI.cpp`, `FPU.cpp`, `COP0.cpp` —
+    most hardware-accurate behaviour, including edge cases.
+  - `../PX86/PX86.PS2Emulator/` — C# emulator by the same team.
+- Sony "EE Core Instruction Set Manual" and "EE Core User's Manual".
