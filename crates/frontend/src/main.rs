@@ -6,6 +6,7 @@ mod bench;
 use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
 
 use args::{Args, Command};
+use ps2_cdvd::Disc;
 use ps2_ee::{Bus, Instruction, disassemble};
 use ps2_sio2::MemoryCard;
 use ps2_system::{BIOS_SIZE, Bios, System, unhandled::UnhandledLog};
@@ -45,6 +46,17 @@ fn run(args: &Args) -> Result<(), String> {
     };
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);
+    }
+    if let Some(path) = &args.disc {
+        let disc = Disc::open_iso(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!(
+            "disc {}: {:?}, {} sectors, boots {}",
+            path.display(),
+            disc.kind(),
+            disc.sector_count(),
+            disc.boot_path().unwrap_or("(no SYSTEM.CNF)")
+        );
+        system.bus.cdvd.insert_disc(disc);
     }
     execute(&mut system, args);
     if let Some(path) = &args.memcard {
