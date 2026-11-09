@@ -29,6 +29,21 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | `0x1c00_0000..0x1c20_0000` | IOP RAM (2 MiB) as seen from the EE |
 | `0x1fc0_0000..0x2000_0000` | BIOS ROM (4 MiB) |
 
+## IOP physical memory map
+
+| Range | Contents |
+|---|---|
+| `0x0000_0000..0x0080_0000` | IOP RAM, 2 MiB mirrored ×4 |
+| `0x1d00_0000..0x1d00_0100` | SIF registers (IOP side) |
+| `0x1f80_0000..0x1f80_0400` | Scratchpad, 1 KiB |
+| `0x1f80_1070..0x1f80_107c` | IOP INTC (`I_STAT` AND-acknowledged, `I_CTRL` cleared on read) |
+| `0x1f80_1080..0x1f80_1100` | IOP DMA channels 0–6, `DPCR`, `DICR` |
+| `0x1f80_1100..0x1f80_1130` | IOP timers 0–2 (16-bit) |
+| `0x1f80_1480..0x1f80_14b0` | IOP timers 3–5 (32-bit) |
+| `0x1f80_1500..0x1f80_1580` | IOP DMA channels 7–13, `DPCR2`, `DICR2` |
+| `0x1fc0_0000..0x2000_0000` | BIOS ROM (shared with the EE) |
+| `0xfffe_0130` | Cache control |
+
 Virtual: KSEG0 `0x8000_0000` (cached) and KSEG1 `0xa000_0000` (uncached) map
 the low 512 MiB; `0x7000_0000` is the scratchpad. The core currently uses a
 fixed translation (see `crates/ee/src/memory.rs`); the TLB is stored but not
@@ -45,6 +60,8 @@ crates/
              `Scheduler`, EE timers, INTC, DMAC + SIF register files, MCH
              (RDRAM init handshake), ELF loader.
   gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`.
+  iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
+             cache isolation). Talks to `ps2_iop::Bus`.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -53,7 +70,17 @@ cross-crate globals; `ps2-system` wires them together. Unknown MMIO is not an
 error: `SystemBus` returns 0, records it, and `ps2` prints the top offenders,
 which is the to-do list for boot progress.
 
-Time is EE cycles (1 per instruction for now). `System::step` checks one
+Time is EE cycles (1 per instruction for now). The IOP runs at 1/8 of that
+in slices: an `Event::IopSync` every 256 EE cycles runs `Iop::step` until it
+catches up. `IopBus` is a borrowed view over `SystemBus`, so IOP RAM, the
+boot ROM and SIF state are shared, never copied. The IOP lags the EE by
+up to one slice, so IOP-side devices are evaluated at IOP time
+(`IopBus::now`), and lazy counters clamp reads that precede their base.
+Timers on both sides share `counter::LazyCounter`.
+
+SIF DMA (`sif_dma.rs`) pumps both 32-word FIFOs at every IOP sync. Packet
+layouts: SIF0 IOP tags are followed in IOP RAM by an EE tag quadword; SIF1
+IOP tags are the first quadword of the EE data (`[dest|flags, words, 0, 0]`). `System::step` checks one
 scheduler deadline and one `lines_dirty` flag; device outputs (INTC → INT0,
 DMAC → INT1/CPCOND0) are pushed to the EE only when an MMIO write or event
 may have changed them. New timed behaviour = a new `Event` variant, never
@@ -61,9 +88,10 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. IOP: R3000A core (`crates/iop`), IOP bus, IOP INTC/DMA/timers — the EE
-   BIOS waits on the IOP through SIF (`SMFLG`) early in boot.
-2. DMAC transfers: SIF0/SIF1 (EE↔IOP), GIF (PATH3), SPR.
+1. IOP devices: CDVD (`0x1f40_2000`), SPU2 (`0x1f90_0000`), SIO2. The IOP
+   core, IOP INTC, SIF, IOP timers and IOP DMA registers are done.
+2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
+   (`sif_dma.rs`).
 3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
 
 ## Design rules

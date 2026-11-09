@@ -19,9 +19,14 @@ name = "ps2-gs"
 version = "0.1.0"
 
 [[package]]
+name = "ps2-iop"
+version = "0.1.0"
+
+[[package]]
 name = "ps2-system"
 version = "0.1.0"
 dependencies = [
  "ps2-ee",
  "ps2-gs",
+ "ps2-iop",
 ]

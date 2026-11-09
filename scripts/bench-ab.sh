@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
-# Compares interpreter throughput of the working tree against a git ref.
+# Compares interpreter performance of the working tree against a git ref.
 #
-# Usage: scripts/bench-ab.sh [base-ref] [runs] [steps]
+# Usage: scripts/bench-ab.sh [--icount] [base-ref] [runs] [steps]
+#   --icount  deterministic mode: host instructions per emulated EE
+#             instruction, counted with valgrind (cachegrind). Immune to
+#             machine noise and code-layout luck. Use this as the gate.
 #   base-ref  commit to compare against (default: HEAD)
-#   runs      interleaved runs per build (default: 7)
-#   steps     instructions per run (default: 100000000)
+#   runs      timing mode: interleaved runs per build (default: 7)
+#   steps     timing mode: instructions per run (default: 100000000)
 #
-# Runs are interleaved (base, new, base, new, ...) so machine noise affects
-# both builds equally, and the best run of each is reported.
+# Timing mode interleaves runs (base, new, base, new, ...) and reports the
+# best of each. Expect +-15% swings from code placement alone; confirm any
+# apparent change with --icount.
 set -euo pipefail
 
+icount=false
+if [[ ${1:-} == --icount ]]; then
+    icount=true
+    shift
+fi
 base_ref=${1:-HEAD}
 runs=${2:-7}
 steps=${3:-100000000}
@@ -24,6 +33,26 @@ cargo build --quiet --release -p ps2 --manifest-path "$root/Cargo.toml"
 
 base_bin="$work/base/target/release/ps2"
 new_bin="$root/target/release/ps2"
+
+if $icount; then
+    # Host instructions for a run of $1 with $2 EE steps.
+    refs() {
+        valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null \
+            "$1" bench --steps "$2" 2>&1 | awk '/I *refs/ {gsub(",", "", $4); print $4}'
+    }
+    # The difference between two run lengths cancels startup cost.
+    per_instruction() {
+        local short long
+        short=$(refs "$1" 2000000)
+        long=$(refs "$1" 4000000)
+        echo "$short $long" | awk '{printf "%.2f", ($2 - $1) / 2000000}'
+    }
+    b=$(per_instruction "$base_bin")
+    n=$(per_instruction "$new_bin")
+    change=$(echo "$b $n" | awk '{printf "%+.2f", ($2 - $1) / $1 * 100}')
+    echo "icount: $base_ref $b -> working tree $n host instr per EE instr (${change}%)"
+    exit
+fi
 
 mips() { "$1" bench --steps "$steps" | grep -oE '[0-9.]+ MIPS' | cut -d' ' -f1; }
 

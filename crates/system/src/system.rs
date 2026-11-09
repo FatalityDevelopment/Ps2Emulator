@@ -2,14 +2,23 @@
 
 use ps2_ee::{Ee, EeError, cop0_reg};
 use ps2_gs::VideoTiming;
+use ps2_iop::Iop;
 
 use crate::{
     bios::Bios,
     bus::{RAM_SIZE, SystemBus},
     elf::{Elf, ElfError},
     intc::Interrupt,
+    iop_bus::IopBus,
+    iop_intc::IopInterrupt,
     scheduler::Event,
 };
+
+/// EE cycles per IOP cycle (294.912 MHz / 36.864 MHz).
+pub const EE_CYCLES_PER_IOP_CYCLE: u64 = 8;
+/// How often (in EE cycles) the IOP catches up with the EE. Smaller is
+/// tighter EE/IOP synchronisation at a higher scheduling cost.
+const IOP_SLICE: u64 = 256;
 
 /// Kernel mode, COP0/1/2 usable, normal exception vectors, interrupts off.
 const STATUS_BARE_METAL: u32 = 0x7000_0000;
@@ -21,6 +30,8 @@ const SP: usize = 29;
 pub struct System {
     /// Emotion Engine.
     pub ee: Ee,
+    /// I/O processor.
+    pub iop: Iop,
     /// EE physical bus and the devices on it.
     pub bus: SystemBus,
     timing: VideoTiming,
@@ -33,7 +44,8 @@ impl System {
         let timing = VideoTiming::NTSC;
         let mut bus = SystemBus::new(bios);
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
-        Self { ee: Ee::new(), bus, timing }
+        bus.scheduler.schedule(Event::IopSync, IOP_SLICE);
+        Self { ee: Ee::new(), iop: Iop::new(), bus, timing }
     }
 
     /// Executes one EE instruction, first delivering any due events.
@@ -87,12 +99,25 @@ impl System {
     /// Delivers every event due at `now`.
     #[cold]
     fn run_events(&mut self, now: u64) {
-        let bus = &mut self.bus;
-        while let Some((event, at)) = bus.scheduler.pop_due(now) {
+        while let Some((event, at)) = self.bus.scheduler.pop_due(now) {
+            if event == Event::IopSync {
+                self.run_iop(at);
+                self.run_sif_dma();
+                self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
+                continue;
+            }
+            let bus = &mut self.bus;
             match event {
                 Event::Timer(n) => bus.timers.on_event(n, at, &mut bus.intc, &mut bus.scheduler),
+                Event::IopSync => unreachable!("handled above"),
+                Event::IopTimer(n) => {
+                    bus.iop_timers.on_event(n, at, &mut bus.iop_intc, &mut bus.scheduler);
+                    bus.iop_lines_dirty = true;
+                }
                 Event::VblankStart => {
                     bus.intc.raise(Interrupt::VblankStart);
+                    bus.iop_intc.raise(IopInterrupt::VblankStart);
+                    bus.iop_lines_dirty = true;
                     if bus.gs.vblank_start() {
                         bus.intc.raise(Interrupt::Gs);
                     }
@@ -100,13 +125,28 @@ impl System {
                 }
                 Event::VblankEnd => {
                     bus.intc.raise(Interrupt::VblankEnd);
+                    bus.iop_intc.raise(IopInterrupt::VblankEnd);
+                    bus.iop_lines_dirty = true;
                     bus.gs.vblank_end();
                     let visible = self.timing.field_cycles - self.timing.vblank_cycles;
                     bus.scheduler.schedule(Event::VblankStart, at + visible);
                 }
             }
         }
-        bus.lines_dirty = true;
+        self.bus.lines_dirty = true;
+    }
+
+    /// Runs the IOP until it has caught up with EE cycle `now`.
+    fn run_iop(&mut self, now: u64) {
+        let target = now / EE_CYCLES_PER_IOP_CYCLE;
+        while self.iop.cycles() < target {
+            if self.bus.iop_lines_dirty {
+                self.iop.set_interrupt(self.bus.iop_intc.pending());
+                self.bus.iop_lines_dirty = false;
+            }
+            let now = self.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
+            self.iop.step(&mut IopBus { bus: &mut self.bus, now });
+        }
     }
 
     /// Propagates device outputs to the EE's input lines.

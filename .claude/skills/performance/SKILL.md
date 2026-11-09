@@ -48,40 +48,66 @@ cargo run --release -p ps2 -- bench            # prints MIPS (million instr/s)
 cargo run --release -p ps2 -- bench --steps 500000000
 ```
 
-Workflow for a hot-path change — always A/B, never compare against an old
-number (shared machines drift by ±10% over minutes):
+Workflow for a hot-path change — always A/B, and gate on the
+**deterministic** metric:
 
 ```sh
-scripts/bench-ab.sh            # working tree vs HEAD, best of 7 interleaved runs
-scripts/bench-ab.sh main 9     # vs another ref, 9 runs
+scripts/bench-ab.sh --icount       # host instructions per EE instruction (valgrind)
+scripts/bench-ab.sh                # wall clock, best of 7 interleaved runs
+scripts/bench-ab.sh main 9         # wall clock vs another ref
 ```
 
-1. Run `scripts/bench-ab.sh` before committing a hot-path change.
-2. Put its output line in the commit message (`bench: HEAD 141.7 -> 149.6 MIPS`).
-3. A regression > 2% needs a justification (e.g. a correctness fix).
-4. If something regresses, check inlining first:
+1. Run `scripts/bench-ab.sh --icount` before committing a hot-path change.
+   It counts host instructions with cachegrind, so it is immune to machine
+   noise and to code-layout luck. An increase > 1% needs a justification.
+2. Also run the wall-clock mode. It catches cache/memory effects that
+   instruction counts miss, but **code placement alone moves it ±15%**:
+   identical machine code at a different address measured 10–19% apart.
+   Never act on a wall-clock change that `--icount` does not confirm.
+3. Put both lines in the commit message.
+4. If `--icount` regresses, check inlining first:
    `nm -C --size-sort target/release/ps2 | grep SystemBus` — a hot function
    that suddenly appears as a symbol is no longer being inlined.
 
 ## Baseline history
 
-| Change | `bench` MIPS (best of 3, cloud container) |
-|---|---|
-| Initial interpreter | 131 |
-| Const-size `Memory<SIZE>`, single-cycle COUNT tick | 148 |
-| Scheduler, timers, vblank, DMAC/SIF/GS + bus fast/slow split | ≈ same (A/B: 141.7 → 149.6) |
+| Change | icount (host instr / EE instr) | wall clock |
+|---|---|---|
+| Initial interpreter | — | 131 MIPS |
+| Const-size `Memory<SIZE>`, single-cycle COUNT tick | — | 148 MIPS |
+| Scheduler, timers, vblank, DMAC/SIF/GS + bus fast/slow split | — | A/B 141.7 → 149.6 |
+| IOP alongside (1 IOP instr per 8 EE) | — | A/B 142.8 → 133.9 (more work) |
+| IOP DMA + SIF DMA | 100.81 → 100.56 | layout noise only |
+
+`bench` counts EE instructions only; the IOP runs an idle loop beside them,
+so IOP costs show up per EE instruction.
+
+**Current target:** ~100 host instructions per EE instruction (IOP share
+included) is high for an interpreter; well-tuned ones manage 20–40. The
+per-instruction floor is fetch + decode + step bookkeeping; the next real
+win is a decoded-instruction cache (see roadmap).
+
+Lessons:
+- Device outputs are synced through dirty flags, never per step (the IOP
+  interrupt line per-step sync cost ~6%).
+- `IOP_SLICE` 128 → 256 EE cycles halved scheduling overhead.
+- Diagnostics must be bounded: an unbounded unhandled-access map made a
+  runaway IOP 3× slower and grew memory without limit (`UnhandledLog` caps
+  at 1024 addresses).
+- Per-sync device work needs a cheap idle gate (see `System::run_sif_dma`).
 
 Experiments that did **not** help (don't retry without new evidence):
 `panic = "abort"` (±0), `lto = "fat"` (−7%), removing the per-step INT0 sync
-(±0). The per-instruction floor is fetch + dispatch; the next real win is a
-decoded-instruction cache (see roadmap).
+(±0), `-C llvm-args=-align-all-functions=6` (does not stabilise timings:
+loop placement inside functions still varies).
 
 ## Profiling
 
 ```sh
 cargo build --release -p ps2          # release profile keeps debug info
-perf record -g target/release/ps2 bench
-perf report
+valgrind --tool=callgrind target/release/ps2 bench --steps 2000000
+callgrind_annotate callgrind.out.*    # where the host instructions go
+# or, where available: perf record -g target/release/ps2 bench
 ```
 
 ## Roadmap

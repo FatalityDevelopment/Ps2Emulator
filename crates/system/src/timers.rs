@@ -7,6 +7,7 @@
 //! Gate modes are not implemented yet (the counter runs ungated).
 
 use crate::{
+    counter::LazyCounter,
     intc::{Intc, Interrupt},
     scheduler::{Event, Scheduler},
 };
@@ -42,9 +43,7 @@ struct Timer {
     mode: u32,
     target: u32,
     hold: u32,
-    /// Count at `base_cycle`.
-    base_count: u32,
-    base_cycle: u64,
+    counter: LazyCounter,
     /// Target already matched since the last wrap (prevents retriggering).
     target_matched: bool,
 }
@@ -59,31 +58,22 @@ impl Timer {
         }
     }
 
-    fn running(&self) -> bool {
-        self.mode & mode::COUNT_ENABLE != 0
-    }
-
-    /// Unwrapped count at `now` (may exceed 16 bits before events apply).
     fn count_at(&self, now: u64) -> u64 {
-        let elapsed = if self.running() { (now - self.base_cycle) / self.divider() } else { 0 };
-        u64::from(self.base_count) + elapsed
+        self.counter.count_at(now)
     }
 
-    /// Restarts lazy counting from `count` at `now`.
+    /// Restarts lazy counting from `count` at `now` with the current mode.
     fn rebase(&mut self, now: u64, count: u32) {
-        self.base_count = count & 0xffff;
-        self.base_cycle = now;
+        let running = self.mode & mode::COUNT_ENABLE != 0;
+        self.counter.restart(now, u64::from(count & 0xffff), self.divider(), running);
     }
 
     /// Cycle at which the next target match or overflow happens.
     fn next_event(&self) -> Option<u64> {
-        if !self.running() {
-            return None;
-        }
-        let count = u64::from(self.base_count);
+        let count = self.counter.base();
         let target = u64::from(self.target);
         let goal = if !self.target_matched && target >= count { target } else { 0x1_0000 };
-        Some(self.base_cycle + (goal - count).max(1) * self.divider())
+        self.counter.cycle_of(goal)
     }
 }
 

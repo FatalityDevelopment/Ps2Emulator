@@ -1,8 +1,8 @@
 # Ps2Emulator
 
 A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
-`crates/system` (memory map, BIOS, scheduler, EE devices), `crates/gs`
-(Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
+`crates/iop` (R3000A core), `crates/system` (memory maps, BIOS, scheduler,
+devices), `crates/gs` (Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
 
 ## Project priorities
 
@@ -24,6 +24,10 @@ A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
   `--author="TylerDev888 <212452325+TylerDev888@users.noreply.github.com>"` and verify with
   `git log -1 --format='%an <%ae> / %cn <%ce>'`. Co-author trailers are fine.
 - Run fmt, clippy (`-D warnings`) and tests before every commit.
+- **Every commit must build and pass tests on its own** (keeps `git bisect`
+  usable). When splitting work into several commits, check each one before
+  pushing, e.g. with a throwaway `git worktree` per commit running
+  `cargo test --workspace`.
 - Touching a hot path? Run the benchmark before and after and report both.
 - Never commit BIOS dumps, game images or other copyrighted binaries.
 
@@ -34,7 +38,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p ps2 -- bench   # throughput (MIPS)
-scripts/bench-ab.sh                   # A/B vs HEAD — use this for hot-path changes
+scripts/bench-ab.sh --icount          # deterministic A/B vs HEAD — the hot-path gate
+scripts/bench-ab.sh                   # wall-clock A/B (±15% layout noise)
 ```
 
 ## Skills

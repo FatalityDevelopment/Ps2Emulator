@@ -1,13 +1,17 @@
 //! Interpreter throughput benchmark.
 //!
 //! Runs a fixed loop mixing ALU, load/store, 128-bit and branch instructions
-//! on the full system bus, so the numbers reflect real dispatch costs.
+//! on the full system bus, so the numbers reflect real dispatch costs. The
+//! IOP runs an idle loop from IOP RAM alongside, as it does when the IOP
+//! kernel has nothing to do. Reported MIPS count EE instructions only.
 
 use ps2_ee::Bus;
 use ps2_system::{BIOS_SIZE, Bios, System};
 
 /// Physical/virtual load address of the benchmark loop.
 const CODE: u32 = 0x1000;
+/// IOP RAM address of the IOP idle loop.
+const IOP_CODE: usize = 0x1000;
 
 const fn r(rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
     (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
@@ -57,6 +61,14 @@ pub(crate) fn system() -> System {
     }
     system.ee.cop0_mut().write(ps2_ee::cop0_reg::STATUS, 0x7000_0000);
     system.ee.set_pc(0x8000_0000 | CODE);
+
+    // IOP: `loop: addiu t0, t0, 1; beq zero, zero, loop; nop`
+    let idle = [i(0x09, T0, T0, 1), i(0x04, ZERO, ZERO, -2i16 as u16), 0];
+    for (n, word) in idle.into_iter().enumerate() {
+        let at = IOP_CODE + 4 * n;
+        system.bus.iop_ram.as_mut_slice()[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    system.iop.set_pc(0x8000_0000 | IOP_CODE as u32);
     system
 }
 
@@ -71,5 +83,7 @@ mod tests {
         let pc = system.ee.pc();
         assert!((0x8000_1004..0x8000_1030).contains(&pc), "pc {pc:#x} left the loop");
         assert!(system.bus.unhandled().is_empty());
+        assert!(system.bus.iop_unhandled().is_empty());
+        assert!((0x8000_1000..0x8000_100c).contains(&system.iop.pc()), "IOP left its loop");
     }
 }

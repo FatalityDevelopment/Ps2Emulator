@@ -119,6 +119,12 @@ impl Dmac {
         selected & !self.stat == 0
     }
 
+    /// Whether transfers may run: `D_CTRL.DMAE` set and not suspended by
+    /// `D_ENABLER` bit 16.
+    pub fn enabled(&self) -> bool {
+        self.ctrl & 1 != 0 && self.enable & (1 << 16) == 0
+    }
+
     /// Flags channel `n` as having finished, as a completed transfer will.
     pub fn complete(&mut self, n: usize) {
         self.channels[n].chcr &= !CHCR_STR;
