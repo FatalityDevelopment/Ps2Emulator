@@ -6,15 +6,19 @@
 //! reads responses from `FIFO`. Results are summarised in `CMD_STAT`
 //! (`RECV1`), which reports which ports had no device.
 //!
-//! A [`DualShock2`] can be plugged into either port; anything else (memory
-//! cards, multitap, infrared, empty ports) answers `0xff` and is reported
-//! missing or disconnected. Behaviour follows PCSX2's SIO2 model. DMA (IOP
+//! A [`DualShock2`] and a [`MemoryCard`] can be plugged into either port;
+//! anything else (multitap, infrared, empty ports) answers `0xff` and is
+//! reported missing or disconnected. Behaviour follows PCSX2's SIO2 model. DMA (IOP
 //! channels 11/12) is not implemented.
 
+mod memcard;
 mod pad;
 
 use std::collections::VecDeque;
 
+pub use memcard::{
+    ERASE_BLOCK_SECTORS, InvalidImageSize, MemoryCard, SECTOR_DATA, SECTOR_SIZE, SECTORS_8MB,
+};
 pub use pad::{Button, DualShock2, PadInput, STICK_CENTER};
 
 /// Base physical address of the SIO2 registers (IOP side).
@@ -48,6 +52,7 @@ const PORT_STAT_DEFAULT: u32 = 0xf;
 /// `CMD_STAT` values.
 mod cmd_stat {
     pub(crate) const DISCONNECTED: u32 = 0x1_d100;
+    pub(crate) const CONNECTED: u32 = 0x1100;
     pub(crate) const NO_DEVICES_MISSING: u32 = 0x1000;
     pub(crate) const PORT_1_MISSING: u32 = 0x1_d000;
     pub(crate) const PORT_2_MISSING: u32 = 0x2_d000;
@@ -59,6 +64,7 @@ mod cmd_stat {
 mod mode {
     pub(crate) const PAD: u8 = 0x01;
     pub(crate) const MULTITAP: u8 = 0x21;
+    pub(crate) const MEMCARD: u8 = 0x81;
 }
 
 /// The SIO2 controller.
@@ -81,6 +87,7 @@ pub struct Sio2 {
     fifo_in: Vec<u8>,
     fifo_out: VecDeque<u8>,
     pads: [Option<DualShock2>; 2],
+    memcards: [Option<MemoryCard>; 2],
 }
 
 impl Default for Sio2 {
@@ -108,7 +115,23 @@ impl Sio2 {
             fifo_in: Vec::with_capacity(32),
             fifo_out: VecDeque::with_capacity(256),
             pads: [None, None],
+            memcards: [None, None],
         }
+    }
+
+    /// Inserts a memory card into `port` (0 or 1).
+    pub fn insert_memcard(&mut self, port: usize, card: MemoryCard) {
+        self.memcards[port] = Some(card);
+    }
+
+    /// Removes and returns the memory card in `port`.
+    pub fn eject_memcard(&mut self, port: usize) -> Option<MemoryCard> {
+        self.memcards[port].take()
+    }
+
+    /// The memory card in `port`, if any (e.g. to save its image).
+    pub fn memcard(&self, port: usize) -> Option<&MemoryCard> {
+        self.memcards[port].as_ref()
     }
 
     /// Plugs a DualShock 2 into `port` (0 or 1).
@@ -244,6 +267,11 @@ impl Sio2 {
                 self.cmd_stat |= missing;
                 self.fifo_out.extend(std::iter::repeat_n(0xff, length));
             }
+            (mode::MEMCARD, _) if self.memcards[port].is_some() => {
+                self.cmd_stat = cmd_stat::CONNECTED;
+                let card = self.memcards[port].as_mut().expect("checked above");
+                card.respond(&self.fifo_in[1..], length, &mut self.fifo_out);
+            }
             (mode::MULTITAP, _) => {
                 // No multitap; PCSX2 reports port 1 missing regardless of port.
                 self.cmd_stat |= cmd_stat::PORT_1_MISSING;
@@ -315,6 +343,18 @@ mod tests {
         let port_1_missing = cmd_stat::PORT_1_MISSING & !cmd_stat::NO_DEVICES_MISSING;
         assert_eq!(stat & port_1_missing, 0, "port 1 has a pad");
         assert_ne!(stat & cmd_stat::NO_DEVICES_MISSING, 0);
+    }
+
+    #[test]
+    fn inserted_memory_card_answers_probes() {
+        let mut sio2 = Sio2::new();
+        sio2.insert_memcard(1, MemoryCard::blank());
+        let response = transfer(&mut sio2, 1, &[mode::MEMCARD, 0x11, 0x00, 0x00]);
+        assert_eq!(response, [0x00, 0x00, 0x2b, 0x66]);
+        assert_eq!(sio2.read(reg::CMD_STAT), Some(cmd_stat::CONNECTED));
+        sio2.write(reg::ISTAT, 1); // acknowledge, as SIO2MAN does
+        let empty_port = transfer(&mut sio2, 0, &[mode::MEMCARD, 0x11, 0x00, 0x00]);
+        assert_eq!(empty_port, [0xff; 4]);
     }
 
     #[test]
