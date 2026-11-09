@@ -49,8 +49,9 @@ fn run(args: &Args) -> Result<(), String> {
     }
     if let Some(path) = &args.disc {
         let disc = Disc::open_iso(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let layers = disc.layer1_start().map_or(String::new(), |n| format!(", layer 1 at {n}"));
         println!(
-            "disc {}: {:?}, {} sectors, boots {}",
+            "disc {}: {:?}, {} sectors{layers}, boots {}",
             path.display(),
             disc.kind(),
             disc.sector_count(),

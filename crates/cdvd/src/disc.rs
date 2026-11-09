@@ -2,7 +2,9 @@
 //!
 //! Discs are read a 2048-byte sector at a time through [`SectorSource`], so
 //! multi-gigabyte DVD images are never loaded into memory. The disc type is
-//! detected from the image size and its ISO 9660 `SYSTEM.CNF`.
+//! detected from the image size and its ISO 9660 `SYSTEM.CNF`; dual-layer
+//! DVD images (both layers back to back, PTP) from the second layer's
+//! volume descriptor.
 
 use std::{
     fs::File,
@@ -91,6 +93,7 @@ pub struct Disc {
     source: Box<dyn SectorSource>,
     kind: DiscType,
     boot_path: Option<String>,
+    layer1_start: Option<u32>,
 }
 
 impl std::fmt::Debug for Disc {
@@ -99,6 +102,7 @@ impl std::fmt::Debug for Disc {
             .field("kind", &self.kind)
             .field("sectors", &self.sector_count())
             .field("boot_path", &self.boot_path)
+            .field("layer1_start", &self.layer1_start)
             .finish()
     }
 }
@@ -121,7 +125,9 @@ impl Disc {
             (None, Some(_)) => DiscType::Ps1Cd,
             (None, None) => DiscType::Unknown,
         };
-        Self { source, kind, boot_path: boot2.or(boot) }
+        let layer1_start =
+            if kind.is_dvd() { crate::iso9660::layer1_start(source.as_mut()) } else { None };
+        Self { source, kind, boot_path: boot2.or(boot), layer1_start }
     }
 
     /// Detected disc type.
@@ -132,6 +138,11 @@ impl Disc {
     /// The executable named by `SYSTEM.CNF` (`BOOT2`, or `BOOT` for PS1).
     pub fn boot_path(&self) -> Option<&str> {
         self.boot_path.as_deref()
+    }
+
+    /// First sector of layer 1 on a dual-layer DVD (`None`: single layer).
+    pub fn layer1_start(&self) -> Option<u32> {
+        self.layer1_start
     }
 
     /// Number of 2048-byte sectors.
@@ -229,6 +240,21 @@ pub(crate) mod tests {
     #[test]
     fn large_ps2_images_are_dvds() {
         let image = iso_with(&[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\GAME.ELF;1\n")], 64);
-        assert_eq!(Disc::new(Box::new(Sparse(image))).kind(), DiscType::Ps2Dvd);
+        let disc = Disc::new(Box::new(Sparse(image)));
+        assert_eq!(disc.kind(), DiscType::Ps2Dvd);
+        assert_eq!(disc.layer1_start(), None, "no volume size: single layer");
+    }
+
+    #[test]
+    fn second_volume_descriptor_marks_the_layer_break() {
+        let mut image = iso_with(&[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\GAME.ELF;1\n")], 48);
+        // Layer 0's volume ends at sector 40, where layer 1's PVD sits.
+        image[16 * SECTOR_SIZE + 80..16 * SECTOR_SIZE + 84].copy_from_slice(&40u32.to_le_bytes());
+        image[40 * SECTOR_SIZE..40 * SECTOR_SIZE + 6].copy_from_slice(b"\x01CD001");
+        let disc = Disc::new(Box::new(Sparse(image.clone())));
+        assert_eq!(disc.layer1_start(), Some(40));
+
+        image[40 * SECTOR_SIZE] = 0;
+        assert_eq!(Disc::new(Box::new(Sparse(image))).layer1_start(), None);
     }
 }
