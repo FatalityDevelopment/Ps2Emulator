@@ -96,3 +96,45 @@ fn ipu_to_chain_mode_follows_tags() {
     assert_eq!(system.bus.read32(IPU_TO + CHCR) & STR, 0);
     assert_eq!(system.bus.read128(0x1000_7000), WHITE_RGB32, "output FIFO read");
 }
+
+const IDEC: u32 = 1 << 28;
+
+/// Bits (0/1 characters, spaces ignored) as stream quadwords.
+fn bitstream(bits: &str) -> Vec<u128> {
+    let bits: String = bits.chars().filter(|c| !c.is_whitespace()).collect();
+    bits.as_bytes()
+        .chunks(128)
+        .map(|chunk| {
+            let padded = format!("{:0<128}", std::str::from_utf8(chunk).unwrap());
+            u128::from_le_bytes(u128::from_str_radix(&padded, 2).unwrap().to_be_bytes())
+        })
+        .collect()
+}
+
+#[test]
+fn idec_decodes_an_mpeg_slice_over_dma() {
+    let mut system = system();
+    // One intra macroblock ("1"), each block DC diff 0 then EOB, the end
+    // of the slice (no increment), a start code and data for IPU_TOP.
+    let flat = "100 10 100 10 100 10 100 10 00 10 00 10";
+    let input =
+        bitstream(&format!("1 {flat} 000 00000000 00000000 00000001 10110011 {}", "1".repeat(32)));
+    for (n, &q) in input.iter().enumerate() {
+        system.bus.write128(0x2_0000 + 16 * n as u32, q);
+    }
+    system.bus.write32(IPU_CMD, IDEC | (1 << 16));
+    system.bus.write32(IPU_FROM + MADR, 0x3_0000);
+    system.bus.write32(IPU_FROM + QWC, 64);
+    system.bus.write32(IPU_FROM + CHCR, STR);
+    system.bus.write32(IPU_TO + MADR, 0x2_0000);
+    system.bus.write32(IPU_TO + QWC, input.len() as u32);
+    system.bus.write32(IPU_TO + CHCR, STR | DIR_FROM_MEMORY);
+    system.run(10).unwrap();
+
+    assert_eq!(system.bus.read32(IPU_CTRL) & BUSY, 0);
+    assert_ne!(system.bus.read32(IPU_CTRL) & (1 << 15), 0, "SCD");
+    assert_eq!(system.bus.read32(IPU_FROM + CHCR) & STR, 0, "64 quadwords of RGB32");
+    let grey = u128::from_le_bytes([130, 130, 130, 0x80].repeat(4).try_into().unwrap());
+    assert_eq!(system.bus.read128(0x3_0000), grey);
+    assert_eq!(system.bus.read32(0x1000_2030), 0x0000_01b3, "IPU_TOP");
+}

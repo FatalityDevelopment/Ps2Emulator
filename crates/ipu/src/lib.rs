@@ -6,19 +6,26 @@
 //! output FIFO (channel 3, `IPU_FROM`). Commands run as soon as their data
 //! is there and raise the IPU interrupt when they finish.
 //!
-//! Implemented: `BCLR`, `FDEC`, `SETIQ`, `SETVQ`, `CSC`, `PACK`, `SETTH`
-//! and the `IPU_CMD`/`IPU_CTRL`/`IPU_BP`/`IPU_TOP` registers, following
-//! PCSX2 (`IPU.cpp`, `IPU_MultiISA.cpp`). The MPEG decoding commands
-//! (`IDEC`, `BDEC`, `VDEC`) are not implemented yet: they finish at once
-//! without output and are counted in [`Ipu::unimplemented`].
+//! Every command is implemented, with the `IPU_CMD`/`IPU_CTRL`/`IPU_BP`/
+//! `IPU_TOP` registers, following PCSX2 (`IPU.cpp`, `IPU_MultiISA.cpp`):
+//! `BCLR`, `FDEC`, `SETIQ`, `SETVQ`, `SETTH`, the colour conversions `CSC`
+//! and `PACK`, and MPEG-2 decoding with `IDEC` (intra slices to RGB),
+//! `BDEC` (macroblocks to 16-bit samples) and `VDEC` (single VLC symbols).
+//! Like PCSX2 the IPU decodes frame pictures; output is bit-exact with
+//! its integer IDCT. The output FIFO is not bounded (DMA drains it).
 
 mod bitstream;
 mod colour;
+mod decode;
+mod mpeg;
+mod vlc;
 
 use std::collections::VecDeque;
 
 use bitstream::Bitstream;
 use colour::{PIXELS, YCBCR_BYTES};
+use decode::Phase;
+use mpeg::{DcPredictors, Params};
 
 /// Base physical address of the registers (repeating every 0x100 up to
 /// `0x1000_3000`).
@@ -54,8 +61,11 @@ mod command {
 /// `IPU_CTRL` bits.
 mod ctrl {
     pub(super) const OFC_SHIFT: u32 = 4;
+    pub(super) const CBP_SHIFT: u32 = 8;
+    pub(super) const ECD: u32 = 1 << 14;
+    pub(super) const SCD: u32 = 1 << 15;
     /// Error and start code detected.
-    pub(super) const ECD_SCD: u32 = 0b11 << 14;
+    pub(super) const ECD_SCD: u32 = ECD | SCD;
     /// Bits software may write (IDP, AS, IVF, QST, MP1, PCT, RST).
     pub(super) const WRITABLE: u32 = 0x47f3_0000;
     pub(super) const RST: u32 = 1 << 30;
@@ -77,6 +87,9 @@ pub struct Ipu {
     data_busy: bool,
     /// The command in progress.
     current: Option<u32>,
+    /// Code of the last command written (`IPU_CMD.DATA` keeps `FDEC` and
+    /// `VDEC` results after they finish).
+    last: u32,
     /// Macroblocks done by the current `CSC`/`PACK`.
     done: u32,
     /// Bytes of the macroblock being gathered (the FIFO is smaller than
@@ -89,8 +102,13 @@ pub struct Ipu {
     vq_palette: [u16; 16],
     thresholds: [u16; 2],
     interrupt: bool,
-    /// Commands that are not implemented (`IDEC`, `BDEC`, `VDEC`).
-    pub unimplemented: u64,
+    /// Decoding parameters of the current `IDEC`/`BDEC`/`VDEC`.
+    params: Params,
+    /// DC predictors (kept between `BDEC` commands unless `DCR`).
+    dc: DcPredictors,
+    /// Coded block pattern of the last macroblock (`IPU_CTRL.CBP`).
+    cbp: u32,
+    phase: Phase,
 }
 
 impl Default for Ipu {
@@ -100,6 +118,7 @@ impl Default for Ipu {
             data: 0,
             data_busy: false,
             current: None,
+            last: command::BCLR,
             done: 0,
             gathered: Vec::new(),
             input: Bitstream::default(),
@@ -109,7 +128,10 @@ impl Default for Ipu {
             vq_palette: [0; 16],
             thresholds: [0; 2],
             interrupt: false,
-            unimplemented: 0,
+            params: Params::default(),
+            dc: DcPredictors::default(),
+            cbp: 0,
+            phase: Phase::default(),
         }
     }
 }
@@ -121,8 +143,7 @@ impl Ipu {
         match offset & 0xf0 {
             reg::CMD => {
                 // Outside FDEC/VDEC, DATA shows the next 32 stream bits.
-                let decoding =
-                    matches!(self.current.map(code), Some(command::FDEC | command::VDEC));
+                let decoding = matches!(self.last, command::FDEC | command::VDEC);
                 let data = if decoding || self.input.available() < 32 {
                     self.data
                 } else {
@@ -133,7 +154,8 @@ impl Ipu {
             reg::CTRL => {
                 let ofc = self.output.len().min(OUT_FIFO_DEPTH) as u32;
                 let counts = self.input.fifo_count().min(8) | (ofc << ctrl::OFC_SHIFT);
-                u64::from((self.ctrl & !0xff) | counts)
+                let cbp = (self.cbp & 0x3f) << ctrl::CBP_SHIFT;
+                u64::from((self.ctrl & !0x3fff) | cbp | counts)
             }
             reg::BP => u64::from(self.input.register()),
             reg::TOP => {
@@ -192,14 +214,16 @@ impl Ipu {
 
     /// `IPU_CTRL.RST`: clears the FIFOs, bit pointer and command state.
     fn reset(&mut self) {
-        let unimplemented = self.unimplemented;
         let ctrl = self.ctrl & ctrl::RESET_KEEP;
-        *self = Self { ctrl, unimplemented, interrupt: true, ..Self::default() };
+        let mut dc = DcPredictors::default();
+        dc.reset((ctrl >> 16) & 3);
+        *self = Self { ctrl, dc, interrupt: true, ..Self::default() };
     }
 
     fn start(&mut self, value: u32) {
         self.ctrl &= !ctrl::ECD_SCD;
         self.current = None;
+        self.last = code(value);
         self.done = 0;
         self.gathered.clear();
         match code(value) {
@@ -215,7 +239,11 @@ impl Ipu {
             }
             command::IDEC | command::BDEC | command::VDEC | command::FDEC | command::SETIQ => {
                 self.input.advance(value & 0x3f);
+                self.input.commit();
                 self.data_busy = matches!(code(value), command::VDEC | command::FDEC);
+                if matches!(code(value), command::IDEC | command::BDEC | command::VDEC) {
+                    self.start_decoding(value, code(value));
+                }
             }
             _ => {}
         }
@@ -233,11 +261,11 @@ impl Ipu {
             command::SETVQ => self.set_vq(),
             command::CSC => self.convert(value, false),
             command::PACK => self.convert(value, true),
-            _ => {
-                self.unimplemented += 1;
-                true
-            }
+            command::IDEC => self.idec(value),
+            command::BDEC => self.bdec(value),
+            _ => self.vdec(value),
         };
+        self.input.commit();
         if finished {
             self.finish();
         }
@@ -423,10 +451,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_commands_are_counted_and_reset_clears_state() {
+    fn reset_clears_state() {
         let mut ipu = Ipu::default();
-        ipu.write(reg::CMD, cmd(command::IDEC, 0));
-        assert_eq!((ipu.unimplemented, ipu.busy()), (1, false));
         feed(&mut ipu, &[1; 16]);
         ipu.write(reg::CTRL, ctrl::RST | (3 << 16));
         assert_eq!(ipu.read(reg::BP), 0);

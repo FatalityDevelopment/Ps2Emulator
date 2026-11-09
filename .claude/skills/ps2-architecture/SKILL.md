@@ -102,9 +102,10 @@ crates/
              the micro-mode interpreter (`micro/`: upper/lower ops, PCSX2
              pair rules, no timing model); VIF `MSCAL` runs it to the E
              bit at once and `XGKICK` streams PATH1 packets to the GS.
-  ipu/       ps2-ipu: the IPU — registers, MSB-first input bitstream,
-             output FIFO, BCLR/FDEC/SETIQ/SETVQ/SETTH, CSC (YCbCr→RGB)
-             and PACK (RGB16/VQ). No MPEG decode commands yet.
+  ipu/       ps2-ipu: the IPU — registers, MSB-first checkpointed input
+             bitstream (`bitstream.rs`), MPEG-2 VLC tables (`vlc/`,
+             generated from PCSX2's tables), block decode/IDCT (`mpeg.rs`),
+             IDEC/BDEC/VDEC phases (`decode.rs`), CSC/PACK (`colour.rs`).
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -134,12 +135,11 @@ per-step work.
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. IPU MPEG decoding (VDEC, BDEC, IDEC: VLC tables, IDCT); VU timing (Q/P latency, flag
+2. VU timing (Q/P latency, flag
    delays, concurrent VU execution) where games depend on it. GS leftovers:
    mipmapping, dithering, antialiasing, local→host transfers.
    VIF0/VIF1, VU micro and macro mode (COP2), PATH1/2/3, scratchpad
-   DMA (`spr_dma.rs`) and the IPU's registers, FIFOs, DMA (`ipu_dma.rs`)
-   and colour conversion (`crates/ipu`) are done.
+   DMA (`spr_dma.rs`) and the IPU (`crates/ipu`, `ipu_dma.rs`) are done.
    SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
    done; EE DMA tag helpers are shared in `ee_dma.rs`.
 3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), then
