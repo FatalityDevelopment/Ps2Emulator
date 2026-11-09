@@ -6,6 +6,7 @@ pub mod bus;
 mod cdvd_dma;
 mod counter;
 pub mod dmac;
+mod ee_dma;
 pub mod elf;
 pub mod intc;
 pub mod iop_bus;
