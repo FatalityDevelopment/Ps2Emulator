@@ -1,5 +1,7 @@
 //! Interface between the EE core and the system bus.
 
+use ps2_vu::{Vu, Vu1Request, VuMemory};
+
 /// Physical memory/MMIO interface seen by the EE.
 ///
 /// All addresses are *physical*: virtual-to-physical translation and the
@@ -27,4 +29,13 @@ pub trait Bus {
     fn write64(&mut self, addr: u32, value: u64);
     /// Writes a quadword.
     fn write128(&mut self, addr: u32, value: u128);
+
+    /// VU0 and its memory, for COP2 (macro mode). Without one, COP2
+    /// instructions stop the core as unimplemented.
+    fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {
+        None
+    }
+
+    /// A COP2 control write asked VU1 to start or reset.
+    fn vu1_request(&mut self, _request: Vu1Request) {}
 }

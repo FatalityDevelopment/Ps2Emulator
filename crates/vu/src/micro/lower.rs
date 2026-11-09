@@ -6,7 +6,7 @@ use crate::{VuMemory, float};
 
 /// Instruction fields.
 #[derive(Debug, Clone, Copy)]
-struct Fields {
+pub(super) struct Fields {
     op: u32,
     /// `it`/`ft` (bits 16..21).
     t: usize,
@@ -20,7 +20,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn decode(op: u32) -> Self {
+    pub(super) fn decode(op: u32) -> Self {
         Self {
             op,
             t: ((op >> 16) & 0x1f) as usize,
@@ -157,7 +157,7 @@ impl Vu {
     }
 
     /// `IADD`, `ISUB`, `IADDI`, `IAND`, `IOR`.
-    fn integer_arithmetic(&mut self, x: Fields) {
+    pub(super) fn integer_arithmetic(&mut self, x: Fields) {
         let (s, t) = (self.vi[x.s & 0xf], self.vi[x.t & 0xf]);
         match x.op & 0x3f {
             0x30 => self.set_vi(x.d, s.wrapping_add(t)),
@@ -169,7 +169,7 @@ impl Vu {
         }
     }
 
-    fn lower_special(
+    pub(super) fn lower_special(
         &mut self,
         function: u32,
         x: Fields,
