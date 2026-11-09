@@ -18,7 +18,7 @@ A PlayStation 2 emulator written in Rust.
 | IOP DMA | Register file, DICR/DICR2 interrupts; SIF channels transfer |
 | CDVD | Empty drive; MechaCon S-commands (version, RTC, NVRAM, config); no disc images yet |
 | SPU2 | Register file, sound RAM data port; no audio output/DMA yet |
-| SIO2 | Command queue and FIFOs; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
+| SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
 | VU, GIF/rasterizer | Not started |
 
 ## Building
