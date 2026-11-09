@@ -6,6 +6,7 @@ version = 4
 name = "ps2"
 version = "0.1.0"
 dependencies = [
+ "ps2-cdvd",
  "ps2-ee",
  "ps2-sio2",
  "ps2-system",
