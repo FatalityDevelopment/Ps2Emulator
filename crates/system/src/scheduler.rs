@@ -1,0 +1,117 @@
+//! Event scheduler driving everything that is not the EE instruction stream.
+//!
+//! Time is measured in EE cycles. Each event kind has at most one pending
+//! deadline, so the scheduler is a tiny fixed array: scheduling is O(1),
+//! finding the next deadline is a scan over a handful of slots, and the hot
+//! loop only compares the current cycle with a cached `next` value.
+
+/// Things that happen at a point in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// EE timer `n` reaches its target or overflows.
+    Timer(usize),
+    /// The GS enters vertical blank.
+    VblankStart,
+    /// The GS leaves vertical blank.
+    VblankEnd,
+}
+
+impl Event {
+    const COUNT: usize = 6;
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Timer(n) => n,
+            Self::VblankStart => 4,
+            Self::VblankEnd => 5,
+        }
+    }
+
+    fn from_slot(slot: usize) -> Self {
+        match slot {
+            0..=3 => Self::Timer(slot),
+            4 => Self::VblankStart,
+            _ => Self::VblankEnd,
+        }
+    }
+}
+
+/// Pending event deadlines.
+#[derive(Debug, Clone)]
+pub struct Scheduler {
+    deadlines: [u64; Event::COUNT],
+    next: u64,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self { deadlines: [u64::MAX; Event::COUNT], next: u64::MAX }
+    }
+}
+
+impl Scheduler {
+    /// Schedules (or reschedules) `event` at absolute cycle `at`.
+    pub fn schedule(&mut self, event: Event, at: u64) {
+        self.deadlines[event.slot()] = at;
+        self.next = self.next.min(at);
+        if at > self.next {
+            self.recompute();
+        }
+    }
+
+    /// Cancels `event` if pending.
+    pub fn cancel(&mut self, event: Event) {
+        self.deadlines[event.slot()] = u64::MAX;
+        self.recompute();
+    }
+
+    /// Cycle of the earliest pending event (`u64::MAX` if none).
+    #[inline]
+    pub fn next_deadline(&self) -> u64 {
+        self.next
+    }
+
+    /// Removes and returns the earliest event due at or before `now`.
+    pub fn pop_due(&mut self, now: u64) -> Option<(Event, u64)> {
+        if self.next > now {
+            return None;
+        }
+        let (slot, &at) = self.deadlines.iter().enumerate().min_by_key(|&(_, at)| *at)?;
+        self.deadlines[slot] = u64::MAX;
+        self.recompute();
+        Some((Event::from_slot(slot), at))
+    }
+
+    fn recompute(&mut self) {
+        self.next = self.deadlines.iter().copied().min().unwrap_or(u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pops_events_in_deadline_order() {
+        let mut scheduler = Scheduler::default();
+        scheduler.schedule(Event::VblankStart, 100);
+        scheduler.schedule(Event::Timer(1), 50);
+        scheduler.schedule(Event::VblankEnd, 75);
+        assert_eq!(scheduler.next_deadline(), 50);
+        assert_eq!(scheduler.pop_due(60), Some((Event::Timer(1), 50)));
+        assert_eq!(scheduler.pop_due(60), None);
+        assert_eq!(scheduler.pop_due(200), Some((Event::VblankEnd, 75)));
+        assert_eq!(scheduler.pop_due(200), Some((Event::VblankStart, 100)));
+        assert_eq!(scheduler.next_deadline(), u64::MAX);
+    }
+
+    #[test]
+    fn rescheduling_replaces_the_deadline() {
+        let mut scheduler = Scheduler::default();
+        scheduler.schedule(Event::Timer(0), 10);
+        scheduler.schedule(Event::Timer(0), 30);
+        assert_eq!(scheduler.next_deadline(), 30);
+        scheduler.cancel(Event::Timer(0));
+        assert_eq!(scheduler.next_deadline(), u64::MAX);
+    }
+}

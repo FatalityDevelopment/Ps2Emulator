@@ -1,0 +1,11 @@
+[package]
+name = "ps2-gs"
+description = "Graphics Synthesizer for the PS2 emulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

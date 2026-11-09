@@ -1,0 +1,196 @@
+//! Reference interpreter: instruction decoding and dispatch.
+//!
+//! Each primary opcode group is decoded here; non-trivial instruction
+//! semantics live in the sibling modules, grouped by functional unit.
+//! Trivial one-line operations are written inline in the dispatch tables
+//! to keep the decode readable at a glance.
+
+mod alu;
+mod branch;
+mod cop0;
+mod cop1;
+mod load_store;
+mod mmi;
+mod muldiv;
+
+use crate::{Bus, Ee, EeError, Exception, Instruction, cpu::sign_extend32};
+
+type ExecResult = Result<(), EeError>;
+
+impl Ee {
+    /// Executes one decoded instruction.
+    pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, i: Instruction) -> ExecResult {
+        let (rs, rt) = (i.rs(), i.rt());
+        match i.opcode() {
+            0x00 => return self.special(i),
+            0x01 => return self.regimm(i),
+            0x02 => self.op_j(i),
+            0x03 => self.op_jal(i),
+            0x04 => self.branch(self.gpr64(rs) == self.gpr64(rt), i),
+            0x05 => self.branch(self.gpr64(rs) != self.gpr64(rt), i),
+            0x06 => self.branch(self.gpr64(rs) as i64 <= 0, i),
+            0x07 => self.branch(self.gpr64(rs) as i64 > 0, i),
+            0x08 => self.op_addi(i),
+            0x09 => self.set_gpr32(rt, self.gpr32(rs).wrapping_add(i.simm() as u32)),
+            0x0a => self.set_gpr64(rt, u64::from((self.gpr64(rs) as i64) < i.simm64() as i64)),
+            0x0b => self.set_gpr64(rt, u64::from(self.gpr64(rs) < i.simm64())),
+            0x0c => self.set_gpr64(rt, self.gpr64(rs) & u64::from(i.imm())),
+            0x0d => self.set_gpr64(rt, self.gpr64(rs) | u64::from(i.imm())),
+            0x0e => self.set_gpr64(rt, self.gpr64(rs) ^ u64::from(i.imm())),
+            0x0f => self.set_gpr32(rt, i.imm() << 16),
+            0x10 => return self.cop0_group(i),
+            0x11 => self.cop1_group(i),
+            0x12 => return Err(self.unimplemented(i, "COP2 (VU0 macro mode)")),
+            0x14 => self.branch_likely(self.gpr64(rs) == self.gpr64(rt), i),
+            0x15 => self.branch_likely(self.gpr64(rs) != self.gpr64(rt), i),
+            0x16 => self.branch_likely(self.gpr64(rs) as i64 <= 0, i),
+            0x17 => self.branch_likely(self.gpr64(rs) as i64 > 0, i),
+            0x18 => self.op_daddi(i),
+            0x19 => self.set_gpr64(rt, self.gpr64(rs).wrapping_add(i.simm64())),
+            0x1a => self.op_ldl(bus, i),
+            0x1b => self.op_ldr(bus, i),
+            0x1c => self.mmi(i),
+            0x1e => self.op_lq(bus, i),
+            0x1f => self.op_sq(bus, i),
+            0x20 => self.load_signed::<u8, B>(bus, i),
+            0x21 => self.load_signed::<u16, B>(bus, i),
+            0x22 => self.op_lwl(bus, i),
+            0x23 => self.load_signed::<u32, B>(bus, i),
+            0x24 => self.load_unsigned::<u8, B>(bus, i),
+            0x25 => self.load_unsigned::<u16, B>(bus, i),
+            0x26 => self.op_lwr(bus, i),
+            0x27 => self.load_unsigned::<u32, B>(bus, i),
+            0x28 => self.store_gpr::<u8, B>(bus, i),
+            0x29 => self.store_gpr::<u16, B>(bus, i),
+            0x2a => self.op_swl(bus, i),
+            0x2b => self.store_gpr::<u32, B>(bus, i),
+            0x2c => self.op_sdl(bus, i),
+            0x2d => self.op_sdr(bus, i),
+            0x2e => self.op_swr(bus, i),
+            // CACHE and PREF: caches are not modelled.
+            0x2f | 0x33 => {}
+            0x31 => self.op_lwc1(bus, i),
+            0x36 => return Err(self.unimplemented(i, "LQC2")),
+            0x37 => self.load_unsigned::<u64, B>(bus, i),
+            0x39 => self.op_swc1(bus, i),
+            0x3e => return Err(self.unimplemented(i, "SQC2")),
+            0x3f => self.store_gpr::<u64, B>(bus, i),
+            _ => self.raise(Exception::ReservedInstruction),
+        }
+        Ok(())
+    }
+
+    /// SPECIAL (opcode 0x00): register-register operations.
+    fn special(&mut self, i: Instruction) -> ExecResult {
+        let (rs, rt, rd, sa) = (i.rs(), i.rt(), i.rd(), i.sa());
+        let (s, t) = (self.gpr64(rs), self.gpr64(rt));
+        match i.funct() {
+            0x00 => self.set_gpr32(rd, (t as u32) << sa),
+            0x02 => self.set_gpr32(rd, (t as u32) >> sa),
+            0x03 => self.set_gpr32(rd, ((t as i32) >> sa) as u32),
+            0x04 => self.set_gpr32(rd, (t as u32) << (s & 0x1f)),
+            0x06 => self.set_gpr32(rd, (t as u32) >> (s & 0x1f)),
+            0x07 => self.set_gpr32(rd, ((t as i32) >> (s & 0x1f)) as u32),
+            0x08 => self.jump(s as u32),
+            0x09 => self.op_jalr(i),
+            0x0a if t == 0 => self.set_gpr64(rd, s),
+            0x0b if t != 0 => self.set_gpr64(rd, s),
+            0x0a | 0x0b => {}
+            0x0c => self.raise(Exception::Syscall),
+            0x0d => self.raise(Exception::Breakpoint),
+            // SYNC: memory ordering is always strict here.
+            0x0f => {}
+            0x10 => self.set_gpr64(rd, self.hi as u64),
+            0x11 => self.hi = with_low64(self.hi, s),
+            0x12 => self.set_gpr64(rd, self.lo as u64),
+            0x13 => self.lo = with_low64(self.lo, s),
+            0x14 => self.set_gpr64(rd, t << (s & 0x3f)),
+            0x16 => self.set_gpr64(rd, t >> (s & 0x3f)),
+            0x17 => self.set_gpr64(rd, ((t as i64) >> (s & 0x3f)) as u64),
+            0x18 => self.op_mult(i, 0),
+            0x19 => self.op_multu(i, 0),
+            0x1a => self.op_div(i, 0),
+            0x1b => self.op_divu(i, 0),
+            0x20 => self.op_add(i),
+            0x21 => self.set_gpr32(rd, (s as u32).wrapping_add(t as u32)),
+            0x22 => self.op_sub(i),
+            0x23 => self.set_gpr32(rd, (s as u32).wrapping_sub(t as u32)),
+            0x24 => self.set_gpr64(rd, s & t),
+            0x25 => self.set_gpr64(rd, s | t),
+            0x26 => self.set_gpr64(rd, s ^ t),
+            0x27 => self.set_gpr64(rd, !(s | t)),
+            0x28 => self.set_gpr64(rd, u64::from(self.sa)),
+            0x29 => self.sa = (s as u32) & 0xf,
+            0x2a => self.set_gpr64(rd, u64::from((s as i64) < (t as i64))),
+            0x2b => self.set_gpr64(rd, u64::from(s < t)),
+            0x2c => self.op_dadd(i),
+            0x2d => self.set_gpr64(rd, s.wrapping_add(t)),
+            0x2e => self.op_dsub(i),
+            0x2f => self.set_gpr64(rd, s.wrapping_sub(t)),
+            0x30 => self.trap_if(s as i64 >= t as i64),
+            0x31 => self.trap_if(s >= t),
+            0x32 => self.trap_if((s as i64) < t as i64),
+            0x33 => self.trap_if(s < t),
+            0x34 => self.trap_if(s == t),
+            0x36 => self.trap_if(s != t),
+            0x38 => self.set_gpr64(rd, t << sa),
+            0x3a => self.set_gpr64(rd, t >> sa),
+            0x3b => self.set_gpr64(rd, ((t as i64) >> sa) as u64),
+            0x3c => self.set_gpr64(rd, t << (sa + 32)),
+            0x3e => self.set_gpr64(rd, t >> (sa + 32)),
+            0x3f => self.set_gpr64(rd, ((t as i64) >> (sa + 32)) as u64),
+            _ => self.raise(Exception::ReservedInstruction),
+        }
+        Ok(())
+    }
+
+    /// REGIMM (opcode 0x01): branches/traps against zero or an immediate.
+    fn regimm(&mut self, i: Instruction) -> ExecResult {
+        let s = self.gpr64(i.rs());
+        let (negative, imm) = ((s as i64) < 0, i.simm64());
+        match i.rt() {
+            0x00 => self.branch(negative, i),
+            0x01 => self.branch(!negative, i),
+            0x02 => self.branch_likely(negative, i),
+            0x03 => self.branch_likely(!negative, i),
+            0x08 => self.trap_if(s as i64 >= imm as i64),
+            0x09 => self.trap_if(s >= imm),
+            0x0a => self.trap_if((s as i64) < imm as i64),
+            0x0b => self.trap_if(s < imm),
+            0x0c => self.trap_if(s == imm),
+            0x0e => self.trap_if(s != imm),
+            0x10 => self.branch_and_link(negative, i, false),
+            0x11 => self.branch_and_link(!negative, i, false),
+            0x12 => self.branch_and_link(negative, i, true),
+            0x13 => self.branch_and_link(!negative, i, true),
+            0x18 => self.sa = (s as u32 ^ i.imm()) & 0xf,
+            0x19 => self.sa = ((s as u32 ^ i.imm()) & 0x7) << 1,
+            _ => self.raise(Exception::ReservedInstruction),
+        }
+        Ok(())
+    }
+
+    fn trap_if(&mut self, condition: bool) {
+        if condition {
+            self.raise(Exception::Trap);
+        }
+    }
+}
+
+/// Replaces the low doubleword of a quadword.
+#[inline]
+fn with_low64(value: u128, low: u64) -> u128 {
+    (value & !u128::from(u64::MAX)) | u128::from(low)
+}
+
+/// Replaces the high doubleword of a quadword.
+#[inline]
+fn with_high64(value: u128, high: u64) -> u128 {
+    (value & u128::from(u64::MAX)) | (u128::from(high) << 64)
+}
+
+/// Sign-extends a word into a `u64`, as stored in HI/LO halves.
+#[inline]
+fn sext(value: u32) -> u64 {
+    sign_extend32(value)
+}

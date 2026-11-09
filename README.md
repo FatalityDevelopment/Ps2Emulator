@@ -1,2 +1,56 @@
 # Ps2Emulator
-Ps2 Emulator built in rust 
+
+A PlayStation 2 emulator written in Rust.
+
+## Status
+
+| Component | State |
+|---|---|
+| EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
+| System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
+| Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
+| DMAC / SIF | Register files, INT1 and CPCOND0; no transfers yet |
+| GS | Privileged registers (CSR/IMR/display), vsync interrupt; no rendering yet |
+| Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
+| VU0 macro mode (COP2) | Not started |
+| TLB translation | Registers/instructions only; fixed mapping used |
+| IOP, VU, SPU2, CDVD, GIF/rasterizer | Not started |
+
+## Building
+
+Requires a stable Rust toolchain (1.85+).
+
+```sh
+cargo build --release
+cargo test --workspace
+```
+
+## Usage
+
+```sh
+ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
+ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
+ps2 bench [--steps N]                            # interpreter throughput (MIPS)
+```
+
+(`cargo run --release -p ps2 -- <args>` during development.)
+
+## Layout
+
+```
+crates/ee        ps2-ee — Emotion Engine core (reference interpreter)
+crates/system    ps2-system — memory map, BIOS, scheduler, EE devices, wiring
+crates/gs        ps2-gs — Graphics Synthesizer
+crates/frontend  ps2 — command-line frontend
+scripts/         bench-ab.sh — A/B performance comparison
+.claude/    AI assistant skills describing architecture and conventions
+```
+
+## Legal
+
+You must dump your own BIOS from a console you own. No BIOS or game images
+are distributed with or committed to this project.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
