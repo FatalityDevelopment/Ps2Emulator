@@ -1,0 +1,290 @@
+//! SIO2: the IOP's serial interface to controllers, multitaps, memory
+//! cards and the infrared port.
+//!
+//! Software queues up to 16 commands in `SEND3` (port + length), streams
+//! the command bytes into `DATAIN`, starts the transfer through `CTRL` and
+//! reads responses from `FIFO`. Results are summarised in `CMD_STAT`
+//! (`RECV1`), which reports which ports had no device.
+//!
+//! Only empty ports are modelled so far: every device answers `0xff` and is
+//! reported missing, matching a console with nothing plugged in. Behaviour
+//! follows PCSX2's SIO2 model. DMA (IOP channels 11/12) is not implemented.
+
+use std::collections::VecDeque;
+
+/// Base physical address of the SIO2 registers (IOP side).
+pub const SIO2_BASE: u32 = 0x1f80_8200;
+/// End of the SIO2 register window.
+pub const SIO2_END: u32 = 0x1f80_8284;
+
+/// Register offsets from [`SIO2_BASE`].
+mod reg {
+    /// `SEND3[0..16]`: per-command port and length.
+    pub(crate) const SEND3: u32 = 0x00;
+    /// `SEND1/SEND2[0..4]`, interleaved.
+    pub(crate) const SEND12: u32 = 0x40;
+    pub(crate) const DATAIN: u32 = 0x60;
+    pub(crate) const FIFO: u32 = 0x64;
+    pub(crate) const CTRL: u32 = 0x68;
+    pub(crate) const CMD_STAT: u32 = 0x6c;
+    pub(crate) const PORT_STAT: u32 = 0x70;
+    pub(crate) const FIFO_STAT: u32 = 0x74;
+    pub(crate) const FIFO_TX: u32 = 0x78;
+    pub(crate) const FIFO_RX: u32 = 0x7c;
+    pub(crate) const ISTAT: u32 = 0x80;
+}
+
+/// `CTRL` start bit.
+const CTRL_START: u32 = 1;
+/// Value SIO2MAN finds in `CTRL` after reset.
+const CTRL_RESET: u32 = 0x3bc;
+const PORT_STAT_DEFAULT: u32 = 0xf;
+
+/// `CMD_STAT` values.
+mod cmd_stat {
+    pub(crate) const DISCONNECTED: u32 = 0x1_d100;
+    pub(crate) const NO_DEVICES_MISSING: u32 = 0x1000;
+    pub(crate) const PORT_1_MISSING: u32 = 0x1_d000;
+    pub(crate) const PORT_2_MISSING: u32 = 0x2_d000;
+    pub(crate) const ONE_PORT_OPEN: u32 = 0x100;
+    pub(crate) const TWO_PORTS_OPEN: u32 = 0x200;
+}
+
+/// First byte of each command: the device class.
+mod mode {
+    pub(crate) const PAD: u8 = 0x01;
+    pub(crate) const MULTITAP: u8 = 0x21;
+}
+
+/// The SIO2 controller.
+#[derive(Debug, Clone)]
+pub struct Sio2 {
+    send3: [u32; 16],
+    send1: [u32; 4],
+    send2: [u32; 4],
+    ctrl: u32,
+    cmd_stat: u32,
+    port_stat: u32,
+    fifo_stat: u32,
+    fifo_tx: u32,
+    fifo_rx: u32,
+    istat: u32,
+    /// Index of the `SEND3` entry being filled.
+    queue_position: usize,
+    /// Bytes still expected for the current command (`None` = between commands).
+    remaining: Option<usize>,
+    fifo_in: Vec<u8>,
+    fifo_out: VecDeque<u8>,
+}
+
+impl Default for Sio2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sio2 {
+    /// Power-on state, as SIO2MAN finds it.
+    pub fn new() -> Self {
+        Self {
+            send3: [0; 16],
+            send1: [0; 4],
+            send2: [0; 4],
+            ctrl: CTRL_RESET,
+            cmd_stat: cmd_stat::DISCONNECTED,
+            port_stat: PORT_STAT_DEFAULT,
+            fifo_stat: 0,
+            fifo_tx: 0,
+            fifo_rx: 0,
+            istat: 0,
+            queue_position: 0,
+            remaining: None,
+            fifo_in: Vec::with_capacity(32),
+            fifo_out: VecDeque::with_capacity(256),
+        }
+    }
+
+    /// Reads the register at `offset` from [`SIO2_BASE`]. `FIFO` reads pop
+    /// one response byte (`0xff` when empty).
+    pub fn read(&mut self, offset: u32) -> Option<u32> {
+        Some(match offset {
+            o if o < reg::SEND12 => self.send3[((o - reg::SEND3) / 4) as usize],
+            o if o < reg::DATAIN => self.send12(o),
+            reg::FIFO => u32::from(self.fifo_out.pop_front().unwrap_or(0xff)),
+            reg::CTRL => self.ctrl,
+            reg::CMD_STAT => self.cmd_stat,
+            reg::PORT_STAT => self.port_stat,
+            reg::FIFO_STAT => self.fifo_stat,
+            reg::FIFO_TX => self.fifo_tx,
+            reg::FIFO_RX => self.fifo_rx,
+            reg::ISTAT => self.istat,
+            _ => return None,
+        })
+    }
+
+    /// Writes the register at `offset`. Returns `Some(raise)` when handled,
+    /// where `raise` asks for the IOP SIO2 interrupt.
+    pub fn write(&mut self, offset: u32, value: u32) -> Option<bool> {
+        match offset {
+            o if o < reg::SEND12 => {
+                let index = ((o - reg::SEND3) / 4) as usize;
+                self.send3[index] = value;
+                if index == 0 {
+                    self.soft_reset();
+                }
+            }
+            o if o < reg::DATAIN => {
+                let index = ((o - reg::SEND12) / 8) as usize;
+                if o & 4 != 0 {
+                    self.send2[index] = value;
+                } else {
+                    self.send1[index] = value;
+                }
+            }
+            reg::DATAIN => self.write_data(value as u8),
+            reg::CTRL => {
+                self.ctrl = value;
+                if value & CTRL_START != 0 {
+                    let raise = self.istat == 0;
+                    self.istat |= 1;
+                    return Some(raise);
+                }
+            }
+            reg::CMD_STAT => self.cmd_stat = value,
+            reg::PORT_STAT => self.port_stat = value,
+            reg::FIFO_STAT => self.fifo_stat = value,
+            reg::FIFO_TX => self.fifo_tx = value,
+            reg::FIFO_RX => self.fifo_rx = value,
+            reg::ISTAT => self.istat &= !value,
+            _ => return None,
+        }
+        Some(false)
+    }
+
+    fn send12(&self, offset: u32) -> u32 {
+        let index = ((offset - reg::SEND12) / 8) as usize;
+        if offset & 4 != 0 { self.send2[index] } else { self.send1[index] }
+    }
+
+    /// Writing `SEND3[0]` starts a new packet.
+    fn soft_reset(&mut self) {
+        self.queue_position = 0;
+        self.remaining = None;
+        self.fifo_in.clear();
+        self.cmd_stat = 0;
+    }
+
+    /// Collects command bytes; a complete command is answered at once.
+    fn write_data(&mut self, byte: u8) {
+        let remaining = match self.remaining {
+            Some(remaining) => remaining,
+            None => {
+                let Some(&command) = self.send3.get(self.queue_position) else { return };
+                self.fifo_in.clear();
+                ((command >> 8) & 0x3ff) as usize
+            }
+        };
+        if remaining == 0 {
+            // Zero-length entry: the queue is exhausted.
+            self.remaining = Some(0);
+            return;
+        }
+        self.fifo_in.push(byte);
+        if remaining > 1 {
+            self.remaining = Some(remaining - 1);
+            return;
+        }
+        let port = (self.send3[self.queue_position] & 1) as usize;
+        self.remaining = None;
+        self.queue_position += 1;
+        self.respond(port);
+    }
+
+    /// Answers a complete command as an empty port does.
+    fn respond(&mut self, port: usize) {
+        let length = self.fifo_in.len();
+        match self.fifo_in[0] {
+            mode::PAD | mode::MULTITAP => {
+                if self.cmd_stat & cmd_stat::ONE_PORT_OPEN != 0 {
+                    self.cmd_stat &= !cmd_stat::ONE_PORT_OPEN;
+                    self.cmd_stat |= cmd_stat::TWO_PORTS_OPEN;
+                } else {
+                    self.cmd_stat |= cmd_stat::ONE_PORT_OPEN;
+                }
+                self.cmd_stat |= cmd_stat::NO_DEVICES_MISSING;
+                // PCSX2 reports a missing multitap on port 1 regardless of port.
+                let missing_port_2 = self.fifo_in[0] == mode::PAD && port == 1;
+                self.cmd_stat |= if missing_port_2 {
+                    cmd_stat::PORT_2_MISSING
+                } else {
+                    cmd_stat::PORT_1_MISSING
+                };
+            }
+            // Memory cards, infrared and unknown devices: nothing attached.
+            _ => self.cmd_stat = cmd_stat::DISCONNECTED,
+        }
+        self.fifo_out.extend(std::iter::repeat_n(0xff, length));
+        self.fifo_in.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Queues one command of `bytes` on `port` and runs it.
+    fn transfer(sio2: &mut Sio2, port: u32, bytes: &[u8]) -> Vec<u8> {
+        sio2.write(reg::SEND3, port | ((bytes.len() as u32) << 8));
+        for &byte in bytes {
+            sio2.write(reg::DATAIN, u32::from(byte));
+        }
+        assert_eq!(sio2.write(reg::CTRL, CTRL_START), Some(true));
+        (0..bytes.len()).map(|_| sio2.read(reg::FIFO).unwrap() as u8).collect()
+    }
+
+    #[test]
+    fn reset_state_matches_sio2man_expectations() {
+        let mut sio2 = Sio2::new();
+        assert_eq!(sio2.read(reg::CTRL), Some(CTRL_RESET));
+        assert_eq!(sio2.read(reg::CMD_STAT), Some(cmd_stat::DISCONNECTED));
+        assert_eq!(sio2.read(reg::PORT_STAT), Some(PORT_STAT_DEFAULT));
+        assert_eq!(sio2.read(0x90), None);
+    }
+
+    #[test]
+    fn missing_pad_answers_ff_and_reports_the_port() {
+        let mut sio2 = Sio2::new();
+        let response = transfer(&mut sio2, 1, &[mode::PAD, 0x42, 0x00, 0x00, 0x00]);
+        assert_eq!(response, [0xff; 5]);
+        let stat = sio2.read(reg::CMD_STAT).unwrap();
+        assert_eq!(stat & cmd_stat::PORT_2_MISSING, cmd_stat::PORT_2_MISSING);
+        assert_eq!(stat & cmd_stat::ONE_PORT_OPEN, cmd_stat::ONE_PORT_OPEN);
+    }
+
+    #[test]
+    fn missing_memory_card_is_disconnected() {
+        let mut sio2 = Sio2::new();
+        let response = transfer(&mut sio2, 0, &[0x81, 0x11, 0x00, 0x00]);
+        assert_eq!(response, [0xff; 4]);
+        assert_eq!(sio2.read(reg::CMD_STAT), Some(cmd_stat::DISCONNECTED));
+    }
+
+    #[test]
+    fn istat_latches_until_acknowledged() {
+        let mut sio2 = Sio2::new();
+        assert_eq!(sio2.write(reg::CTRL, CTRL_START), Some(true));
+        assert_eq!(sio2.write(reg::CTRL, CTRL_START), Some(false), "already pending");
+        sio2.write(reg::ISTAT, 1);
+        assert_eq!(sio2.read(reg::ISTAT), Some(0));
+    }
+
+    #[test]
+    fn send1_and_send2_interleave() {
+        let mut sio2 = Sio2::new();
+        sio2.write(reg::SEND12, 0x11);
+        sio2.write(reg::SEND12 + 4, 0x22);
+        sio2.write(reg::SEND12 + 8, 0x33);
+        assert_eq!((sio2.send1[0], sio2.send2[0], sio2.send1[1]), (0x11, 0x22, 0x33));
+        assert_eq!(sio2.read(reg::SEND12 + 4), Some(0x22));
+    }
+}
