@@ -113,6 +113,8 @@ impl System {
     /// the last batch (a `CHCR` start wakes the scheduler).
     #[cold]
     fn run_events(&mut self, now: u64) {
+        // VIF first: it may mask PATH3 or feed PATH2 ahead of the GIF DMA.
+        self.run_vif_dma();
         self.run_gif_dma();
         while let Some((event, at)) = self.bus.scheduler.pop_due(now) {
             if event == Event::IopSync {
