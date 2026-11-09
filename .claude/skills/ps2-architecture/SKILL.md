@@ -63,10 +63,14 @@ crates/
              `Scheduler`, EE timers, INTC, DMAC + SIF register files, MCH
              (RDRAM init handshake), ELF loader.
   gs/        ps2-gs: privileged registers, vsync/field, `VideoTiming`; GIF
-             parser (PACKED/REGLIST/IMAGE); 4 MiB local memory with PSMCT32
-             swizzle; reference rasterizer (points, lines, flat/Gouraud
-             triangles, strips, fans, sprites; XYOFFSET, scissor, FBMSK);
-             host→local and local→local transfers; display capture.
+             parser (PACKED/REGLIST/IMAGE); 4 MiB local memory with every
+             PSM swizzle (`memory.rs`); reference rasterizer (`draw.rs`:
+             points, lines, flat/Gouraud triangles, strips, fans, sprites;
+             XYOFFSET, scissor, FBMSK); textures (`texture.rs`: CLUT,
+             wrap modes, nearest/bilinear, TFX); pixel operations
+             (`pixel.rs`: fog, alpha/destination alpha/depth tests,
+             blending, FBA); host→local and local→local transfers;
+             display capture.
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
@@ -90,6 +94,12 @@ crates/
              card (PCSX2 protocol, flash AND-writes, block erase, standard
              .ps2 images). Multitap reports missing. DMA blocks supported
              (IOP channels 11/12 run in `system/src/sio2_dma.rs`).
+  vu/        ps2-vu: VU0/VU1 micro and data memories (`VuMemory`) and the
+             VIF command processor (`Vif`: UNPACK with masks/modes/cycles,
+             MPG, MSCAL double buffering, DIRECT to PATH2, stalls). The
+             system maps VU memory at 0x1100_0000, VIF registers/FIFOs, and
+             runs DMA channels 0/1 in `system/src/vif_dma.rs`. No VU
+             micro-mode execution yet.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -119,12 +129,14 @@ per-step work.
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. GS features: textures (TEX0/CLUT and the other PSM swizzles), depth
-   test, alpha blending/test, fog; then VIF/VU1 (PATH1/2), SPR and IPU DMA.
+2. VU micro-mode interpreter (VU1 programs started by VIF MSCAL, XGKICK
+   on PATH1) and VU0 macro mode (COP2); then SPR and IPU DMA. GS
+   leftovers: mipmapping, dithering, antialiasing, local→host transfers.
+   VIF0/VIF1 (`vif_dma.rs`, PATH2 DIRECT, MSKPATH3) are done.
    SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
    done; EE DMA tag helpers are shared in `ee_dma.rs`.
-3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), local →
-   host transfers, then pads/memcards polish.
+3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), then
+   pads/memcards polish.
 
 ## Design rules
 

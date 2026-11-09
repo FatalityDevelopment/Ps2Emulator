@@ -10,7 +10,7 @@ A PlayStation 2 emulator written in Rust.
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
 | Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
 | DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP |
-| GS | GIF PATH3 (DMA + FIFO), software rasterizer (untextured points/lines/triangles/sprites), PSMCT32/24 transfers, display capture |
+| GS | GIF PATH3 (DMA + FIFO), software rasterizer (points/lines/triangles/sprites; textures with CLUTs and bilinear filtering; fog, alpha/depth tests, blending), every pixel format in transfers, 32/16-bit display capture; no mipmapping or dithering |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
@@ -19,7 +19,7 @@ A PlayStation 2 emulator written in Rust.
 | CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VU/VIF, GS textures, depth and blending | Not started |
+| VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU memories; PATH2. VU micro-mode execution not started |
 
 ## Building
 
@@ -53,6 +53,7 @@ crates/iop       ps2-iop — I/O processor (R3000A) core
 crates/cdvd      ps2-cdvd — CDVD drive and MechaCon
 crates/spu2      ps2-spu2 — SPU2 sound processor
 crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
+crates/vu        ps2-vu — VU memories and the VIF
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
 .claude/    AI assistant skills describing architecture and conventions

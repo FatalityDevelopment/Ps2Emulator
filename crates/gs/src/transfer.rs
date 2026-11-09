@@ -2,8 +2,9 @@
 //!
 //! `BITBLTBUF`, `TRXPOS` and `TRXREG` describe the rectangle; writing
 //! `TRXDIR` starts it. Host→local data then arrives through `HWREG` or GIF
-//! IMAGE packets; local→local copies happen at once. Supported formats:
-//! PSMCT32 and PSMCT24 (packed 3 bytes per pixel in the data stream).
+//! IMAGE packets; local→local copies happen at once. Every pixel format is
+//! supported; data is packed little-endian at the format's size (3 bytes
+//! for the 24-bit formats, low nibble first for the 4-bit ones).
 
 use crate::memory::{Buffer, LocalMemory, psm};
 
@@ -16,8 +17,10 @@ struct Upload {
     height_px: u32,
     x: u32,
     y: u32,
-    /// Bytes not yet forming a whole pixel (PSMCT24).
-    pending: Vec<u8>,
+    /// Bits received but not yet forming a whole pixel (LSB first).
+    pending: u64,
+    /// Number of valid bits in `pending`.
+    pending_bits: u32,
 }
 
 /// Transfer registers and progress.
@@ -52,10 +55,6 @@ impl Transfers {
         match direction & 3 {
             0 => {
                 let psm = field(self.bitbltbuf, 56, 0x3f) as u8;
-                if !matches!(psm, psm::CT32 | psm::CT24) {
-                    self.skipped += 1;
-                    return;
-                }
                 let (x0, y0) = (field(self.trxpos, 32, 0x7ff), field(self.trxpos, 48, 0x7ff));
                 let buffer = Buffer {
                     base: field(self.bitbltbuf, 32, 0x3fff),
@@ -69,7 +68,8 @@ impl Transfers {
                     height_px,
                     x: x0,
                     y: y0,
-                    pending: Vec::new(),
+                    pending: 0,
+                    pending_bits: 0,
                 });
             }
             2 => self.copy(width_px, height_px, memory),
@@ -82,53 +82,116 @@ impl Transfers {
     /// Host data for the active upload (`HWREG` or a GIF IMAGE quadword).
     pub(crate) fn write(&mut self, bytes: &[u8], memory: &mut LocalMemory) {
         let Some(upload) = self.upload.as_mut() else { return };
-        let pixel_size = if upload.buffer.psm == psm::CT24 { 3 } else { 4 };
-        upload.pending.extend_from_slice(bytes);
-        let whole = upload.pending.len() / pixel_size * pixel_size;
-        let pending = std::mem::take(&mut upload.pending);
+        let bits = psm::bits_per_pixel(upload.buffer.psm);
+        let mask = (1u64 << bits) - 1;
         let end_y = ((self.trxpos >> 48) & 0x7ff) as u32 + upload.height_px;
-        for pixel in pending[..whole].chunks_exact(pixel_size) {
-            if upload.y >= end_y || upload.width_px == 0 {
-                break;
-            }
-            let mut word = [0u8; 4];
-            word[..pixel_size].copy_from_slice(pixel);
-            let (x, y) = (upload.x, upload.y);
-            memory.write_pixel(upload.buffer, x, y, u32::from_le_bytes(word), 0);
-            upload.x += 1;
-            if upload.x >= upload.x0 + upload.width_px {
-                upload.x = upload.x0;
-                upload.y += 1;
+        for &byte in bytes {
+            upload.pending |= u64::from(byte) << upload.pending_bits;
+            upload.pending_bits += 8;
+            while upload.pending_bits >= bits {
+                if upload.y >= end_y || upload.width_px == 0 {
+                    self.upload = None;
+                    return;
+                }
+                let value = (upload.pending & mask) as u32;
+                upload.pending >>= bits;
+                upload.pending_bits -= bits;
+                memory.write(upload.buffer, upload.x, upload.y, value, 0);
+                upload.x += 1;
+                if upload.x >= upload.x0 + upload.width_px {
+                    upload.x = upload.x0;
+                    upload.y += 1;
+                }
             }
         }
-        upload.pending = pending[whole..].to_vec();
         if upload.y >= end_y {
             self.upload = None;
         }
     }
 
-    /// Local→local PSMCT32 rectangle copy.
+    /// Local→local rectangle copy between formats of the same size.
     fn copy(&mut self, width_px: u32, height_px: u32, memory: &mut LocalMemory) {
         let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
-        let (src_psm, dst_psm) = (field(self.bitbltbuf, 24, 0x3f), field(self.bitbltbuf, 56, 0x3f));
-        if src_psm != u32::from(psm::CT32) || dst_psm != u32::from(psm::CT32) {
-            self.skipped += 1;
-            return;
-        }
-        let (src_base, src_width) =
-            (field(self.bitbltbuf, 0, 0x3fff), field(self.bitbltbuf, 16, 0x3f));
+        let source = Buffer {
+            base: field(self.bitbltbuf, 0, 0x3fff),
+            width: field(self.bitbltbuf, 16, 0x3f),
+            psm: field(self.bitbltbuf, 24, 0x3f) as u8,
+        };
         let destination = Buffer {
             base: field(self.bitbltbuf, 32, 0x3fff),
             width: field(self.bitbltbuf, 48, 0x3f),
-            psm: psm::CT32,
+            psm: field(self.bitbltbuf, 56, 0x3f) as u8,
         };
+        if psm::bits_per_pixel(source.psm) != psm::bits_per_pixel(destination.psm) {
+            self.skipped += 1;
+            return;
+        }
         let (sx, sy) = (field(self.trxpos, 0, 0x7ff), field(self.trxpos, 16, 0x7ff));
         let (dx, dy) = (field(self.trxpos, 32, 0x7ff), field(self.trxpos, 48, 0x7ff));
         for y in 0..height_px {
             for x in 0..width_px {
-                let value = memory.read_32(src_base, src_width, sx + x, sy + y);
-                memory.write_pixel(destination, dx + x, dy + y, value, 0);
+                let value = memory.read(source, sx + x, sy + y);
+                memory.write(destination, dx + x, dy + y, value, 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upload(psm: u8, width: u32, height: u32) -> (Transfers, LocalMemory) {
+        let mut transfers = Transfers::default();
+        let mut memory = LocalMemory::default();
+        transfers.set_bitbltbuf((2 << 48) | (u64::from(psm) << 56));
+        transfers.set_trxreg(u64::from(width) | (u64::from(height) << 32));
+        transfers.start(0, &mut memory);
+        (transfers, memory)
+    }
+
+    #[test]
+    fn four_bit_uploads_start_with_the_low_nibble() {
+        let (mut transfers, mut memory) = upload(psm::T4, 4, 1);
+        transfers.write(&[0x21, 0x43], &mut memory);
+        let buffer = Buffer { base: 0, width: 2, psm: psm::T4 };
+        assert_eq!([0, 1, 2, 3].map(|x| memory.read(buffer, x, 0)), [1, 2, 3, 4]);
+        assert!(transfers.upload.is_none(), "complete");
+    }
+
+    #[test]
+    fn sixteen_and_24_bit_pixels_may_straddle_writes() {
+        let (mut transfers, mut memory) = upload(psm::CT16, 2, 1);
+        transfers.write(&[0x34, 0x12, 0x78], &mut memory);
+        transfers.write(&[0x56], &mut memory);
+        let buffer = Buffer { base: 0, width: 2, psm: psm::CT16 };
+        assert_eq!([memory.read(buffer, 0, 0), memory.read(buffer, 1, 0)], [0x1234, 0x5678]);
+
+        let (mut transfers, mut memory) = upload(psm::CT24, 2, 1);
+        transfers.write(&[1, 2, 3, 4], &mut memory);
+        transfers.write(&[5, 6], &mut memory);
+        let buffer = Buffer { base: 0, width: 2, psm: psm::CT24 };
+        assert_eq!([memory.read(buffer, 0, 0), memory.read(buffer, 1, 0)], [0x030201, 0x060504]);
+    }
+
+    #[test]
+    fn data_past_the_rectangle_is_ignored() {
+        let (mut transfers, mut memory) = upload(psm::T8, 1, 1);
+        transfers.write(&[7, 8, 9], &mut memory);
+        let buffer = Buffer { base: 0, width: 2, psm: psm::T8 };
+        assert_eq!((memory.read(buffer, 0, 0), memory.read(buffer, 1, 0)), (7, 0));
+    }
+
+    #[test]
+    fn copies_need_formats_of_the_same_size() {
+        let (mut transfers, mut memory) = upload(psm::T8, 1, 1);
+        transfers.write(&[0x5a], &mut memory);
+        // T8 at block 0 → T8 at block 64, then T8 → CT16 (skipped).
+        transfers.set_bitbltbuf((2 << 16) | (0x13 << 24) | (64 << 32) | (2 << 48) | (0x13 << 56));
+        transfers.start(2, &mut memory);
+        assert_eq!(memory.read(Buffer { base: 64, width: 2, psm: psm::T8 }, 0, 0), 0x5a);
+        transfers.set_bitbltbuf((2 << 16) | (0x13 << 24) | (2 << 48) | (0x02 << 56));
+        transfers.start(2, &mut memory);
+        assert_eq!(transfers.skipped, 1);
     }
 }

@@ -11,6 +11,8 @@ mod display;
 pub mod draw;
 mod gif;
 pub mod memory;
+mod pixel;
+mod texture;
 mod transfer;
 
 pub use display::Frame;
