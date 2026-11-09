@@ -40,9 +40,11 @@ yet consulted.
 crates/
   ee/        ps2-ee: R5900 core (interpreter, COP0, FPU, scratchpad, disassembler).
              Talks to the rest of the system only through the `Bus` trait.
-  system/    ps2-system: `System` (owns every component), `SystemBus` (EE
-             physical memory map), `Memory<SIZE>`, BIOS/ROMDIR, INTC, MCH
+  system/    ps2-system: `System` (owns every component, runs events),
+             `SystemBus` (EE physical memory map), `Memory<SIZE>`, BIOS/ROMDIR,
+             `Scheduler`, EE timers, INTC, DMAC + SIF register files, MCH
              (RDRAM init handshake), ELF loader.
+  gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -51,8 +53,18 @@ cross-crate globals; `ps2-system` wires them together. Unknown MMIO is not an
 error: `SystemBus` returns 0, records it, and `ps2` prints the top offenders,
 which is the to-do list for boot progress.
 
-Signals between components are polled in `System::step` (e.g. INTC → EE
-INT0). When a scheduler is introduced it lives in `ps2-system`.
+Time is EE cycles (1 per instruction for now). `System::step` checks one
+scheduler deadline and one `lines_dirty` flag; device outputs (INTC → INT0,
+DMAC → INT1/CPCOND0) are pushed to the EE only when an MMIO write or event
+may have changed them. New timed behaviour = a new `Event` variant, never
+per-step work.
+
+## Boot roadmap (next blockers, in order)
+
+1. IOP: R3000A core (`crates/iop`), IOP bus, IOP INTC/DMA/timers — the EE
+   BIOS waits on the IOP through SIF (`SMFLG`) early in boot.
+2. DMAC transfers: SIF0/SIF1 (EE↔IOP), GIF (PATH3), SPR.
+3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
 
 ## Design rules
 
