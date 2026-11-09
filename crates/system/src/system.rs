@@ -1,5 +1,6 @@
 //! Top-level machine: owns every component and drives execution.
 
+use ps2_cdvd::DateTime;
 use ps2_ee::{Ee, EeError, cop0_reg};
 use ps2_gs::VideoTiming;
 use ps2_iop::Iop;
@@ -39,24 +40,36 @@ pub struct System {
 
 impl System {
     /// Powers on an NTSC console with `bios`; execution starts at the reset
-    /// vector.
+    /// vector. The MechaCon clock starts at the host's current UTC time.
     pub fn new(bios: Bios) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Self::with_rtc(bios, DateTime::from_unix(now))
+    }
+
+    /// Like [`System::new`], with an explicit MechaCon clock start time
+    /// (deterministic runs, tests).
+    ///
+    /// A DualShock 2 is plugged into controller port 1 (SIO2 port 0), as on
+    /// a typical console; drive it through `bus.sio2.pad_mut(0)`.
+    pub fn with_rtc(bios: Bios, rtc_start: DateTime) -> Self {
         let timing = VideoTiming::NTSC;
-        let mut bus = SystemBus::new(bios);
+        let mut bus = SystemBus::new(bios, rtc_start);
+        bus.sio2.connect_pad(0);
+        bus.mark_lines_dirty();
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
         bus.scheduler.schedule(Event::IopSync, IOP_SLICE);
         Self { ee: Ee::new(), iop: Iop::new(), bus, timing }
     }
 
-    /// Executes one EE instruction, first delivering any due events.
+    /// Executes one EE instruction, first delivering any due events and
+    /// pending input-line changes (both signalled through the scheduler).
     #[inline]
     pub fn step(&mut self) -> Result<(), EeError> {
         let now = self.ee.cycles();
         if now >= self.bus.scheduler.next_deadline() {
             self.run_events(now);
-        }
-        if self.bus.lines_dirty {
-            self.sync_lines();
         }
         self.bus.now = now;
         self.ee.step(&mut self.bus)
@@ -103,6 +116,7 @@ impl System {
             if event == Event::IopSync {
                 self.run_iop(at);
                 self.run_sif_dma();
+                self.run_sio2_dma();
                 self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
                 continue;
             }
@@ -133,7 +147,7 @@ impl System {
                 }
             }
         }
-        self.bus.lines_dirty = true;
+        self.sync_lines();
     }
 
     /// Runs the IOP until it has caught up with EE cycle `now`.
@@ -149,13 +163,12 @@ impl System {
         }
     }
 
-    /// Propagates device outputs to the EE's input lines.
-    #[cold]
+    /// Propagates device outputs to the EE's input lines. Runs after every
+    /// event batch, which also covers MMIO writes (they wake the scheduler).
     fn sync_lines(&mut self) {
         let bus = &mut self.bus;
         self.ee.set_int0(bus.intc.pending());
         self.ee.set_int1(bus.dmac.int1());
         self.ee.set_cpcond0(bus.dmac.cpcond0());
-        bus.lines_dirty = false;
     }
 }

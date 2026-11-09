@@ -16,7 +16,9 @@ A PlayStation 2 emulator written in Rust.
 | TLB translation | Registers/instructions only; fixed mapping used |
 | IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
 | IOP DMA | Register file, DICR/DICR2 interrupts; SIF channels transfer |
-| IOP devices (CDVD, SPU2, SIO2) | Not started |
+| CDVD | Empty drive; MechaCon S-commands (version, RTC, NVRAM, config); no disc images yet |
+| SPU2 | Register file, sound RAM data port; no audio output/DMA yet |
+| SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
 | VU, GIF/rasterizer | Not started |
 
 ## Building
@@ -32,6 +34,7 @@ cargo test --workspace
 
 ```sh
 ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
+         [--memcard card.ps2]                    # slot 1 card; created if missing, saved on exit
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 ```
@@ -45,6 +48,9 @@ crates/ee        ps2-ee — Emotion Engine core (reference interpreter)
 crates/system    ps2-system — memory map, BIOS, scheduler, EE devices, wiring
 crates/gs        ps2-gs — Graphics Synthesizer
 crates/iop       ps2-iop — I/O processor (R3000A) core
+crates/cdvd      ps2-cdvd — CDVD drive and MechaCon
+crates/spu2      ps2-spu2 — SPU2 sound processor
+crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
 .claude/    AI assistant skills describing architecture and conventions

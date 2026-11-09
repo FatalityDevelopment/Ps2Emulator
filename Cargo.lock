@@ -7,8 +7,13 @@ name = "ps2"
 version = "0.1.0"
 dependencies = [
  "ps2-ee",
+ "ps2-sio2",
  "ps2-system",
 ]
+
+[[package]]
+name = "ps2-cdvd"
+version = "0.1.0"
 
 [[package]]
 name = "ps2-ee"
@@ -23,10 +28,21 @@ name = "ps2-iop"
 version = "0.1.0"
 
 [[package]]
+name = "ps2-sio2"
+version = "0.1.0"
+
+[[package]]
+name = "ps2-spu2"
+version = "0.1.0"
+
+[[package]]
 name = "ps2-system"
 version = "0.1.0"
 dependencies = [
+ "ps2-cdvd",
  "ps2-ee",
  "ps2-gs",
  "ps2-iop",
+ "ps2-sio2",
+ "ps2-spu2",
 ]

@@ -1,8 +1,10 @@
 # Ps2Emulator
 
 A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
-`crates/iop` (R3000A core), `crates/system` (memory maps, BIOS, scheduler,
-devices), `crates/gs` (Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
+`crates/iop` (R3000A core), `crates/cdvd` (CDVD drive/MechaCon),
+`crates/spu2` (sound), `crates/sio2` (controller/memory card ports),
+`crates/system` (memory maps, BIOS, scheduler, devices), `crates/gs`
+(Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
 
 ## Project priorities
 

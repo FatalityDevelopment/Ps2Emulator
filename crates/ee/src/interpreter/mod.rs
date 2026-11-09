@@ -22,8 +22,8 @@ impl Ee {
     pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, i: Instruction) -> ExecResult {
         let (rs, rt) = (i.rs(), i.rt());
         match i.opcode() {
-            0x00 => return self.special(i),
-            0x01 => return self.regimm(i),
+            0x00 => self.special(i),
+            0x01 => self.regimm(i),
             0x02 => self.op_j(i),
             0x03 => self.op_jal(i),
             0x04 => self.branch(self.gpr64(rs) == self.gpr64(rt), i),
@@ -38,7 +38,7 @@ impl Ee {
             0x0d => self.set_gpr64(rt, self.gpr64(rs) | u64::from(i.imm())),
             0x0e => self.set_gpr64(rt, self.gpr64(rs) ^ u64::from(i.imm())),
             0x0f => self.set_gpr32(rt, i.imm() << 16),
-            0x10 => return self.cop0_group(i),
+            0x10 => self.cop0_group(i),
             0x11 => self.cop1_group(i),
             0x12 => return Err(self.unimplemented(i, "COP2 (VU0 macro mode)")),
             0x14 => self.branch_likely(self.gpr64(rs) == self.gpr64(rt), i),
@@ -81,7 +81,8 @@ impl Ee {
     }
 
     /// SPECIAL (opcode 0x00): register-register operations.
-    fn special(&mut self, i: Instruction) -> ExecResult {
+    #[inline(always)]
+    fn special(&mut self, i: Instruction) {
         let (rs, rt, rd, sa) = (i.rs(), i.rt(), i.rd(), i.sa());
         let (s, t) = (self.gpr64(rs), self.gpr64(rt));
         match i.funct() {
@@ -141,11 +142,10 @@ impl Ee {
             0x3f => self.set_gpr64(rd, ((t as i64) >> (sa + 32)) as u64),
             _ => self.raise(Exception::ReservedInstruction),
         }
-        Ok(())
     }
 
     /// REGIMM (opcode 0x01): branches/traps against zero or an immediate.
-    fn regimm(&mut self, i: Instruction) -> ExecResult {
+    fn regimm(&mut self, i: Instruction) {
         let s = self.gpr64(i.rs());
         let (negative, imm) = ((s as i64) < 0, i.simm64());
         match i.rt() {
@@ -167,7 +167,6 @@ impl Ee {
             0x19 => self.sa = ((s as u32 ^ i.imm()) & 0x7) << 1,
             _ => self.raise(Exception::ReservedInstruction),
         }
-        Ok(())
     }
 
     fn trap_if(&mut self, condition: bool) {

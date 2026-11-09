@@ -1,6 +1,5 @@
 //! COP0 instructions: register moves, TLB maintenance and exception return.
 
-use super::ExecResult;
 use crate::{
     Ee, Exception, Instruction,
     cop0::{reg, status},
@@ -8,9 +7,9 @@ use crate::{
 
 impl Ee {
     /// COP0 (opcode 0x10).
-    pub(super) fn cop0_group(&mut self, i: Instruction) -> ExecResult {
+    pub(super) fn cop0_group(&mut self, i: Instruction) {
         if !self.require_coprocessor(0) {
-            return Ok(());
+            return;
         }
         match i.rs() {
             0x00 => self.set_gpr32(i.rt(), self.cop0.read(i.rd())),
@@ -28,7 +27,6 @@ impl Ee {
             },
             _ => self.raise(Exception::ReservedInstruction),
         }
-        Ok(())
     }
 
     /// `BC0F`/`BC0T`/`BC0FL`/`BC0TL`, testing the CPCOND0 line.

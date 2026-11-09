@@ -3,10 +3,11 @@
 mod args;
 mod bench;
 
-use std::{collections::VecDeque, process::ExitCode, time::Instant};
+use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
 
 use args::{Args, Command};
 use ps2_ee::{Bus, Instruction, disassemble};
+use ps2_sio2::MemoryCard;
 use ps2_system::{BIOS_SIZE, Bios, System, unhandled::UnhandledLog};
 
 fn main() -> ExitCode {
@@ -42,11 +43,40 @@ fn run(args: &Args) -> Result<(), String> {
         }
         Command::Bench => bench::system(),
     };
+    if let Some(path) = &args.memcard {
+        system.bus.sio2.insert_memcard(0, load_memcard(path)?);
+    }
     execute(&mut system, args);
+    if let Some(path) = &args.memcard {
+        save_memcard(&system, path)?;
+    }
     Ok(())
 }
 
-fn load_bios(path: &std::path::Path) -> Result<Bios, String> {
+/// Loads a memory card image, or starts a blank card if the file is absent.
+fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
+    match std::fs::read(path) {
+        Ok(image) => MemoryCard::from_image(image).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("memory card {} not found, using a blank card", path.display());
+            Ok(MemoryCard::blank())
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Writes the slot 1 card back if its contents changed.
+fn save_memcard(system: &System, path: &Path) -> Result<(), String> {
+    let Some(card) = system.bus.sio2.memcard(0) else { return Ok(()) };
+    let unchanged = std::fs::read(path).is_ok_and(|on_disk| on_disk == card.image());
+    if !unchanged {
+        std::fs::write(path, card.image()).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("memory card saved to {}", path.display());
+    }
+    Ok(())
+}
+
+fn load_bios(path: &Path) -> Result<Bios, String> {
     let image = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bios = Bios::new(image).map_err(|e| e.to_string())?;
     println!("BIOS {}", bios.version().unwrap_or("(unknown version)"));

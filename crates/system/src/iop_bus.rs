@@ -6,7 +6,10 @@
 //! The IOP runs in slices behind the EE, so time-dependent devices (timers)
 //! are evaluated at the IOP's own time, carried in [`IopBus::now`].
 
+use ps2_cdvd::{CDVD_BASE, CDVD_END};
 use ps2_iop::Bus;
+use ps2_sio2::{SIO2_BASE, SIO2_END};
+use ps2_spu2::{SPU2_BASE, SPU2_END};
 
 use crate::{
     bus::{BIOS_BASE, BIOS_END, SystemBus},
@@ -50,6 +53,8 @@ impl IopBus<'_> {
         match addr {
             BIOS_BASE..BIOS_END => self.bus.bios.read(addr - BIOS_BASE),
             SCRATCHPAD_BASE..SCRATCHPAD_END => self.bus.iop_scratchpad.read(addr - SCRATCHPAD_BASE),
+            CDVD_BASE..CDVD_END => std::array::from_fn(|k| self.cdvd_read(addr + k as u32)),
+            SPU2_BASE..SPU2_END => self.spu2_read(addr),
             _ => {
                 let word = self.io_read32(addr & !3).to_le_bytes();
                 let start = (addr & 3) as usize;
@@ -66,12 +71,67 @@ impl IopBus<'_> {
             }
             // The boot ROM is read-only.
             BIOS_BASE..BIOS_END => {}
+            CDVD_BASE..CDVD_END => {
+                for (k, byte) in bytes.into_iter().enumerate() {
+                    self.cdvd_write(addr + k as u32, byte);
+                }
+            }
+            SPU2_BASE..SPU2_END => self.spu2_write(addr, bytes),
             _ => {
                 let mut word = [0u8; 4];
                 word[..N].copy_from_slice(&bytes);
                 let value = u32::from_le_bytes(word) << ((addr & 3) * 8);
                 self.io_write32(addr & !3, value);
             }
+        }
+    }
+
+    /// CDVD registers are byte-wide and have read side effects (FIFO pops,
+    /// clear-on-read), so they are accessed one byte at a time.
+    fn cdvd_read(&mut self, addr: u32) -> u8 {
+        let bus = &mut *self.bus;
+        bus.cdvd.read((addr - CDVD_BASE) as u8).unwrap_or_else(|| {
+            bus.iop_unhandled.record(addr, None);
+            0
+        })
+    }
+
+    fn cdvd_write(&mut self, addr: u32, value: u8) {
+        let bus = &mut *self.bus;
+        match bus.cdvd.write((addr - CDVD_BASE) as u8, value, self.now) {
+            Some(true) => {
+                bus.iop_intc.raise(crate::iop_intc::IopInterrupt::Cdvd);
+                bus.iop_lines_dirty = true;
+            }
+            Some(false) => {}
+            None => bus.iop_unhandled.record(addr, Some(u32::from(value))),
+        }
+    }
+
+    /// SPU2 registers are 16-bit: wider accesses cover consecutive
+    /// registers, narrower ones a byte of one register.
+    fn spu2_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
+        let mut out = [0u8; N];
+        let first = addr & !1;
+        for (k, chunk) in out.chunks_mut(2).enumerate() {
+            let register = self.bus.spu2.read((first - SPU2_BASE) as u16 + 2 * k as u16);
+            let bytes = register.to_le_bytes();
+            let skip = if N == 1 { (addr & 1) as usize } else { 0 };
+            chunk.copy_from_slice(&bytes[skip..skip + chunk.len()]);
+        }
+        out
+    }
+
+    fn spu2_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
+        let first = addr & !1;
+        for (k, chunk) in bytes.chunks(2).enumerate() {
+            let value = match *chunk {
+                [lo, hi] => u16::from_le_bytes([lo, hi]),
+                // Byte writes land in the addressed half of the register.
+                [byte] => u16::from(byte) << ((addr & 1) * 8),
+                _ => unreachable!("chunks of at most 2"),
+            };
+            self.bus.spu2.write((first - SPU2_BASE) as u16 + 2 * k as u16, value);
         }
     }
 
@@ -89,6 +149,7 @@ impl IopBus<'_> {
             sif::IOP_BASE..sif::IOP_END => bus.sif.iop_read(addr),
             CACHE_CONTROL => Some(bus.iop_cache_control),
             _ if is_dma_register(addr) => bus.iop_dma.read(addr),
+            SIO2_BASE..SIO2_END => bus.sio2.read(addr - SIO2_BASE),
             _ => None,
         };
         value.unwrap_or_else(|| {
@@ -118,6 +179,16 @@ impl IopBus<'_> {
                 bus.iop_lines_dirty = true;
                 bus.iop_dma.write(addr, value, &mut bus.iop_intc)
             }
+            SIO2_BASE..SIO2_END => match bus.sio2.write(addr - SIO2_BASE, value) {
+                Some(raise) => {
+                    if raise {
+                        bus.iop_intc.raise(crate::iop_intc::IopInterrupt::Sio2);
+                        bus.iop_lines_dirty = true;
+                    }
+                    true
+                }
+                None => false,
+            },
             _ => false,
         };
         if !handled {
@@ -171,7 +242,7 @@ mod tests {
     fn bus() -> SystemBus {
         let mut image = vec![0; BIOS_SIZE];
         image[..4].copy_from_slice(&0xcafe_f00du32.to_le_bytes());
-        SystemBus::new(Bios::new(image).unwrap())
+        SystemBus::new(Bios::new(image).unwrap(), crate::DEFAULT_RTC)
     }
 
     #[test]
@@ -187,11 +258,52 @@ mod tests {
     }
 
     #[test]
+    fn cdvd_byte_registers_keep_their_side_effects() {
+        let mut system_bus = bus();
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        // S-command 0x03/0x00: MechaCon version, read back byte by byte.
+        iop.write8(CDVD_BASE + 0x17, 0x00);
+        iop.write8(CDVD_BASE + 0x16, 0x03);
+        let version: Vec<u8> = (0..4).map(|_| iop.read8(CDVD_BASE + 0x18)).collect();
+        assert_eq!(version, [0x03, 0x06, 0x02, 0x00]);
+        assert_eq!(iop.read8(CDVD_BASE + 0x17) & 0x40, 0x40, "result FIFO drained");
+
+        // An N-command raises the IOP CDVD interrupt.
+        iop.write8(CDVD_BASE + 0x04, 0x00);
+        let cdvd_bit = 1 << crate::iop_intc::IopInterrupt::Cdvd as u32;
+        assert_eq!(system_bus.iop_intc.stat() & cdvd_bit, cdvd_bit);
+    }
+
+    #[test]
+    fn spu2_registers_are_16_bit() {
+        let mut system_bus = bus();
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        iop.write32(SPU2_BASE + 0x760, 0x2222_1111); // MVOLL, MVOLR
+        assert_eq!(iop.read16(SPU2_BASE + 0x760), 0x1111);
+        assert_eq!(iop.read16(SPU2_BASE + 0x762), 0x2222);
+        assert_eq!(iop.read8(SPU2_BASE + 0x763), 0x22);
+        assert_eq!(iop.read16(SPU2_BASE + 0x198), 0xff0, "MMIX reset value");
+    }
+
+    #[test]
+    fn sio2_transfer_raises_its_interrupt() {
+        let mut system_bus = bus();
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        iop.write32(SIO2_BASE, 2 << 8); // SEND3[0]: port 0, 2 bytes
+        iop.write8(SIO2_BASE + 0x60, 0x01);
+        iop.write8(SIO2_BASE + 0x60, 0x42);
+        iop.write32(SIO2_BASE + 0x68, 1); // CTRL: start
+        assert_eq!((iop.read8(SIO2_BASE + 0x64), iop.read8(SIO2_BASE + 0x64)), (0xff, 0xff));
+        let sio2_bit = 1 << crate::iop_intc::IopInterrupt::Sio2 as u32;
+        assert_eq!(system_bus.iop_intc.stat() & sio2_bit, sio2_bit);
+    }
+
+    #[test]
     fn records_unknown_registers_separately() {
         let mut system_bus = bus();
         let mut iop = IopBus { bus: &mut system_bus, now: 0 };
-        assert_eq!(iop.read32(0x1f40_2004), 0); // CDVD (not emulated yet)
-        iop.write16(0x1f40_2008, 7);
+        assert_eq!(iop.read32(0x1f80_1450), 0); // IOP config register (not modelled)
+        iop.write16(0x1f80_1454, 7);
         assert!(system_bus.unhandled().is_empty());
         assert_eq!(system_bus.iop_unhandled().entries().len(), 2);
     }
