@@ -42,6 +42,8 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | `0x1f80_1480..0x1f80_14b0` | IOP timers 3–5 (32-bit) |
 | `0x1f80_1500..0x1f80_1580` | IOP DMA channels 7–13, `DPCR2`, `DICR2` |
 | `0x1f40_2000..0x1f40_2100` | CDVD (byte registers; reads have side effects) |
+| `0x1f80_8200..0x1f80_8284` | SIO2 (`DATAIN`/`FIFO` are byte ports) |
+| `0x1f90_0000..0x1f90_0800` | SPU2 (16-bit registers; core 1 at `^ 0x400`) |
 | `0x1fc0_0000..0x2000_0000` | BIOS ROM (shared with the EE) |
 | `0xfffe_0130` | Cache control |
 
@@ -66,6 +68,10 @@ crates/
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers, N-commands
              (empty drive), S-commands (version, RTC, NVRAM, config, IDs),
              1 KiB NVRAM with BIOS-version layouts, RTC in emulated time.
+  spu2/      ps2-spu2: SPU2 register file (reset values, ATTR/STATX), 2 MiB
+             sound RAM via the TSA data port. No synthesis/DMA/IRQ yet.
+  sio2/      ps2-sio2: SIO2 command queue/FIFOs with empty ports (pads,
+             multitap, memory cards report missing). No devices/DMA yet.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -92,10 +98,10 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. IOP devices: SPU2 (`0x1f90_0000`), SIO2 (pads/memcards), then CDVD disc
-   reading (ISO images, N-command reads, CDVD DMA channel 3). The IOP core,
-   IOP INTC, SIF, IOP timers, IOP DMA and the empty-drive CDVD/MechaCon are
-   done.
+1. Device behaviour behind the register files: SPU2 DMA (IOP channels 4/7)
+   and IRQ, SIO2 DMA (11/12), a virtual pad and memory card, then CDVD disc
+   reading (ISO images, N-command reads, DMA channel 3). All IOP-side
+   register files the BIOS touches at boot now exist.
 2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
    (`sif_dma.rs`).
 3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
