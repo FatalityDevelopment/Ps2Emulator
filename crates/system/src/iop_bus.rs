@@ -2,12 +2,16 @@
 //!
 //! IOP RAM, the boot ROM and the SIF registers are shared with the EE side,
 //! so the IOP bus borrows the system bus rather than owning copies.
+//!
+//! The IOP runs in slices behind the EE, so time-dependent devices (timers)
+//! are evaluated at the IOP's own time, carried in [`IopBus::now`].
 
 use ps2_iop::Bus;
 
 use crate::{
     bus::{BIOS_BASE, BIOS_END, SystemBus},
     iop_intc::{I_CTRL, I_STAT},
+    iop_timers::IopTimers,
     sif,
 };
 
@@ -18,19 +22,24 @@ const SCRATCHPAD_END: u32 = 0x1f80_0400;
 /// KSEG2 cache control register.
 const CACHE_CONTROL: u32 = 0xfffe_0130;
 
-/// The IOP bus for one execution slice.
-pub struct IopBus<'a>(pub &'a mut SystemBus);
+/// The IOP bus for one instruction.
+pub struct IopBus<'a> {
+    /// Shared system state.
+    pub bus: &'a mut SystemBus,
+    /// Current IOP time, in EE cycles.
+    pub now: u64,
+}
 
 impl IopBus<'_> {
     #[inline(always)]
     fn read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
-        if addr < RAM_WINDOW { self.0.iop_ram.read(addr) } else { self.read_slow(addr) }
+        if addr < RAM_WINDOW { self.bus.iop_ram.read(addr) } else { self.read_slow(addr) }
     }
 
     #[inline(always)]
     fn write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
         if addr < RAM_WINDOW {
-            self.0.iop_ram.write(addr, bytes);
+            self.bus.iop_ram.write(addr, bytes);
         } else {
             self.write_slow(addr, bytes);
         }
@@ -39,8 +48,8 @@ impl IopBus<'_> {
     #[inline(never)]
     fn read_slow<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         match addr {
-            BIOS_BASE..BIOS_END => self.0.bios.read(addr - BIOS_BASE),
-            SCRATCHPAD_BASE..SCRATCHPAD_END => self.0.iop_scratchpad.read(addr - SCRATCHPAD_BASE),
+            BIOS_BASE..BIOS_END => self.bus.bios.read(addr - BIOS_BASE),
+            SCRATCHPAD_BASE..SCRATCHPAD_END => self.bus.iop_scratchpad.read(addr - SCRATCHPAD_BASE),
             _ => {
                 let word = self.io_read32(addr & !3).to_le_bytes();
                 let start = (addr & 3) as usize;
@@ -53,7 +62,7 @@ impl IopBus<'_> {
     fn write_slow<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
         match addr {
             SCRATCHPAD_BASE..SCRATCHPAD_END => {
-                self.0.iop_scratchpad.write(addr - SCRATCHPAD_BASE, bytes);
+                self.bus.iop_scratchpad.write(addr - SCRATCHPAD_BASE, bytes);
             }
             // The boot ROM is read-only.
             BIOS_BASE..BIOS_END => {}
@@ -67,7 +76,10 @@ impl IopBus<'_> {
     }
 
     fn io_read32(&mut self, addr: u32) -> u32 {
-        let bus = &mut *self.0;
+        if let Some((n, register)) = IopTimers::decode(addr) {
+            return self.bus.iop_timers.read(n, register, self.now);
+        }
+        let bus = &mut *self.bus;
         let value = match addr {
             I_STAT..=I_CTRL => {
                 // Reading I_CTRL clears it.
@@ -85,7 +97,12 @@ impl IopBus<'_> {
     }
 
     fn io_write32(&mut self, addr: u32, value: u32) {
-        let bus = &mut *self.0;
+        if let Some((n, register)) = IopTimers::decode(addr) {
+            let bus = &mut *self.bus;
+            bus.iop_timers.write(n, register, value, self.now, &mut bus.scheduler);
+            return;
+        }
+        let bus = &mut *self.bus;
         let handled = match addr {
             I_STAT..=I_CTRL => {
                 bus.iop_lines_dirty = true;
@@ -150,7 +167,7 @@ mod tests {
     #[test]
     fn shares_ram_bios_and_sif_with_the_ee() {
         let mut system_bus = bus();
-        let mut iop = IopBus(&mut system_bus);
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
         iop.write32(0x0020_0010, 0x1234); // mirror of 0x10
         assert_eq!(iop.read32(BIOS_BASE), 0xcafe_f00d);
         iop.write32(sif::IOP_BASE + 0x30, 0x1_0000); // SMFLG
@@ -162,9 +179,9 @@ mod tests {
     #[test]
     fn records_unknown_registers_separately() {
         let mut system_bus = bus();
-        let mut iop = IopBus(&mut system_bus);
-        assert_eq!(iop.read32(0x1f80_1100), 0);
-        iop.write16(0x1f80_1104, 7);
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        assert_eq!(iop.read32(0x1f80_1500), 0);
+        iop.write16(0x1f80_1504, 7);
         assert!(system_bus.unhandled().is_empty());
         assert_eq!(system_bus.iop_unhandled().entries().len(), 2);
     }

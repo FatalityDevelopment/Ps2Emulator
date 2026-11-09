@@ -3,11 +3,13 @@
 
 pub mod bios;
 pub mod bus;
+mod counter;
 pub mod dmac;
 pub mod elf;
 pub mod intc;
 pub mod iop_bus;
 pub mod iop_intc;
+pub mod iop_timers;
 pub mod mch;
 pub mod memory;
 pub mod scheduler;

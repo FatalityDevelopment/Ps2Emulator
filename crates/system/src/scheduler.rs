@@ -16,10 +16,12 @@ pub enum Event {
     VblankEnd,
     /// The IOP catches up with the EE.
     IopSync,
+    /// IOP timer `n` reaches its target or overflows.
+    IopTimer(usize),
 }
 
 impl Event {
-    const COUNT: usize = 7;
+    const COUNT: usize = 7 + crate::iop_timers::COUNT;
 
     fn slot(self) -> usize {
         match self {
@@ -27,6 +29,7 @@ impl Event {
             Self::VblankStart => 4,
             Self::VblankEnd => 5,
             Self::IopSync => 6,
+            Self::IopTimer(n) => 7 + n,
         }
     }
 
@@ -35,7 +38,8 @@ impl Event {
             0..=3 => Self::Timer(slot),
             4 => Self::VblankStart,
             5 => Self::VblankEnd,
-            _ => Self::IopSync,
+            6 => Self::IopSync,
+            n => Self::IopTimer(n - 7),
         }
     }
 }

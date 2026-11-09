@@ -11,6 +11,7 @@ use crate::{
     dmac::Dmac,
     intc::Intc,
     iop_intc::IopIntc,
+    iop_timers::IopTimers,
     mch::Mch,
     memory::Memory,
     scheduler::Scheduler,
@@ -65,6 +66,8 @@ pub struct SystemBus {
     pub iop_intc: IopIntc,
     /// Set when the IOP interrupt line may have changed.
     pub(crate) iop_lines_dirty: bool,
+    /// IOP timers.
+    pub iop_timers: IopTimers,
     /// IOP scratchpad (1 KiB at `0x1f80_0000`).
     pub iop_scratchpad: Memory<IOP_SCRATCHPAD_SIZE>,
     /// IOP cache control register (`0xfffe_0130`).
@@ -92,6 +95,7 @@ impl SystemBus {
             unhandled: UnhandledLog::default(),
             iop_intc: IopIntc::default(),
             iop_lines_dirty: true,
+            iop_timers: IopTimers::default(),
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
