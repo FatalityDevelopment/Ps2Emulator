@@ -50,9 +50,13 @@ impl System {
 
     /// Like [`System::new`], with an explicit MechaCon clock start time
     /// (deterministic runs, tests).
+    ///
+    /// A DualShock 2 is plugged into controller port 1 (SIO2 port 0), as on
+    /// a typical console; drive it through `bus.sio2.pad_mut(0)`.
     pub fn with_rtc(bios: Bios, rtc_start: DateTime) -> Self {
         let timing = VideoTiming::NTSC;
         let mut bus = SystemBus::new(bios, rtc_start);
+        bus.sio2.connect_pad(0);
         bus.mark_lines_dirty();
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
         bus.scheduler.schedule(Event::IopSync, IOP_SLICE);
