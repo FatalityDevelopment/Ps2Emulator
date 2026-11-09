@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 ps2-ee = { path = "../ee" }
+ps2-gs = { path = "../gs" }
 
 [lints]
 workspace = true

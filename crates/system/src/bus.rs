@@ -6,12 +6,17 @@
 use std::collections::BTreeMap;
 
 use ps2_ee::Bus;
+use ps2_gs::{GS_BASE, GS_END, Gs};
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
+    dmac::Dmac,
     intc::Intc,
     mch::Mch,
     memory::Memory,
+    scheduler::Scheduler,
+    sif::Sif,
+    timers::{TIMERS_BASE, TIMERS_END, Timers},
 };
 
 /// Main RAM size (retail consoles).
@@ -48,6 +53,20 @@ pub struct SystemBus {
     bios: Memory<BIOS_SIZE>,
     /// Interrupt controller.
     pub intc: Intc,
+    /// DMA controller.
+    pub dmac: Dmac,
+    /// EE timers.
+    pub timers: Timers,
+    /// EE <-> IOP interface.
+    pub sif: Sif,
+    /// Graphics Synthesizer.
+    pub gs: Gs,
+    /// Pending timed events.
+    pub scheduler: Scheduler,
+    /// Current EE cycle, updated by [`crate::System`] before each step.
+    pub(crate) now: u64,
+    /// Set when a write may have changed INT0/INT1/CPCOND0.
+    pub(crate) lines_dirty: bool,
     mch: Mch,
     console: Vec<u8>,
     unhandled: BTreeMap<u32, UnhandledAccess>,
@@ -61,6 +80,13 @@ impl SystemBus {
             iop_ram: Memory::new(),
             bios: Memory::from_bytes(bios.into_image()).expect("Bios guarantees BIOS_SIZE"),
             intc: Intc::default(),
+            dmac: Dmac::default(),
+            timers: Timers::default(),
+            sif: Sif::default(),
+            gs: Gs::default(),
+            scheduler: Scheduler::default(),
+            now: 0,
+            lines_dirty: true,
             mch: Mch::default(),
             console: Vec::new(),
             unhandled: BTreeMap::new(),
@@ -77,12 +103,28 @@ impl SystemBus {
         &self.unhandled
     }
 
-    #[inline]
+    /// Main RAM fast path; everything else goes through [`Self::read_slow`].
+    #[inline(always)]
     fn read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
+        if (addr as usize) < RAM_SIZE { self.ram.read(addr) } else { self.read_slow(addr) }
+    }
+
+    /// Main RAM fast path; everything else goes through [`Self::write_slow`].
+    #[inline(always)]
+    fn write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
+        if (addr as usize) < RAM_SIZE {
+            self.ram.write(addr, bytes);
+        } else {
+            self.write_slow(addr, bytes);
+        }
+    }
+
+    #[inline(never)]
+    fn read_slow<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         match addr {
-            _ if (addr as usize) < RAM_SIZE => self.ram.read(addr),
             BIOS_BASE..BIOS_END => self.bios.read(addr - BIOS_BASE),
             IO_BASE..IO_END => self.io_read(addr),
+            GS_BASE..GS_END => self.gs_read(addr),
             _ if in_window(addr, IOP_RAM_BASE, IOP_RAM_SIZE) => {
                 self.iop_ram.read(addr - IOP_RAM_BASE)
             }
@@ -93,11 +135,11 @@ impl SystemBus {
         }
     }
 
-    #[inline]
-    fn write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
+    #[inline(never)]
+    fn write_slow<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
         match addr {
-            _ if (addr as usize) < RAM_SIZE => self.ram.write(addr, bytes),
             IO_BASE..IO_END => self.io_write(addr, bytes),
+            GS_BASE..GS_END => self.gs_write(addr, bytes),
             _ if in_window(addr, IOP_RAM_BASE, IOP_RAM_SIZE) => {
                 self.iop_ram.write(addr - IOP_RAM_BASE, bytes);
             }
@@ -136,18 +178,73 @@ impl SystemBus {
     }
 
     fn io_read32(&mut self, addr: u32) -> u32 {
-        if let Some(value) = self.intc.read(addr).or_else(|| self.mch.read(addr)) {
-            return value;
-        }
-        self.record(addr, None);
-        0
+        let value = match addr {
+            TIMERS_BASE..TIMERS_END => Some(self.timers.read(addr, self.now)),
+            _ => self
+                .intc
+                .read(addr)
+                .or_else(|| self.dmac.read(addr))
+                .or_else(|| self.sif.read(addr))
+                .or_else(|| self.mch.read(addr)),
+        };
+        value.unwrap_or_else(|| {
+            self.record(addr, None);
+            0
+        })
     }
 
     fn io_write32(&mut self, addr: u32, value: u32) {
-        if addr == KPUTCHAR {
-            self.console.push(value as u8);
-        } else if !self.intc.write(addr, value) && !self.mch.write(addr, value) {
+        self.lines_dirty = true;
+        let handled = match addr {
+            KPUTCHAR => {
+                self.console.push(value as u8);
+                true
+            }
+            TIMERS_BASE..TIMERS_END => {
+                self.timers.write(addr, value, self.now, &mut self.scheduler);
+                true
+            }
+            _ => {
+                self.intc.write(addr, value)
+                    || self.dmac.write(addr, value)
+                    || self.sif.write(addr, value)
+                    || self.mch.write(addr, value)
+            }
+        };
+        if !handled {
             self.record(addr, Some(value));
+        }
+    }
+
+    /// GS privileged registers are 64-bit; narrower accesses use halves.
+    fn gs_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
+        let offset = addr - GS_BASE;
+        let mut out = [0u8; N];
+        match N {
+            8 | 16 => {
+                for (k, chunk) in out.chunks_exact_mut(8).enumerate() {
+                    chunk.copy_from_slice(&self.gs.read64(offset + 8 * k as u32).to_le_bytes());
+                }
+            }
+            _ => {
+                let word = self.gs.read32(offset & !3).to_le_bytes();
+                let start = (offset & 3) as usize;
+                out.copy_from_slice(&word[start..start + N]);
+            }
+        }
+        out
+    }
+
+    fn gs_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
+        let offset = addr - GS_BASE;
+        match N {
+            8 | 16 => {
+                for (k, chunk) in bytes.chunks_exact(8).enumerate() {
+                    let value = u64::from_le_bytes(chunk.try_into().unwrap());
+                    self.gs.write64(offset + 8 * k as u32, value);
+                }
+            }
+            _ => self.gs.write32(offset & !3, low_word(&bytes) << ((offset & 3) * 8)),
         }
     }
 
