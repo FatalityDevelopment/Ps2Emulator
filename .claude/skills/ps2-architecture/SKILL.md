@@ -41,6 +41,7 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | `0x1f80_1100..0x1f80_1130` | IOP timers 0–2 (16-bit) |
 | `0x1f80_1480..0x1f80_14b0` | IOP timers 3–5 (32-bit) |
 | `0x1f80_1500..0x1f80_1580` | IOP DMA channels 7–13, `DPCR2`, `DICR2` |
+| `0x1f40_2000..0x1f40_2100` | CDVD (byte registers; reads have side effects) |
 | `0x1fc0_0000..0x2000_0000` | BIOS ROM (shared with the EE) |
 | `0xfffe_0130` | Cache control |
 
@@ -62,6 +63,9 @@ crates/
   gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`.
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
+  cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers, N-commands
+             (empty drive), S-commands (version, RTC, NVRAM, config, IDs),
+             1 KiB NVRAM with BIOS-version layouts, RTC in emulated time.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -88,8 +92,10 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. IOP devices: CDVD (`0x1f40_2000`), SPU2 (`0x1f90_0000`), SIO2. The IOP
-   core, IOP INTC, SIF, IOP timers and IOP DMA registers are done.
+1. IOP devices: SPU2 (`0x1f90_0000`), SIO2 (pads/memcards), then CDVD disc
+   reading (ISO images, N-command reads, CDVD DMA channel 3). The IOP core,
+   IOP INTC, SIF, IOP timers, IOP DMA and the empty-drive CDVD/MechaCon are
+   done.
 2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
    (`sif_dma.rs`).
 3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
