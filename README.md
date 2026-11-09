@@ -10,7 +10,7 @@ A PlayStation 2 emulator written in Rust.
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
 | Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
 | DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP |
-| GS | GIF PATH3 (DMA + FIFO), software rasterizer (untextured points/lines/triangles/sprites), PSMCT32/24 transfers, display capture |
+| GS | GIF PATH3 (DMA + FIFO); software rasterizer (points/lines/triangles/sprites, textured with CLUTs and wrap modes, alpha/depth tests, blending) into 32/24/16-bit frame buffers; every PSM in local memory and transfers; display capture |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
@@ -19,7 +19,7 @@ A PlayStation 2 emulator written in Rust.
 | CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VU/VIF, GS textures, depth and blending | Not started |
+| VU/VIF, GS fog/filtering/mipmaps | Not started |
 
 ## Building
 
