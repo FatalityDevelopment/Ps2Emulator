@@ -9,12 +9,15 @@ A PlayStation 2 emulator written in Rust.
 | EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
 | Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
-| DMAC / SIF | Register files, INT1 and CPCOND0; no transfers yet |
+| DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 transfers EE↔IOP |
 | GS | Privileged registers (CSR/IMR/display), vsync interrupt; no rendering yet |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
-| IOP, VU, SPU2, CDVD, GIF/rasterizer | Not started |
+| IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
+| IOP DMA | Register file, DICR/DICR2 interrupts; SIF channels transfer |
+| IOP devices (CDVD, SPU2, SIO2) | Not started |
+| VU, GIF/rasterizer | Not started |
 
 ## Building
 
@@ -41,8 +44,9 @@ ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 crates/ee        ps2-ee — Emotion Engine core (reference interpreter)
 crates/system    ps2-system — memory map, BIOS, scheduler, EE devices, wiring
 crates/gs        ps2-gs — Graphics Synthesizer
+crates/iop       ps2-iop — I/O processor (R3000A) core
 crates/frontend  ps2 — command-line frontend
-scripts/         bench-ab.sh — A/B performance comparison
+scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
 .claude/    AI assistant skills describing architecture and conventions
 ```
 

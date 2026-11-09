@@ -3,8 +3,6 @@
 //! Dispatch order matters for performance: main RAM is checked first since
 //! the vast majority of accesses hit it.
 
-use std::collections::BTreeMap;
-
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
 
@@ -12,36 +10,32 @@ use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
     intc::Intc,
+    iop_dma::IopDma,
+    iop_intc::IopIntc,
+    iop_timers::IopTimers,
     mch::Mch,
     memory::Memory,
     scheduler::Scheduler,
-    sif::Sif,
+    sif::{self, Sif},
+    sif_dma::SifDma,
     timers::{TIMERS_BASE, TIMERS_END, Timers},
+    unhandled::UnhandledLog,
 };
 
 /// Main RAM size (retail consoles).
 pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 /// IOP RAM size.
 pub const IOP_RAM_SIZE: usize = 2 * 1024 * 1024;
+/// IOP scratchpad size.
+pub const IOP_SCRATCHPAD_SIZE: usize = 1024;
 
 const IO_BASE: u32 = 0x1000_0000;
 const IO_END: u32 = 0x1001_0000;
 const IOP_RAM_BASE: u32 = 0x1c00_0000;
-const BIOS_BASE: u32 = 0x1fc0_0000;
-const BIOS_END: u32 = 0x2000_0000;
+pub(crate) const BIOS_BASE: u32 = 0x1fc0_0000;
+pub(crate) const BIOS_END: u32 = 0x2000_0000;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
-
-/// What the bus did not know how to handle at an address.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct UnhandledAccess {
-    /// Number of reads.
-    pub reads: u64,
-    /// Number of writes.
-    pub writes: u64,
-    /// Last value written (low 32 bits for wider writes).
-    pub last_write: u32,
-}
 
 /// The EE system bus: memories and memory-mapped devices.
 #[derive(Debug)]
@@ -50,7 +44,7 @@ pub struct SystemBus {
     pub ram: Memory<RAM_SIZE>,
     /// IOP RAM, visible to the EE at `0x1c00_0000`.
     pub iop_ram: Memory<IOP_RAM_SIZE>,
-    bios: Memory<BIOS_SIZE>,
+    pub(crate) bios: Memory<BIOS_SIZE>,
     /// Interrupt controller.
     pub intc: Intc,
     /// DMA controller.
@@ -68,8 +62,23 @@ pub struct SystemBus {
     /// Set when a write may have changed INT0/INT1/CPCOND0.
     pub(crate) lines_dirty: bool,
     mch: Mch,
-    console: Vec<u8>,
-    unhandled: BTreeMap<u32, UnhandledAccess>,
+    pub(crate) console: Vec<u8>,
+    unhandled: UnhandledLog,
+    /// IOP interrupt controller.
+    pub iop_intc: IopIntc,
+    /// Set when the IOP interrupt line may have changed.
+    pub(crate) iop_lines_dirty: bool,
+    /// IOP timers.
+    pub iop_timers: IopTimers,
+    /// IOP DMA controller.
+    pub iop_dma: IopDma,
+    /// SIF DMA FIFOs and transfer state.
+    pub sif_dma: SifDma,
+    /// IOP scratchpad (1 KiB at `0x1f80_0000`).
+    pub iop_scratchpad: Memory<IOP_SCRATCHPAD_SIZE>,
+    /// IOP cache control register (`0xfffe_0130`).
+    pub(crate) iop_cache_control: u32,
+    pub(crate) iop_unhandled: UnhandledLog,
 }
 
 impl SystemBus {
@@ -89,7 +98,15 @@ impl SystemBus {
             lines_dirty: true,
             mch: Mch::default(),
             console: Vec::new(),
-            unhandled: BTreeMap::new(),
+            unhandled: UnhandledLog::default(),
+            iop_intc: IopIntc::default(),
+            iop_lines_dirty: true,
+            iop_timers: IopTimers::default(),
+            iop_dma: IopDma::default(),
+            sif_dma: SifDma::default(),
+            iop_scratchpad: Memory::new(),
+            iop_cache_control: 0,
+            iop_unhandled: UnhandledLog::default(),
         }
     }
 
@@ -98,9 +115,14 @@ impl SystemBus {
         std::mem::take(&mut self.console)
     }
 
-    /// Unhandled MMIO/unmapped accesses, by physical address.
-    pub fn unhandled(&self) -> &BTreeMap<u32, UnhandledAccess> {
+    /// Unhandled EE-side MMIO/unmapped accesses.
+    pub fn unhandled(&self) -> &UnhandledLog {
         &self.unhandled
+    }
+
+    /// Unhandled IOP-side MMIO/unmapped accesses.
+    pub fn iop_unhandled(&self) -> &UnhandledLog {
+        &self.iop_unhandled
     }
 
     /// Main RAM fast path; everything else goes through [`Self::read_slow`].
@@ -129,7 +151,7 @@ impl SystemBus {
                 self.iop_ram.read(addr - IOP_RAM_BASE)
             }
             _ => {
-                self.record(addr, None);
+                self.unhandled.record(addr, None);
                 [0; N]
             }
         }
@@ -144,7 +166,7 @@ impl SystemBus {
                 self.iop_ram.write(addr - IOP_RAM_BASE, bytes);
             }
             // The boot ROM is read-only; unmapped writes are recorded.
-            _ => self.record(addr, Some(low_word(&bytes))),
+            _ => self.unhandled.record(addr, Some(low_word(&bytes))),
         }
     }
 
@@ -188,7 +210,7 @@ impl SystemBus {
                 .or_else(|| self.mch.read(addr)),
         };
         value.unwrap_or_else(|| {
-            self.record(addr, None);
+            self.unhandled.record(addr, None);
             0
         })
     }
@@ -205,6 +227,10 @@ impl SystemBus {
                 true
             }
             _ => {
+                if addr == sif::CTRL && value & sif::CTRL_IOP_INTERRUPT != 0 {
+                    self.iop_intc.raise(crate::iop_intc::IopInterrupt::Sbus);
+                    self.iop_lines_dirty = true;
+                }
                 self.intc.write(addr, value)
                     || self.dmac.write(addr, value)
                     || self.sif.write(addr, value)
@@ -212,7 +238,7 @@ impl SystemBus {
             }
         };
         if !handled {
-            self.record(addr, Some(value));
+            self.unhandled.record(addr, Some(value));
         }
     }
 
@@ -245,19 +271,6 @@ impl SystemBus {
                 }
             }
             _ => self.gs.write32(offset & !3, low_word(&bytes) << ((offset & 3) * 8)),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn record(&mut self, addr: u32, write: Option<u32>) {
-        let entry = self.unhandled.entry(addr).or_default();
-        match write {
-            Some(value) => {
-                entry.writes += 1;
-                entry.last_write = value;
-            }
-            None => entry.reads += 1,
         }
     }
 }
@@ -341,7 +354,7 @@ mod tests {
         assert_eq!(bus.take_console_output(), b"hi");
         assert_eq!(bus.read32(0x1000_2000), 0);
         bus.write32(0x1000_2000, 7);
-        let access = bus.unhandled()[&0x1000_2000];
+        let access = bus.unhandled().entries()[&0x1000_2000];
         assert_eq!((access.reads, access.writes, access.last_write), (1, 1, 7));
     }
 }
