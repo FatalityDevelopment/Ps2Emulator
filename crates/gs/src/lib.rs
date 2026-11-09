@@ -197,6 +197,12 @@ impl Gs {
         self.gif_output = output;
     }
 
+    /// Whether the GIF has just finished a packet (an `EOP` tag and all its
+    /// data). PATH1 transfers (`XGKICK`) end here.
+    pub fn gif_end_of_packet(&self) -> bool {
+        self.gif.end_of_packet()
+    }
+
     /// Writes a general-purpose register (as A+D or REGLIST data would).
     pub fn write_register(&mut self, register: u8, value: u64) {
         use draw::reg;

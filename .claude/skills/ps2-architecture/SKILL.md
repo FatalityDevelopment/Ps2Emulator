@@ -98,8 +98,10 @@ crates/
              VIF command processor (`Vif`: UNPACK with masks/modes/cycles,
              MPG, MSCAL double buffering, DIRECT to PATH2, stalls). The
              system maps VU memory at 0x1100_0000, VIF registers/FIFOs, and
-             runs DMA channels 0/1 in `system/src/vif_dma.rs`. No VU
-             micro-mode execution yet.
+             runs DMA channels 0/1 in `system/src/vif_dma.rs`. `Vu` is
+             the micro-mode interpreter (`micro/`: upper/lower ops, PCSX2
+             pair rules, no timing model); VIF `MSCAL` runs it to the E
+             bit at once and `XGKICK` streams PATH1 packets to the GS.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -129,10 +131,11 @@ per-step work.
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. VU micro-mode interpreter (VU1 programs started by VIF MSCAL, XGKICK
-   on PATH1) and VU0 macro mode (COP2); then SPR and IPU DMA. GS
-   leftovers: mipmapping, dithering, antialiasing, local→host transfers.
-   VIF0/VIF1 (`vif_dma.rs`, PATH2 DIRECT, MSKPATH3) are done.
+2. VU0 macro mode (COP2 in the EE: QMFC2/QMTC2/CFC2/CTC2, VCALLMS, the
+   VPU_STAT/FBRST control registers) and VU timing (Q/P latency, flag
+   delays) where games depend on it; then SPR and IPU DMA. GS leftovers:
+   mipmapping, dithering, antialiasing, local→host transfers.
+   VIF0/VIF1, VU micro mode and PATH1/2/3 are done.
    SIF0/SIF1 (`sif_dma.rs`) and GIF PATH3 (`gif_dma.rs`, FIFO stores) are
    done; EE DMA tag helpers are shared in `ee_dma.rs`.
 3. GIF registers (GIF_CTRL/MODE/STAT: PATH3 masking and pause), then

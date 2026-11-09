@@ -8,7 +8,7 @@ use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
 use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
-use ps2_vu::{Vif, VifOutput, VuMemory};
+use ps2_vu::{Vif, VifOutput, Vu, VuMemory, VuOutput, vif_reg};
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
@@ -51,6 +51,9 @@ const VIF1_FIFO: u32 = 0x1000_5000;
 /// VU1 micro, VU1 data (16 KiB each).
 const VU_BASE: u32 = 0x1100_0000;
 const VU_END: u32 = 0x1101_0000;
+/// Instruction pairs a microprogram may run per start before it is
+/// abandoned (a runaway program must not hang the emulator).
+const VU_BUDGET: u64 = 1 << 24;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
 
@@ -76,6 +79,10 @@ pub struct SystemBus {
     pub vu: [VuMemory; 2],
     /// VIF0 and VIF1.
     pub vif: [Vif; 2],
+    /// VU0 and VU1 cores (micro mode).
+    pub vu_core: [Vu; 2],
+    /// Scratch buffer for VU outputs.
+    vu_output: Vec<VuOutput>,
     /// Scratch buffer for VIF outputs.
     vif_output: Vec<VifOutput>,
     /// VIF DMA progress (channels 0 and 1).
@@ -126,6 +133,8 @@ impl SystemBus {
             gs: Gs::default(),
             vu: [VuMemory::vu0(), VuMemory::vu1()],
             vif: [Vif::new(0), Vif::new(1)],
+            vu_core: [Vu::default(), Vu::default()],
+            vu_output: Vec::new(),
             vif_output: Vec::new(),
             vif_dma: Default::default(),
             scheduler: Scheduler::default(),
@@ -249,8 +258,7 @@ impl SystemBus {
                     let line = if unit == 0 { Interrupt::Vif0 } else { Interrupt::Vif1 };
                     self.intc.raise(line);
                 }
-                // No VU execution yet: the program counts as finished.
-                VifOutput::Microprogram(_) => {}
+                VifOutput::Microprogram(pc) => self.run_microprogram(unit, pc),
                 // Unmasking lets a waiting GIF DMA run at the next event batch.
                 VifOutput::MaskPath3(_) => {}
             }
@@ -259,6 +267,40 @@ impl SystemBus {
             self.intc.raise(Interrupt::Gs);
         }
         self.mark_lines_dirty();
+    }
+
+    /// Runs a microprogram started by VIF `unit` to its end (VUs run
+    /// ahead of the EE, as PCSX2's instant VU1 does). `XGKICK` sends
+    /// packets from VU1 memory to the GIF as PATH1.
+    fn run_microprogram(&mut self, unit: usize, pc: Option<u32>) {
+        let vif = &self.vif[unit];
+        let core = &mut self.vu_core[unit];
+        core.top = vif.read(vif_reg::TOP);
+        core.itop = vif.read(vif_reg::ITOP);
+        core.start(pc);
+        let mut output = std::mem::take(&mut self.vu_output);
+        core.run(&mut self.vu[unit], VU_BUDGET, &mut output);
+        for item in output.drain(..) {
+            match item {
+                VuOutput::Kick(addr) => self.xgkick(addr),
+            }
+        }
+        self.vu_output = output;
+    }
+
+    /// `XGKICK`: streams one GIF packet from VU1 data memory at quadword
+    /// `addr` (wrapping) until its `EOP` tag's data ends.
+    fn xgkick(&mut self, addr: u32) {
+        let memory = &self.vu[1];
+        let qwords = memory.data_qwords();
+        for n in 0..qwords {
+            let words = memory.read_qword(addr as usize + n);
+            let qword = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
+            self.gs.write_gif(qword);
+            if self.gs.gif_end_of_packet() {
+                break;
+            }
+        }
     }
 
     fn vif_register_write(&mut self, unit: usize, offset: u32, value: u32) {

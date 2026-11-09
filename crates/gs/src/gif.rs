@@ -54,6 +54,8 @@ pub(crate) struct Gif {
     index: u32,
     /// `Q` from the last PACKED ST, folded into RGBAQ.
     q: u32,
+    /// The current (or last) tag had `EOP` set.
+    eop: bool,
 }
 
 impl Gif {
@@ -88,8 +90,15 @@ impl Gif {
         self.tag = (tag.loops > 0).then_some(tag);
     }
 
+    /// Whether the parser sits at the end of a packet: the last tag had
+    /// `EOP` and all its data has arrived (PATH1 `XGKICK` stops here).
+    pub(crate) fn end_of_packet(&self) -> bool {
+        self.tag.is_none() && self.eop
+    }
+
     fn start(&mut self, qword: u128, out: &mut Vec<GifOutput>) {
         let low = qword as u64;
+        self.eop = (low >> 15) & 1 != 0;
         let loops = (low & 0x7fff) as u32;
         if (low >> 46) & 1 != 0 {
             out.push(GifOutput::Register(reg::PRIM, (low >> 47) & 0x7ff));
