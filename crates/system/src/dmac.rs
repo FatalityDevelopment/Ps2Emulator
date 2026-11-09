@@ -125,6 +125,12 @@ impl Dmac {
         self.ctrl & 1 != 0 && self.enable & (1 << 16) == 0
     }
 
+    /// `D_SQWC`: interleave skip (`SQWC`, bits 0..8) and transfer (`TQWC`,
+    /// bits 16..24) quadword counts.
+    pub(crate) fn sqwc(&self) -> u32 {
+        self.sqwc
+    }
+
     /// Flags channel `n` as having finished, as a completed transfer will.
     pub fn complete(&mut self, n: usize) {
         self.channels[n].chcr &= !CHCR_STR;
