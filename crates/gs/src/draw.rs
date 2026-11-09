@@ -3,11 +3,14 @@
 //!
 //! Implemented: points, lines, triangles (flat and Gouraud), strips, fans
 //! and sprites into PSMCT32/24/16/16S frame buffers, with XYOFFSET, the
-//! scissor, FBMSK and texture mapping (see [`crate::texture`]). Not yet:
-//! depth test, alpha blending/test, fog, dithering and other frame formats
-//! (such draws are counted in [`DrawState::skipped`]).
+//! scissor, FBMSK, texture mapping (see [`crate::texture`]) and the pixel
+//! operations of [`crate::pixel`]: fog, alpha and destination alpha tests,
+//! depth test, alpha blending and FBA. Not yet: dithering, antialiasing,
+//! mipmapping and other frame formats (such draws are counted in
+//! [`DrawState::skipped`]).
 
 use crate::memory::{Buffer, LocalMemory, psm};
+use crate::pixel::{self, AlphaFail};
 use crate::texture::{Clut, Tex0, Texture, TextureState};
 
 /// General-purpose register addresses (A+D / REGLIST).
@@ -36,11 +39,22 @@ pub mod reg {
     pub const PRMODE: u8 = 0x1b;
     pub const TEXCLUT: u8 = 0x1c;
     pub const TEXA: u8 = 0x3b;
+    pub const FOGCOL: u8 = 0x3d;
     pub const TEXFLUSH: u8 = 0x3f;
     pub const SCISSOR_1: u8 = 0x40;
     pub const SCISSOR_2: u8 = 0x41;
+    pub const ALPHA_1: u8 = 0x42;
+    pub const ALPHA_2: u8 = 0x43;
+    pub const COLCLAMP: u8 = 0x46;
+    pub const TEST_1: u8 = 0x47;
+    pub const TEST_2: u8 = 0x48;
+    pub const PABE: u8 = 0x49;
+    pub const FBA_1: u8 = 0x4a;
+    pub const FBA_2: u8 = 0x4b;
     pub const FRAME_1: u8 = 0x4c;
     pub const FRAME_2: u8 = 0x4d;
+    pub const ZBUF_1: u8 = 0x4e;
+    pub const ZBUF_2: u8 = 0x4f;
     pub const BITBLTBUF: u8 = 0x50;
     pub const TRXPOS: u8 = 0x51;
     pub const TRXREG: u8 = 0x52;
@@ -66,6 +80,8 @@ mod prim {
 mod attr {
     pub(super) const IIP: u64 = 1 << 3;
     pub(super) const TME: u64 = 1 << 4;
+    pub(super) const FGE: u64 = 1 << 5;
+    pub(super) const ABE: u64 = 1 << 6;
     pub(super) const FST: u64 = 1 << 8;
     pub(super) const CTXT: u64 = 1 << 9;
 }
@@ -80,7 +96,10 @@ mod value {
     pub(super) const T: usize = 5;
     /// `Q` (1 with `FST`).
     pub(super) const Q: usize = 6;
-    pub(super) const COUNT: usize = 8;
+    pub(super) const Z: usize = 7;
+    /// Fog coefficient (255 = no fog).
+    pub(super) const F: usize = 8;
+    pub(super) const COUNT: usize = 9;
 }
 
 /// A vertex in window coordinates (12.4 fixed point) with its attributes.
@@ -88,7 +107,7 @@ mod value {
 struct Vertex {
     x: i32,
     y: i32,
-    /// R, G, B, A, S, T, Q and Z (index 7, unused until the depth test).
+    /// R, G, B, A, S, T, Q, Z and fog.
     values: [f64; value::COUNT],
 }
 
@@ -113,6 +132,10 @@ struct Context {
     tex0: u64,
     tex1: u64,
     clamp: u64,
+    test: u64,
+    alpha: u64,
+    zbuf: u64,
+    fba: bool,
 }
 
 impl Context {
@@ -126,6 +149,17 @@ impl Context {
     }
     fn frame_mask(&self) -> u32 {
         (self.frame >> 32) as u32
+    }
+    /// The depth buffer: same width as the frame, `PSM` among the Z formats.
+    fn depth_buffer(&self) -> Buffer {
+        Buffer {
+            base: (self.zbuf & 0x1ff) as u32 * 32,
+            width: self.frame_buffer().width,
+            psm: psm::Z32 | ((self.zbuf >> 24) & 0xf) as u8,
+        }
+    }
+    fn depth_masked(&self) -> bool {
+        self.zbuf & (1 << 32) != 0
     }
     /// Inclusive scissor rectangle in pixels: (x0, x1, y0, y1).
     fn scissor(&self) -> (i32, i32, i32, i32) {
@@ -148,6 +182,11 @@ pub struct DrawState {
     uv: u64,
     texclut: u64,
     texa: u64,
+    /// Fog coefficient of the next vertex (`FOG`, or `XYZF2/3`).
+    fog: u8,
+    fogcol: u64,
+    pabe: bool,
+    colclamp: bool,
     contexts: [Context; 2],
     clut: Clut,
     /// Vertices since the last kick (strips/fans keep history).
@@ -191,6 +230,19 @@ impl DrawState {
             reg::TEX1_1 | reg::TEX1_2 => self.contexts[context].tex1 = value,
             reg::TEXCLUT => self.texclut = value,
             reg::TEXA => self.texa = value,
+            reg::FOG => self.fog = (value >> 56) as u8,
+            reg::FOGCOL => self.fogcol = value & 0xff_ffff,
+            reg::PABE => self.pabe = value & 1 != 0,
+            reg::COLCLAMP => self.colclamp = value & 1 != 0,
+            reg::ALPHA_1 | reg::ALPHA_2 => self.contexts[context].alpha = value,
+            // TEST, FBA and ZBUF sit at odd/even in the opposite sense.
+            reg::TEST_1 | reg::TEST_2 => {
+                self.contexts[usize::from(register == reg::TEST_2)].test = value;
+            }
+            reg::FBA_1 | reg::FBA_2 => {
+                self.contexts[usize::from(register == reg::FBA_2)].fba = value & 1 != 0;
+            }
+            reg::ZBUF_1 | reg::ZBUF_2 => self.contexts[context].zbuf = value,
             // There is no texture cache to flush.
             reg::TEXFLUSH => {}
             reg::XYOFFSET_1 | reg::XYOFFSET_2 => self.contexts[context].xyoffset = value,
@@ -218,7 +270,12 @@ impl DrawState {
         let (ofx, ofy) = self.context().offset();
         let x = (value & 0xffff) as i32 - ofx;
         let y = ((value >> 16) & 0xffff) as i32 - ofy;
-        let z = if fog { (value >> 32) & 0xff_ffff } else { value >> 32 };
+        let z = if fog {
+            self.fog = (value >> 56) as u8;
+            (value >> 32) & 0xff_ffff
+        } else {
+            value >> 32
+        };
         let c = self.rgbaq;
         let channel = |shift: u32| f64::from((c >> shift) as u8);
         let (s, t, q) = if self.attributes() & attr::FST != 0 {
@@ -228,7 +285,8 @@ impl DrawState {
             let float = |bits: u64| f64::from(f32::from_bits(bits as u32));
             (float(self.st), float(self.st >> 32), float(c >> 32))
         };
-        let values = [channel(0), channel(8), channel(16), channel(24), s, t, q, z as f64];
+        let fog = f64::from(self.fog);
+        let values = [channel(0), channel(8), channel(16), channel(24), s, t, q, z as f64, fog];
         let vertex = Vertex { x, y, values };
 
         let kind = (self.prim & 7) as u8;
@@ -282,8 +340,17 @@ impl DrawState {
             clamp: context.clamp,
             texa: self.texa,
         });
-        let mut target =
-            Target { memory, clut: &self.clut, context, texture, fst: attributes & attr::FST != 0 };
+        let mut target = Target {
+            memory,
+            clut: &self.clut,
+            context,
+            texture,
+            fst: attributes & attr::FST != 0,
+            fogcol: (attributes & attr::FGE != 0).then_some(self.fogcol),
+            blend: attributes & attr::ABE != 0,
+            pabe: self.pabe,
+            colclamp: self.colclamp,
+        };
         // Flat shading takes the colour of the last vertex.
         let last = vertices[vertices.len() - 1];
         let flat = |v: Vertex| {
@@ -308,6 +375,14 @@ struct Target<'a> {
     texture: Option<TextureState>,
     /// Texture coordinates are `UV` texels rather than `STQ`.
     fst: bool,
+    /// `FOGCOL` when fogging (`FGE`).
+    fogcol: Option<u64>,
+    /// Alpha blending enabled (`ABE`).
+    blend: bool,
+    /// `PABE`: blend only pixels whose source alpha has bit 7 set.
+    pabe: bool,
+    /// `COLCLAMP`: clamp blended colours rather than wrap them.
+    colclamp: bool,
 }
 
 impl Target<'_> {
@@ -332,13 +407,71 @@ impl Target<'_> {
             }
             None => vertex,
         };
-        let (buffer, mask) = (self.context.frame_buffer(), self.context.frame_mask());
-        let (colour, mask) = if psm::bits_per_pixel(buffer.psm) == 16 {
-            (to_16(u32::from_le_bytes(rgba)), to_16(mask))
-        } else {
-            (u32::from_le_bytes(rgba), mask)
+        let rgba = match self.fogcol {
+            Some(fogcol) => pixel::fog(rgba, values[value::F] as u8, fogcol),
+            None => rgba,
         };
-        self.memory.write(buffer, x as u32, y as u32, colour, mask);
+        let context = self.context;
+        let test = context.test;
+        let (mut write_frame, mut write_depth) = (true, test & (1 << 16) != 0);
+        let mut keep = context.frame_mask();
+        if test & 1 != 0 && !pixel::alpha_test(test >> 1, rgba[3], (test >> 4) as u8) {
+            match AlphaFail::from_test(test) {
+                AlphaFail::Keep => return,
+                AlphaFail::FrameOnly => write_depth = false,
+                AlphaFail::DepthOnly => write_frame = false,
+                AlphaFail::RgbOnly => {
+                    write_depth = false;
+                    keep |= 0xff00_0000;
+                }
+            }
+        }
+
+        let (x, y) = (x as u32, y as u32);
+        let frame = context.frame_buffer();
+        let sixteen = psm::bits_per_pixel(frame.psm) == 16;
+        let stored = self.memory.read(frame, x, y);
+        // Destination alpha test (DATE/DATM) on the stored alpha bit.
+        if test & (1 << 14) != 0 && frame.psm != psm::CT24 {
+            let bit = if sixteen { stored & 0x8000 != 0 } else { stored & 0x8000_0000 != 0 };
+            if bit != (test & (1 << 15) != 0) {
+                return;
+            }
+        }
+        // ZTE = 0 is prohibited; like PCSX2, it disables test and write.
+        if test & (1 << 16) != 0 {
+            let depth = context.depth_buffer();
+            let max = match psm::bits_per_pixel(depth.psm) {
+                32 => f64::from(u32::MAX),
+                24 => f64::from(0xff_ffffu32),
+                _ => f64::from(0xffffu32),
+            };
+            let z = values[value::Z].clamp(0.0, max) as u32;
+            if !pixel::depth_test(test >> 17, z, self.memory.read(depth, x, y)) {
+                return;
+            }
+            if write_depth && !context.depth_masked() {
+                self.memory.write(depth, x, y, z, 0);
+            }
+        }
+        if !write_frame {
+            return;
+        }
+
+        let mut rgba = rgba;
+        if self.blend && !(self.pabe && rgba[3] < 0x80) {
+            let destination = expand_frame(stored, frame.psm);
+            rgba = pixel::blend(rgba, destination, context.alpha, self.colclamp);
+        }
+        if context.fba {
+            rgba[3] |= 0x80;
+        }
+        let (colour, keep) = if sixteen {
+            (to_16(u32::from_le_bytes(rgba)), to_16(keep))
+        } else {
+            (u32::from_le_bytes(rgba), keep)
+        };
+        self.memory.write(frame, x, y, colour, keep);
     }
 
     fn point(&mut self, v: Vertex) {
@@ -411,6 +544,23 @@ impl Target<'_> {
                 self.plot(x, y, &values);
             }
         }
+    }
+}
+
+/// A stored frame-buffer pixel as RGBA for blending: 16-bit colours expand
+/// with zero low bits and alpha 0 or 0x80; 24-bit frames read alpha 0x80.
+fn expand_frame(stored: u32, format: u8) -> [u8; 4] {
+    match format {
+        psm::CT24 => {
+            let [r, g, b, _] = stored.to_le_bytes();
+            [r, g, b, 0x80]
+        }
+        _ if psm::bits_per_pixel(format) == 16 => {
+            let channel = |shift: u32| (((stored >> shift) & 0x1f) << 3) as u8;
+            let alpha = if stored & 0x8000 != 0 { 0x80 } else { 0 };
+            [channel(0), channel(5), channel(10), alpha]
+        }
+        _ => stored.to_le_bytes(),
     }
 }
 
@@ -631,5 +781,97 @@ mod tests {
         }
         // Texel (2, 1) = 0x80_01_02 → halved, alpha 0x80 × 0x40 >> 7.
         assert_eq!(pixel(&memory, 2, 1), 0x4000_0001);
+    }
+
+    /// Draws a 4×4 sprite at (`x`, `y`) with colour `rgba` and depth `z`.
+    fn square(state: &mut DrawState, memory: &mut LocalMemory, x: i32, y: i32, rgba: u64, z: u64) {
+        state.write(reg::RGBAQ, rgba, memory);
+        state.write(reg::XYZ2, xyz(x, y) | (z << 32), memory);
+        state.write(reg::XYZ2, xyz(x + 4, y + 4) | (z << 32), memory);
+    }
+
+    #[test]
+    fn depth_test_keeps_the_nearer_pixel_and_zmsk_freezes_depth() {
+        let (mut state, mut memory) = state();
+        let zbuf = 0x100; // ZBP page 0x100, PSMZ32
+        state.write(reg::ZBUF_1, zbuf, &mut memory);
+        state.write(reg::TEST_1, (1 << 16) | (2 << 17), &mut memory); // ZTE, GEQUAL
+        state.write(reg::PRIM, u64::from(prim::SPRITE), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x11, 100);
+        square(&mut state, &mut memory, 0, 0, 0x22, 50);
+        assert_eq!(pixel(&memory, 1, 1), 0x11, "farther pixel rejected");
+        square(&mut state, &mut memory, 0, 0, 0x33, 100);
+        assert_eq!(pixel(&memory, 1, 1), 0x33, "GEQUAL passes on equal depth");
+        let depth = Buffer { base: 0x100 * 32, width: 10, psm: psm::Z32 };
+        assert_eq!(memory.read(depth, 1, 1), 100);
+
+        state.write(reg::ZBUF_1, zbuf | (1 << 32), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x44, 200);
+        assert_eq!((pixel(&memory, 1, 1), memory.read(depth, 1, 1)), (0x44, 100));
+    }
+
+    #[test]
+    fn alpha_blending_mixes_with_the_frame_and_pabe_gates_it() {
+        let (mut state, mut memory) = state();
+        state.write(reg::PRIM, u64::from(prim::SPRITE), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x0000_0064, 0); // red 100
+        state.write(reg::ALPHA_1, 0b01_00_01_00, &mut memory); // (Cs - Cd) × As + Cd
+        state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::ABE, &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x4000_00c8, 0); // red 200, alpha 0x40
+        assert_eq!(pixel(&memory, 0, 0), 0x4000_0096, "red 150");
+
+        state.write(reg::PABE, 1, &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x4000_0000, 0);
+        assert_eq!(pixel(&memory, 0, 0), 0x4000_0000, "alpha < 0x80: written unblended");
+    }
+
+    #[test]
+    fn alpha_test_failures_follow_afail() {
+        let (mut state, mut memory) = state();
+        state.write(reg::ZBUF_1, 0x100, &mut memory);
+        let depth = Buffer { base: 0x100 * 32, width: 10, psm: psm::Z32 };
+        state.write(reg::PRIM, u64::from(prim::SPRITE), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x8000_00ff, 0);
+        // ATE, GEQUAL 0x80, ZTE ALWAYS; the source alpha 0x10 always fails.
+        let test = |afail: u64| 1 | (5 << 1) | (0x80 << 4) | (afail << 12) | (1 << 16) | (1 << 17);
+        state.write(reg::TEST_1, test(0), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x1000_0011, 7);
+        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x8000_00ff, 0), "KEEP");
+        state.write(reg::TEST_1, test(2), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x1000_0011, 7);
+        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x8000_00ff, 7), "ZB_ONLY");
+        state.write(reg::TEST_1, test(3), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x1000_0022, 9);
+        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x8000_0022, 7), "RGB_ONLY");
+        state.write(reg::TEST_1, test(1), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x1000_0033, 9);
+        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x1000_0033, 7), "FB_ONLY");
+    }
+
+    #[test]
+    fn destination_alpha_test_and_fba() {
+        let (mut state, mut memory) = state();
+        state.write(reg::PRIM, u64::from(prim::SPRITE), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x8000_0001, 0); // alpha bit 7 set
+        square(&mut state, &mut memory, 4, 0, 0x0000_0001, 0); // clear
+        state.write(reg::TEST_1, (1 << 14) | (1 << 15), &mut memory); // DATE, DATM = 1
+        state.write(reg::FBA_1, 1, &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x0000_0002, 0);
+        square(&mut state, &mut memory, 4, 0, 0x0000_0002, 0);
+        assert_eq!(pixel(&memory, 0, 0), 0x8000_0002, "passes; FBA sets alpha bit 7");
+        assert_eq!(pixel(&memory, 4, 0), 0x0000_0001, "fails: stored bit clear");
+    }
+
+    #[test]
+    fn fog_uses_the_vertex_coefficient() {
+        let (mut state, mut memory) = state();
+        state.write(reg::FOGCOL, 0x00ff_0000, &mut memory); // blue fog
+        state.write(reg::PRIM, u64::from(prim::POINT) | attr::FGE, &mut memory);
+        state.write(reg::RGBAQ, 0xff, &mut memory);
+        state.write(reg::XYZF2, xyz(0, 0), &mut memory); // F = 0: all fog
+        state.write(reg::FOG, 0xff << 56, &mut memory);
+        state.write(reg::XYZ2, xyz(1, 0), &mut memory); // F = 255: no fog
+        assert_eq!(pixel(&memory, 0, 0), 0x00ff_0000);
+        assert_eq!(pixel(&memory, 1, 0), 0x0000_00fe);
     }
 }
