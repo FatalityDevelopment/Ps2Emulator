@@ -1,7 +1,8 @@
 # Ps2Emulator
 
 A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
-`crates/system` (memory map, BIOS, devices) and `crates/frontend` (`ps2` CLI).
+`crates/system` (memory map, BIOS, scheduler, EE devices), `crates/gs`
+(Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
 
 ## Project priorities
 
@@ -32,7 +33,8 @@ A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --release -p ps2 -- bench   # performance baseline (MIPS)
+cargo run --release -p ps2 -- bench   # throughput (MIPS)
+scripts/bench-ab.sh                   # A/B vs HEAD — use this for hot-path changes
 ```
 
 ## Skills

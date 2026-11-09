@@ -8,10 +8,13 @@ A PlayStation 2 emulator written in Rust.
 |---|---|
 | EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
+| Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
+| DMAC / SIF | Register files, INT1 and CPCOND0; no transfers yet |
+| GS | Privileged registers (CSR/IMR/display), vsync interrupt; no rendering yet |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
-| IOP, GS, VU, DMAC, SPU2, CDVD | Not started |
+| IOP, VU, SPU2, CDVD, GIF/rasterizer | Not started |
 
 ## Building
 
@@ -36,8 +39,10 @@ ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 
 ```
 crates/ee        ps2-ee — Emotion Engine core (reference interpreter)
-crates/system    ps2-system — memory map, BIOS, devices, component wiring
+crates/system    ps2-system — memory map, BIOS, scheduler, EE devices, wiring
+crates/gs        ps2-gs — Graphics Synthesizer
 crates/frontend  ps2 — command-line frontend
+scripts/         bench-ab.sh — A/B performance comparison
 .claude/    AI assistant skills describing architecture and conventions
 ```
 
