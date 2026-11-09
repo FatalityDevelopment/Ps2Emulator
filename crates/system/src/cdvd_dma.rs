@@ -1,26 +1,29 @@
 //! CDVD DMA: IOP channel 3 carries sectors from the drive into IOP RAM.
 //!
-//! A read N-command only progresses while channel 3 is running; each run
-//! fills the buffer described by `BCR` (blocks × words), then the channel
-//! completes and the driver starts it again for the next chunk. `GetToc`
-//! writes straight to the channel's `MADR`, as in PCSX2.
+//! A read N-command only progresses while channel 3 is running; sectors
+//! arrive as the drive reads them (see `ps2_cdvd`'s timing) and fill the
+//! buffer described by `BCR` (blocks × words), then the channel completes
+//! and the driver starts it again for the next chunk. `GetToc` writes
+//! straight to the channel's `MADR`, as in PCSX2. Jobs are polled at IOP
+//! syncs once their deadline has passed.
 
 use crate::{System, iop_intc::IopInterrupt};
 
 const CDVD: usize = 3;
 
 impl System {
-    /// Advances a pending CDVD job. Cheap when the drive is idle.
+    /// Advances the pending CDVD job at EE cycle `now`. Cheap when the
+    /// drive is idle or still seeking/reading.
     #[inline]
-    pub(crate) fn run_cdvd_dma(&mut self) {
-        if self.bus.cdvd.has_job() {
-            self.transfer_cdvd_dma();
+    pub(crate) fn run_cdvd_dma(&mut self, now: u64) {
+        if self.bus.cdvd.next_due() <= now {
+            self.transfer_cdvd_dma(now);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn transfer_cdvd_dma(&mut self) {
+    fn transfer_cdvd_dma(&mut self, now: u64) {
         let bus = &mut self.bus;
         let dma_running = bus.iop_dma.active(CDVD);
         if !dma_running && !bus.cdvd.job_ignores_dma() {
@@ -32,7 +35,7 @@ impl System {
 
         let mut madr = channel.madr;
         let iop_ram = &mut bus.iop_ram;
-        let Some(transfer) = bus.cdvd.transfer(budget, |block| {
+        let Some(transfer) = bus.cdvd.transfer(now, budget, |block| {
             for (k, chunk) in block.chunks(4).enumerate() {
                 let mut word = [0u8; 4];
                 word[..chunk.len()].copy_from_slice(chunk);
