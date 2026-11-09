@@ -1,0 +1,15 @@
+[package]
+name = "ps2-system"
+description = "PS2 system: memory map, BIOS, interrupt controller and component wiring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-ee = { path = "../ee" }
+ps2-gs = { path = "../gs" }
+
+[lints]
+workspace = true

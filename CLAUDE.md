@@ -1,0 +1,54 @@
+# Ps2Emulator
+
+A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
+`crates/system` (memory map, BIOS, scheduler, EE devices), `crates/gs`
+(Graphics Synthesizer) and `crates/frontend` (`ps2` CLI).
+
+## Project priorities
+
+1. **Correctness** — match hardware; the interpreter is the reference.
+2. **Performance** — the emulator must run full speed on mid-range hardware.
+   Hot paths (instruction step, bus dispatch, memory access) are written for
+   speed from the start and changes to them are measured (see the
+   `performance` skill).
+3. **Quality** — clean, small, documented, tested code. No shortcuts that
+   leave debt in core paths.
+
+## Rules for AI assistants
+
+- **Commit authorship:** the git *author* of every commit is the repository
+  owner, `Tyler <tholubeshen@gmail.com>`. Never author commits as Claude/AI.
+  The *committer* may be `Claude <noreply@anthropic.com>` when tooling
+  requires it (signed/verified commits); never use `--reset-author`, which
+  would overwrite the author. Commit with
+  `--author="Tyler <tholubeshen@gmail.com>"` and verify with
+  `git log -1 --format='%an <%ae> / %cn <%ce>'`. Co-author trailers are fine.
+- Run fmt, clippy (`-D warnings`) and tests before every commit.
+- Touching a hot path? Run the benchmark before and after and report both.
+- Never commit BIOS dumps, game images or other copyrighted binaries.
+
+## Commands
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run --release -p ps2 -- bench   # throughput (MIPS)
+scripts/bench-ab.sh                   # A/B vs HEAD — use this for hot-path changes
+```
+
+## Skills
+
+Project skills live in `.claude/skills/`:
+
+- `ps2-architecture` — hardware overview, memory map, crate layout, references.
+- `ee-interpreter` — conventions and checklist for EE instruction work.
+- `rust-coding-standards` — formatting, lints, naming, docs, errors, commits.
+- `emulator-testing` — test helpers and required edge cases.
+- `performance` — hot-path rules, benchmarking and profiling workflow.
+
+## Reference implementations
+
+Sibling checkouts used for reference only (do not copy code verbatim; this
+project is GPL-3.0 but keep implementations idiomatic Rust):
+`../iris` (C), `../pcsx2` (C++), `../PX86` (C#).
