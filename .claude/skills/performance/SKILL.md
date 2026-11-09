@@ -70,6 +70,18 @@ scripts/bench-ab.sh main 9     # vs another ref, 9 runs
 | Initial interpreter | 131 |
 | Const-size `Memory<SIZE>`, single-cycle COUNT tick | 148 |
 | Scheduler, timers, vblank, DMAC/SIF/GS + bus fast/slow split | ≈ same (A/B: 141.7 → 149.6) |
+| IOP running alongside (1 IOP instr per 8 EE) | A/B: 142.8 → 133.9 (−6.2%, expected: more work) |
+
+`bench` MIPS count EE instructions only; the IOP runs an idle loop beside
+them, so IOP-side costs show up as lower EE MIPS.
+
+Lessons from the IOP integration:
+- Device outputs are synced through dirty flags, never per step (the IOP
+  interrupt line per-step sync cost ~6%).
+- `IOP_SLICE` 128 → 256 EE cycles halved scheduling overhead.
+- Diagnostics must be bounded: an unbounded unhandled-access map made a
+  runaway IOP 3× slower and grew memory without limit (`UnhandledLog` now
+  caps at 1024 addresses).
 
 Experiments that did **not** help (don't retry without new evidence):
 `panic = "abort"` (±0), `lto = "fat"` (−7%), removing the per-step INT0 sync
