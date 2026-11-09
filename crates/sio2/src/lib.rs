@@ -6,11 +6,16 @@
 //! reads responses from `FIFO`. Results are summarised in `CMD_STAT`
 //! (`RECV1`), which reports which ports had no device.
 //!
-//! Only empty ports are modelled so far: every device answers `0xff` and is
-//! reported missing, matching a console with nothing plugged in. Behaviour
-//! follows PCSX2's SIO2 model. DMA (IOP channels 11/12) is not implemented.
+//! A [`DualShock2`] can be plugged into either port; anything else (memory
+//! cards, multitap, infrared, empty ports) answers `0xff` and is reported
+//! missing or disconnected. Behaviour follows PCSX2's SIO2 model. DMA (IOP
+//! channels 11/12) is not implemented.
+
+mod pad;
 
 use std::collections::VecDeque;
+
+pub use pad::{Button, DualShock2, PadInput, STICK_CENTER};
 
 /// Base physical address of the SIO2 registers (IOP side).
 pub const SIO2_BASE: u32 = 0x1f80_8200;
@@ -75,6 +80,7 @@ pub struct Sio2 {
     remaining: Option<usize>,
     fifo_in: Vec<u8>,
     fifo_out: VecDeque<u8>,
+    pads: [Option<DualShock2>; 2],
 }
 
 impl Default for Sio2 {
@@ -101,7 +107,23 @@ impl Sio2 {
             remaining: None,
             fifo_in: Vec::with_capacity(32),
             fifo_out: VecDeque::with_capacity(256),
+            pads: [None, None],
         }
+    }
+
+    /// Plugs a DualShock 2 into `port` (0 or 1).
+    pub fn connect_pad(&mut self, port: usize) {
+        self.pads[port] = Some(DualShock2::default());
+    }
+
+    /// Unplugs the controller from `port`.
+    pub fn disconnect_pad(&mut self, port: usize) {
+        self.pads[port] = None;
+    }
+
+    /// The controller in `port`, if any (e.g. to update its input).
+    pub fn pad_mut(&mut self, port: usize) -> Option<&mut DualShock2> {
+        self.pads[port].as_mut()
     }
 
     /// Reads the register at `offset` from [`SIO2_BASE`]. `FIFO` reads pop
@@ -200,31 +222,51 @@ impl Sio2 {
         self.respond(port);
     }
 
-    /// Answers a complete command as an empty port does.
+    /// Answers a complete command from the device it addresses.
     fn respond(&mut self, port: usize) {
         let length = self.fifo_in.len();
-        match self.fifo_in[0] {
-            mode::PAD | mode::MULTITAP => {
-                if self.cmd_stat & cmd_stat::ONE_PORT_OPEN != 0 {
-                    self.cmd_stat &= !cmd_stat::ONE_PORT_OPEN;
-                    self.cmd_stat |= cmd_stat::TWO_PORTS_OPEN;
-                } else {
-                    self.cmd_stat |= cmd_stat::ONE_PORT_OPEN;
+        let device = self.fifo_in[0];
+        if device == mode::PAD || device == mode::MULTITAP {
+            self.open_port();
+        }
+        match (device, self.pads[port].as_mut()) {
+            (mode::PAD, Some(pad)) => {
+                // SIO2 answers the device byte; the pad answers the rest.
+                self.fifo_out.push_back(0xff);
+                pad.begin_packet();
+                for &byte in &self.fifo_in[1..] {
+                    self.fifo_out.push_back(pad.exchange(byte));
                 }
-                self.cmd_stat |= cmd_stat::NO_DEVICES_MISSING;
-                // PCSX2 reports a missing multitap on port 1 regardless of port.
-                let missing_port_2 = self.fifo_in[0] == mode::PAD && port == 1;
-                self.cmd_stat |= if missing_port_2 {
-                    cmd_stat::PORT_2_MISSING
-                } else {
-                    cmd_stat::PORT_1_MISSING
-                };
+            }
+            (mode::PAD, None) => {
+                let missing =
+                    if port == 1 { cmd_stat::PORT_2_MISSING } else { cmd_stat::PORT_1_MISSING };
+                self.cmd_stat |= missing;
+                self.fifo_out.extend(std::iter::repeat_n(0xff, length));
+            }
+            (mode::MULTITAP, _) => {
+                // No multitap; PCSX2 reports port 1 missing regardless of port.
+                self.cmd_stat |= cmd_stat::PORT_1_MISSING;
+                self.fifo_out.extend(std::iter::repeat_n(0xff, length));
             }
             // Memory cards, infrared and unknown devices: nothing attached.
-            _ => self.cmd_stat = cmd_stat::DISCONNECTED,
+            _ => {
+                self.cmd_stat = cmd_stat::DISCONNECTED;
+                self.fifo_out.extend(std::iter::repeat_n(0xff, length));
+            }
         }
-        self.fifo_out.extend(std::iter::repeat_n(0xff, length));
         self.fifo_in.clear();
+    }
+
+    /// Port bookkeeping shared by pad and multitap transfers.
+    fn open_port(&mut self) {
+        if self.cmd_stat & cmd_stat::ONE_PORT_OPEN != 0 {
+            self.cmd_stat &= !cmd_stat::ONE_PORT_OPEN;
+            self.cmd_stat |= cmd_stat::TWO_PORTS_OPEN;
+        } else {
+            self.cmd_stat |= cmd_stat::ONE_PORT_OPEN;
+        }
+        self.cmd_stat |= cmd_stat::NO_DEVICES_MISSING;
     }
 }
 
@@ -259,6 +301,20 @@ mod tests {
         let stat = sio2.read(reg::CMD_STAT).unwrap();
         assert_eq!(stat & cmd_stat::PORT_2_MISSING, cmd_stat::PORT_2_MISSING);
         assert_eq!(stat & cmd_stat::ONE_PORT_OPEN, cmd_stat::ONE_PORT_OPEN);
+    }
+
+    #[test]
+    fn connected_pad_answers_polls() {
+        let mut sio2 = Sio2::new();
+        sio2.connect_pad(0);
+        sio2.pad_mut(0).unwrap().input.set(Button::Circle, true);
+        let response = transfer(&mut sio2, 0, &[mode::PAD, 0x42, 0x00, 0x00, 0x00]);
+        assert_eq!(response, [0xff, 0x41, 0x5a, 0xff, !(1 << 5)]);
+        let stat = sio2.read(reg::CMD_STAT).unwrap();
+        // PORT_1_MISSING includes the NO_DEVICES_MISSING bit; check the rest.
+        let port_1_missing = cmd_stat::PORT_1_MISSING & !cmd_stat::NO_DEVICES_MISSING;
+        assert_eq!(stat & port_1_missing, 0, "port 1 has a pad");
+        assert_ne!(stat & cmd_stat::NO_DEVICES_MISSING, 0);
     }
 
     #[test]
