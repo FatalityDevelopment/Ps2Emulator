@@ -5,25 +5,21 @@
 
 macro_rules! lane_conversions {
     ($split:ident, $join:ident, $ty:ty, $count:literal) => {
-        /// Splits a quadword into little-endian lanes.
-        #[inline]
+        /// Splits a quadword into lanes (lane 0 = least significant).
+        #[inline(always)]
         pub(crate) fn $split(value: u128) -> [$ty; $count] {
-            let bytes = value.to_le_bytes();
-            std::array::from_fn(|i| {
-                const SIZE: usize = size_of::<$ty>();
-                <$ty>::from_le_bytes(bytes[i * SIZE..(i + 1) * SIZE].try_into().unwrap())
-            })
+            const BITS: u32 = <$ty>::BITS;
+            std::array::from_fn(|i| (value >> (i as u32 * BITS)) as $ty)
         }
 
-        /// Joins little-endian lanes into a quadword.
-        #[inline]
+        /// Joins lanes into a quadword (lane 0 = least significant).
+        #[inline(always)]
         pub(crate) fn $join(lanes: [$ty; $count]) -> u128 {
-            const SIZE: usize = size_of::<$ty>();
-            let mut bytes = [0u8; 16];
-            for (chunk, lane) in bytes.chunks_exact_mut(SIZE).zip(lanes) {
-                chunk.copy_from_slice(&lane.to_le_bytes());
-            }
-            u128::from_le_bytes(bytes)
+            const BITS: u32 = <$ty>::BITS;
+            lanes
+                .iter()
+                .enumerate()
+                .fold(0, |acc, (i, &lane)| acc | (u128::from(lane) << (i as u32 * BITS)))
         }
     };
 }
@@ -34,21 +30,21 @@ lane_conversions!(words, from_words, u32, 4);
 lane_conversions!(doubles, from_doubles, u64, 2);
 
 /// Applies `f` lane-wise to two quadwords viewed as 16 bytes.
-#[inline]
+#[inline(always)]
 pub(crate) fn map_bytes(a: u128, b: u128, f: impl Fn(u8, u8) -> u8) -> u128 {
     let (a, b) = (bytes(a), bytes(b));
     from_bytes(std::array::from_fn(|i| f(a[i], b[i])))
 }
 
 /// Applies `f` lane-wise to two quadwords viewed as 8 halfwords.
-#[inline]
+#[inline(always)]
 pub(crate) fn map_halves(a: u128, b: u128, f: impl Fn(u16, u16) -> u16) -> u128 {
     let (a, b) = (halves(a), halves(b));
     from_halves(std::array::from_fn(|i| f(a[i], b[i])))
 }
 
 /// Applies `f` lane-wise to two quadwords viewed as 4 words.
-#[inline]
+#[inline(always)]
 pub(crate) fn map_words(a: u128, b: u128, f: impl Fn(u32, u32) -> u32) -> u128 {
     let (a, b) = (words(a), words(b));
     from_words(std::array::from_fn(|i| f(a[i], b[i])))
