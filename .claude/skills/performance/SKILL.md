@@ -81,6 +81,7 @@ scripts/bench-ab.sh main 9         # wall clock vs another ref
 | Infallible dispatch groups return `()` (inlines `special`) | 100.49 → 94.13 | |
 | COP0 deadline: derived COUNT, one compare per step; lean step | 94.13 → 83.55 | |
 | EE input-line sync folded into the scheduler deadline | 83.55 → 81.54 | |
+| SPU2 DMA (idle gate per IOP sync, 2 scheduler slots) | 81.60 → 81.71 | |
 
 `bench` counts EE instructions only; the IOP runs an idle loop beside them,
 so IOP costs show up per EE instruction.
