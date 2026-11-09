@@ -24,6 +24,7 @@ mod spu2_dma;
 mod system;
 pub mod timers;
 pub mod unhandled;
+mod vif_dma;
 
 pub use bios::{BIOS_SIZE, Bios, BiosError};
 pub use ps2_cdvd::DateTime;
