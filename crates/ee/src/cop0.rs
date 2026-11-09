@@ -213,13 +213,12 @@ impl Cop0 {
         enabled && (status & self.cause() & lines) != 0
     }
 
-    /// Advances `Count` by `cycles`, raising IP7 when it passes `Compare`.
-    pub(crate) fn tick(&mut self, cycles: u32) {
-        let before = self.regs[reg::COUNT];
-        let after = before.wrapping_add(cycles);
-        self.regs[reg::COUNT] = after;
-        let distance = self.regs[reg::COMPARE].wrapping_sub(before);
-        if distance != 0 && distance <= cycles {
+    /// Advances `Count` by one cycle, raising IP7 when it reaches `Compare`.
+    #[inline]
+    pub(crate) fn tick(&mut self) {
+        let count = self.regs[reg::COUNT].wrapping_add(1);
+        self.regs[reg::COUNT] = count;
+        if count == self.regs[reg::COMPARE] {
             self.regs[reg::CAUSE] |= cause::IP7;
         }
     }
@@ -295,9 +294,9 @@ mod tests {
     fn timer_interrupt_fires_when_count_reaches_compare() {
         let mut cop0 = Cop0::default();
         cop0.write(reg::COMPARE, 10);
-        cop0.tick(9);
+        (0..9).for_each(|_| cop0.tick());
         assert_eq!(cop0.cause() & cause::IP7, 0);
-        cop0.tick(1);
+        cop0.tick();
         assert_ne!(cop0.cause() & cause::IP7, 0);
         cop0.write(reg::COMPARE, 20);
         assert_eq!(cop0.cause() & cause::IP7, 0);

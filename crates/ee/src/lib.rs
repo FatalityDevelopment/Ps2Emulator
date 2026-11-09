@@ -15,6 +15,7 @@
 mod bus;
 mod cop0;
 mod cpu;
+pub mod disasm;
 mod error;
 mod exception;
 mod fpu;
@@ -26,6 +27,7 @@ mod memory;
 pub use bus::Bus;
 pub use cop0::{Cop0, TLB_ENTRIES, TlbEntry, reg as cop0_reg};
 pub use cpu::{Ee, SCRATCHPAD_SIZE};
+pub use disasm::disassemble;
 pub use error::EeError;
 pub use exception::Exception;
 pub use fpu::Fpu;
