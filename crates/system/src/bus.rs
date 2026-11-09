@@ -6,6 +6,8 @@
 use ps2_cdvd::{Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
+use ps2_sio2::Sio2;
+use ps2_spu2::Spu2;
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
@@ -75,6 +77,10 @@ pub struct SystemBus {
     pub sif_dma: SifDma,
     /// CDVD drive and MechaCon (IOP side).
     pub cdvd: Cdvd,
+    /// SPU2 sound processor (IOP side).
+    pub spu2: Spu2,
+    /// SIO2 controller/memory card interface (IOP side).
+    pub sio2: Sio2,
     /// IOP scratchpad (1 KiB at `0x1f80_0000`).
     pub iop_scratchpad: Memory<IOP_SCRATCHPAD_SIZE>,
     /// IOP cache control register (`0xfffe_0130`).
@@ -107,6 +113,8 @@ impl SystemBus {
             iop_dma: IopDma::default(),
             sif_dma: SifDma::default(),
             cdvd: Cdvd::new(nvm_layout, rtc_start),
+            spu2: Spu2::new(),
+            sio2: Sio2::new(),
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
