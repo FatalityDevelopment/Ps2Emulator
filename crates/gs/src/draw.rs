@@ -3,11 +3,16 @@
 //!
 //! Implemented: points, lines, triangles (flat and Gouraud), strips, fans
 //! and sprites into PSMCT32/PSMCT24 frame buffers, with XYOFFSET, the
-//! scissor and FBMSK. Not yet: depth test, alpha blending/test, textures,
-//! fog, dithering and other pixel formats (such draws are counted in
+//! scissor and FBMSK, optionally textured (`PRIM.TME`; see
+//! [`crate::texture`]) with UV (`FST`) or perspective-correct STQ
+//! coordinates. Not yet: depth test, alpha blending/test, fog, dithering
+//! and other frame buffer formats (such draws are counted in
 //! [`DrawState::skipped`]).
 
-use crate::memory::{Buffer, LocalMemory, psm};
+use crate::{
+    memory::{Buffer, LocalMemory, psm},
+    texture::{self, TextureState},
+};
 
 /// General-purpose register addresses (A+D / REGLIST).
 pub mod reg {
@@ -53,16 +58,26 @@ mod prim {
 /// `PRIM`/`PRMODE` attribute bits.
 mod attr {
     pub(super) const IIP: u64 = 1 << 3;
+    pub(super) const TME: u64 = 1 << 4;
+    pub(super) const FST: u64 = 1 << 8;
     pub(super) const CTXT: u64 = 1 << 9;
 }
 
-/// A vertex in window coordinates (12.4 fixed point).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A vertex in window coordinates (12.4 fixed point), with texture
+/// coordinates in texels pre-multiplied by `q` (so they interpolate
+/// linearly in screen space; UV coordinates have `q` = 1).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Vertex {
     x: i32,
     y: i32,
     rgba: [u8; 4],
+    s: f32,
+    t: f32,
+    q: f32,
 }
+
+/// Texture coordinates of a pixel, as (s, t, q).
+type Stq = (f32, f32, f32);
 
 /// Per-context drawing registers.
 #[derive(Debug, Clone, Copy, Default)]
@@ -101,6 +116,9 @@ pub struct DrawState {
     prmode: u64,
     prmodecont: u64,
     rgbaq: u64,
+    st: u64,
+    uv: u64,
+    texture: TextureState,
     contexts: [Context; 2],
     /// Vertices since the last kick (strips/fans keep history).
     queue: Vec<Vertex>,
@@ -123,6 +141,8 @@ impl DrawState {
                 self.fan_origin = None;
             }
             reg::RGBAQ => self.rgbaq = value,
+            reg::ST => self.st = value,
+            reg::UV => self.uv = value,
             reg::XYZ2 | reg::XYZF2 => self.vertex(value, register == reg::XYZF2, true, memory),
             reg::XYZ3 | reg::XYZF3 => self.vertex(value, register == reg::XYZF3, false, memory),
             reg::XYOFFSET_1 | reg::XYOFFSET_2 => {
@@ -134,7 +154,7 @@ impl DrawState {
                 self.contexts[usize::from(register & 1)].scissor = value;
             }
             reg::FRAME_1 | reg::FRAME_2 => self.contexts[usize::from(register & 1)].frame = value,
-            _ => return false,
+            _ => return self.texture.write(register, value, memory),
         }
         true
     }
@@ -144,8 +164,26 @@ impl DrawState {
         if self.prmodecont & 1 != 0 { self.prim } else { self.prmode }
     }
 
+    fn context_index(&self) -> usize {
+        usize::from(self.attributes() & attr::CTXT != 0)
+    }
+
     fn context(&self) -> Context {
-        self.contexts[usize::from(self.attributes() & attr::CTXT != 0)]
+        self.contexts[self.context_index()]
+    }
+
+    /// Texture coordinates for a new vertex: `UV` (10.4 texels) with
+    /// `FST`, otherwise `ST` scaled to the texture size with `Q`.
+    fn texture_coordinates(&self) -> Stq {
+        if self.attributes() & attr::FST != 0 {
+            let u = (self.uv & 0x3fff) as f32 / 16.0;
+            let v = ((self.uv >> 16) & 0x3fff) as f32 / 16.0;
+            return (u, v, 1.0);
+        }
+        let (width, height) = self.texture.tex0(self.context_index()).size();
+        let s = f32::from_bits(self.st as u32) * width as f32;
+        let t = f32::from_bits((self.st >> 32) as u32) * height as f32;
+        (s, t, f32::from_bits((self.rgbaq >> 32) as u32))
     }
 
     /// Adds a vertex from `XYZ(F)2/3`; `kick` draws when a primitive is
@@ -156,7 +194,8 @@ impl DrawState {
         let y = ((value >> 16) & 0xffff) as i32 - ofy;
         let c = self.rgbaq;
         let rgba = [c as u8, (c >> 8) as u8, (c >> 16) as u8, (c >> 24) as u8];
-        let vertex = Vertex { x, y, rgba };
+        let (s, t, q) = self.texture_coordinates();
+        let vertex = Vertex { x, y, rgba, s, t, q };
 
         let kind = (self.prim & 7) as u8;
         if kind == prim::TRIANGLE_FAN && self.fan_origin.is_none() {
@@ -202,7 +241,9 @@ impl DrawState {
             self.skipped += 1;
             return;
         }
-        let mut target = Target { memory, context };
+        let textured = self.attributes() & attr::TME != 0;
+        let texture = textured.then_some((&self.texture, self.context_index()));
+        let mut target = Target { memory, context, texture };
         let gouraud = self.attributes() & attr::IIP != 0;
         match kind {
             prim::POINT => target.point(vertices[0]),
@@ -214,34 +255,54 @@ impl DrawState {
     }
 }
 
-/// A frame buffer being drawn into.
+/// A frame buffer being drawn into, with the texture (and its context)
+/// when texturing is on.
 struct Target<'a> {
     memory: &'a mut LocalMemory,
     context: Context,
+    texture: Option<(&'a TextureState, usize)>,
 }
 
 impl Target<'_> {
-    fn plot(&mut self, x: i32, y: i32, rgba: [u8; 4]) {
+    /// Writes one pixel: textures it if enabled, then scissor and FBMSK.
+    fn plot(&mut self, x: i32, y: i32, rgba: [u8; 4], stq: Stq) {
         let (x0, x1, y0, y1) = self.context.scissor();
         if x < x0 || x > x1 || y < y0 || y > y1 || x < 0 || y < 0 {
             return;
         }
+        let rgba = match self.texture {
+            Some((texture, context)) => {
+                let (s, t, q) = stq;
+                let (u, v) = (texel(s / q), texel(t / q));
+                let texel = texture.sample(context, u, v, self.memory);
+                let tex0 = texture.tex0(context);
+                texture::combine(tex0.function, tex0.alpha, texel, rgba)
+            }
+            None => rgba,
+        };
         let (buffer, mask) = (self.context.frame_buffer(), self.context.frame_mask());
         self.memory.write_pixel(buffer, x as u32, y as u32, u32::from_le_bytes(rgba), mask);
     }
 
     fn point(&mut self, v: Vertex) {
-        self.plot(round(v.x), round(v.y), v.rgba);
+        self.plot(round(v.x), round(v.y), v.rgba, (v.s, v.t, v.q));
     }
 
     /// Sprites cover `[x0, x1) × [y0, y1)` in pixel centres, flat colour
-    /// from the second vertex.
+    /// from the second vertex; texture coordinates run from the first
+    /// vertex's to the second's.
     fn sprite(&mut self, a: Vertex, b: Vertex) {
         let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
         let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        let along = |p: i32, from: i32, to: i32| {
+            if to == from { 0.0 } else { (p - from) as f32 / (to - from) as f32 }
+        };
         for y in ceil(y0)..ceil(y1) {
+            let ty = along(y * 16, a.y, b.y);
             for x in ceil(x0)..ceil(x1) {
-                self.plot(x, y, b.rgba);
+                let tx = along(x * 16, a.x, b.x);
+                let stq = (a.s + (b.s - a.s) * tx, a.t + (b.t - a.t) * ty, a.q + (b.q - a.q) * tx);
+                self.plot(x, y, b.rgba, stq);
             }
         }
     }
@@ -255,7 +316,9 @@ impl Target<'_> {
             let x = a.x as f32 + dx as f32 * t;
             let y = a.y as f32 + dy as f32 * t;
             let rgba = if gouraud { lerp(a.rgba, b.rgba, t) } else { b.rgba };
-            self.plot(round(x as i32), round(y as i32), rgba);
+            let mix = |p: f32, q: f32| p + (q - p) * t;
+            let stq = (mix(a.s, b.s), mix(a.t, b.t), mix(a.q, b.q));
+            self.plot(round(x as i32), round(y as i32), rgba, stq);
         }
     }
 
@@ -282,6 +345,10 @@ impl Target<'_> {
                 if !inside {
                     continue;
                 }
+                let weigh = |p: f32, q: f32, r: f32| {
+                    (w0 as f32 * p + w1 as f32 * q + w2 as f32 * r) / area as f32
+                };
+                let stq = (weigh(a.s, b.s, c.s), weigh(a.t, b.t, c.t), weigh(a.q, b.q, c.q));
                 let rgba = if gouraud {
                     let mix = |k: usize| {
                         let sum = w0 * i64::from(a.rgba[k])
@@ -293,10 +360,16 @@ impl Target<'_> {
                 } else {
                     c.rgba
                 };
-                self.plot(x, y, rgba);
+                self.plot(x, y, rgba, stq);
             }
         }
     }
+}
+
+/// Texel containing texture coordinate `coordinate` (nearest sampling);
+/// non-finite values (Q = 0) sample texel 0.
+fn texel(coordinate: f32) -> i32 {
+    if coordinate.is_finite() { coordinate.floor() as i32 } else { 0 }
 }
 
 /// Twice the signed area of (a, b, p), in 12.4 units squared.
@@ -436,6 +509,71 @@ mod tests {
         state.write(reg::XYZ3, xyz(200, 200), &mut memory);
         state.write(reg::XYZ3, xyz(210, 210), &mut memory);
         assert_eq!(state.drawn, 4, "XYZ3 queues without drawing");
+    }
+
+    /// Uploads a 4×4 CT32 texture at block 0x400 whose texel (u, v) is
+    /// 0x80_00vu (red = u, green = v, alpha 0x80) and selects it with
+    /// decal, so drawn pixels show which texel they sampled.
+    fn checker_texture(state: &mut DrawState, memory: &mut LocalMemory) {
+        let buffer = Buffer { base: 0x400, width: 1, psm: psm::CT32 };
+        for v in 0..4 {
+            for u in 0..4 {
+                memory.write(buffer, u, v, 0x8000_0000 | v << 8 | u);
+            }
+        }
+        // TBP0 0x400, TBW 1, CT32, 4×4, TCC, decal.
+        let tex0 = 0x400 | 1 << 14 | 2 << 26 | 2 << 30 | 1 << 34 | 1 << 35;
+        state.write(texture::reg::TEX0_1, tex0, memory);
+    }
+
+    #[test]
+    fn uv_sprite_maps_texels_across_the_rectangle() {
+        let (mut state, mut memory) = state();
+        checker_texture(&mut state, &mut memory);
+        state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::TME | attr::FST, &mut memory);
+        state.write(reg::UV, 0, &mut memory);
+        state.write(reg::XYZ2, xyz(0, 0), &mut memory);
+        state.write(reg::UV, ((4 * 16) << 16) | (4 * 16), &mut memory);
+        state.write(reg::XYZ2, xyz(8, 8), &mut memory);
+        // 8×8 pixels over 4×4 texels: each texel covers 2×2 pixels.
+        assert_eq!(pixel(&memory, 0, 0), 0x8000_0000);
+        assert_eq!(pixel(&memory, 3, 0), 0x8000_0001);
+        assert_eq!(pixel(&memory, 7, 5), 0x8000_0203);
+    }
+
+    #[test]
+    fn stq_triangle_divides_by_q_and_modulates() {
+        let (mut state, mut memory) = state();
+        checker_texture(&mut state, &mut memory);
+        // Modulate instead of decal; a grey vertex colour (0x80) keeps
+        // texel values.
+        let tex0 = 0x400 | 1 << 14 | 2 << 26 | 2 << 30 | 1 << 34;
+        state.write(texture::reg::TEX0_1, tex0, &mut memory);
+        state.write(reg::PRIM, u64::from(prim::TRIANGLE) | attr::TME, &mut memory);
+        let q = 2.0f32;
+        for (s, t, (x, y)) in [(0.0f32, 0.0f32, (0, 0)), (2.0, 0.0, (8, 0)), (0.0, 2.0, (0, 8))] {
+            // S/Q = 0..1 across the texture: store S × Q.
+            state.write(reg::RGBAQ, u64::from(q.to_bits()) << 32 | 0x8080_8080, &mut memory);
+            state.write(
+                reg::ST,
+                u64::from((t).to_bits()) << 32 | u64::from(s.to_bits()),
+                &mut memory,
+            );
+            state.write(reg::XYZ2, xyz(x, y), &mut memory);
+        }
+        assert_eq!(pixel(&memory, 0, 0), 0x8000_0000);
+        assert_eq!(pixel(&memory, 5, 1) & 0xffff, 0x0002, "u = 5/8 × 4 texels");
+        assert_eq!(pixel(&memory, 1, 5) & 0xffff, 0x0200);
+    }
+
+    #[test]
+    fn untextured_draws_ignore_texture_registers() {
+        let (mut state, mut memory) = state();
+        checker_texture(&mut state, &mut memory);
+        state.write(reg::PRIM, u64::from(prim::POINT), &mut memory);
+        state.write(reg::RGBAQ, 0x1234, &mut memory);
+        state.write(reg::XYZ2, xyz(3, 3), &mut memory);
+        assert_eq!(pixel(&memory, 3, 3), 0x1234);
     }
 
     #[test]
