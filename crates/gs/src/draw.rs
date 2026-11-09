@@ -7,9 +7,9 @@
 //! `texture.rs`) with UV (`FST`) or perspective-correct STQ
 //! coordinates and interpolated depth. Each pixel then goes through
 //! `pixel.rs`: alpha and destination alpha tests, depth test,
-//! blending (`PRIM.ABE`), `FBA` and `FBMSK`. Not yet: fog, dithering,
-//! anti-aliasing and 16-bit frame buffers (such draws are counted in
-//! [`DrawState::skipped`]).
+//! blending (`PRIM.ABE`), `FBA` and `FBMSK`, into PSMCT32/24/16/16S frame
+//! buffers. Not yet: fog, dithering, anti-aliasing and Z-format frame
+//! buffers (such draws are counted in [`DrawState::skipped`]).
 
 use crate::{
     memory::{Buffer, LocalMemory, psm},
@@ -252,7 +252,7 @@ impl DrawState {
 
     fn draw(&mut self, kind: u8, vertices: &[Vertex], memory: &mut LocalMemory) {
         let context = self.context();
-        if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24) {
+        if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) {
             self.skipped += 1;
             return;
         }
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn unsupported_frame_formats_are_counted() {
         let (mut state, mut memory) = state();
-        state.write(reg::FRAME_1, FRAME | (0x02 << 24), &mut memory); // PSMCT16
+        state.write(reg::FRAME_1, FRAME | (0x30 << 24), &mut memory); // PSMZ32
         state.write(reg::PRIM, u64::from(prim::POINT), &mut memory);
         state.write(reg::XYZ2, xyz(1, 1), &mut memory);
         assert_eq!((state.drawn, state.skipped), (0, 1));

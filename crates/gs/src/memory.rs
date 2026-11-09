@@ -52,6 +52,23 @@ pub mod psm {
     }
 }
 
+/// Whether `format` is a 16-bit colour format (RGBA5551).
+pub fn is_16_bit_colour(format: u8) -> bool {
+    matches!(format, psm::CT16 | psm::CT16S)
+}
+
+/// Packs RGBA8888 into RGBA5551 (top bits of each channel, alpha bit 7).
+pub fn pack_5551(rgba: u32) -> u32 {
+    let channel = |shift: u32| ((rgba >> (shift + 3)) & 0x1f) << (shift / 8 * 5);
+    channel(0) | channel(8) | channel(16) | ((rgba >> 31) << 15)
+}
+
+/// Expands RGBA5551 to RGBA8888 (channels shifted up, alpha 0 or 0x80).
+pub fn expand_5551(value: u32) -> u32 {
+    let channel = |n: u32| ((value >> (5 * n)) & 0x1f) << 3 << (8 * n);
+    channel(0) | channel(1) | channel(2) | ((value >> 15) & 1) << 31
+}
+
 /// Memory arrangements shared by groups of formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -405,6 +422,13 @@ mod tests {
         memory.write(buffer(psm::Z16S), 9, 3, 0xbeef);
         assert_eq!(memory.read(buffer(psm::Z16S), 9, 3), 0xbeef);
         assert_eq!(memory.read(buffer(0x3f), 0, 0), 0, "unknown format");
+    }
+
+    #[test]
+    fn rgba5551_conversions() {
+        assert_eq!(pack_5551(0x80ff_08f8), 0x8000 | 0x1f << 10 | 1 << 5 | 0x1f);
+        assert_eq!(expand_5551(0x8000 | 0x1f << 10 | 1 << 5 | 0x1f), 0x80f8_08f8);
+        assert_eq!(pack_5551(0x7f07_0707), 0, "low bits and alpha < 0x80 drop");
     }
 
     #[test]

@@ -3,10 +3,12 @@
 //! pixel still writes), destination alpha test (`DATE`), depth test
 //! (`ZTE`/`ZTST` against a Z32/24/16/16S buffer, `ZMSK`), alpha blending
 //! (`ALPHA`, `PABE`, `COLCLAMP`), `FBA`, then the frame buffer write under
-//! `FBMSK`. Behaviour follows the GS User's Manual and PCSX2. Dithering
-//! and fog are not implemented.
+//! `FBMSK`. 16-bit frame buffers (PSMCT16/16S) store RGBA5551: colours
+//! and `FBMSK` keep each channel's top bits, the destination expands back
+//! for blending, and `DATE` tests bit 15. Behaviour follows the GS User's
+//! Manual and PCSX2. Dithering and fog are not implemented.
 
-use crate::memory::{Buffer, LocalMemory, psm};
+use crate::memory::{self, Buffer, LocalMemory, psm};
 
 /// Drawing registers handled here.
 pub(crate) mod reg {
@@ -95,12 +97,11 @@ impl Pipeline {
         }
 
         // Destination alpha test: the stored alpha's top bit must match DATM.
-        let stored = memory.read(self.frame, x, y);
-        if field(14, 1) != 0 && self.frame.psm == psm::CT32 {
-            let bit = stored >> 31;
-            if bit != field(15, 1) {
-                return;
-            }
+        let sixteen = memory::is_16_bit_colour(self.frame.psm);
+        let raw = memory.read(self.frame, x, y);
+        let stored = if sixteen { memory::expand_5551(raw) } else { raw };
+        if field(14, 1) != 0 && self.frame.psm != psm::CT24 && stored >> 31 != field(15, 1) {
+            return;
         }
 
         // Depth test.
@@ -133,7 +134,14 @@ impl Pipeline {
         if self.regs.fba {
             colour[3] |= 0x80;
         }
-        memory.write_pixel(self.frame, x, y, u32::from_le_bytes(colour), writes.frame_mask);
+        let colour = u32::from_le_bytes(colour);
+        if sixteen {
+            let mask = memory::pack_5551(writes.frame_mask);
+            let value = (raw & mask) | (memory::pack_5551(colour) & !mask);
+            memory.write(self.frame, x, y, value);
+        } else {
+            memory.write_pixel(self.frame, x, y, colour, writes.frame_mask);
+        }
     }
 
     /// `((A - B) × C >> 7) + D` per colour channel; alpha passes through.
@@ -279,6 +287,26 @@ mod tests {
             Pipeline { blend: true, clamp: false, ..pipeline(0, 0b01_10_10_00 | 0x80 << 32, 0) };
         add.write(&mut memory, 0, 0, [100, 0, 0, 0], 0);
         assert_eq!(pixel(&memory) & 0xff, (300 & 0xff) as u32);
+    }
+
+    #[test]
+    fn sixteen_bit_frames_pack_mask_and_blend() {
+        let frame = Buffer { base: 0x40, width: 1, psm: psm::CT16 };
+        let mut memory = LocalMemory::default();
+        let p = Pipeline { frame, ..pipeline(0, 0, 0) };
+        p.write(&mut memory, 2, 3, [0xff, 0x08, 0x00, 0x80], 0);
+        assert_eq!(memory.read(frame, 2, 3), 0x8000 | 1 << 5 | 0x1f);
+
+        // FBMSK covering red keeps the stored red bits.
+        let masked = Pipeline { fbmsk: 0xff, ..p };
+        masked.write(&mut memory, 2, 3, [0, 0xf8, 0, 0], 0);
+        assert_eq!(memory.read(frame, 2, 3), 0x1f << 5 | 0x1f);
+
+        // Blending reads the destination back as RGBA8888.
+        let over =
+            Pipeline { blend: true, regs: PixelRegs { alpha: 0b01_00_01_00, ..p.regs }, ..p };
+        over.write(&mut memory, 2, 3, [0, 0, 0, 0x40], 0);
+        assert_eq!(memory.read(frame, 2, 3), 0x0f << 5 | 0x0f, "half of 0xf8 each");
     }
 
     #[test]
