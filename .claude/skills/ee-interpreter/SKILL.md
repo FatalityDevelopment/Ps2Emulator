@@ -18,6 +18,7 @@ description: How to add, fix or review Emotion Engine (R5900) instructions in cr
 | `interpreter/muldiv.rs` | MULT/DIV/MADD for pipelines 0 and 1 |
 | `interpreter/mmi.rs` | MMI0-3, PMFHL/PMTHL, packed shifts |
 | `interpreter/cop0.rs` / `cop1.rs` | COP0 and FPU instructions |
+| `interpreter/cop2.rs` | COP2 decode, QMFC2/QMTC2/CFC2/CTC2, LQC2/SQC2, BC2; macro ops run in `ps2-vu` (`Vu::execute_macro`) through `Bus::vu0` |
 | `crates/ee/src/fpu.rs` | PS2 float rules (no NaN/Inf, denormals → 0, round toward zero, clamping) |
 | `crates/ee/src/disasm.rs` | disassembler — add the mnemonic here too when adding an instruction |
 
@@ -86,8 +87,9 @@ the most-hit unhandled MMIO addresses and where execution stopped.
 
 ## Known gaps (good next tasks)
 
-- COP2 / VU0 macro mode (`QMFC2`, `QMTC2`, `CFC2`, `CTC2`, `LQC2`, `SQC2`,
-  `VCALLMS`, upper/lower ops) — returns `EeError::Unimplemented`.
+- COP2 timing: VU0 microprograms finish inside `VCALLMS`, so interlocks
+  never wait and `BC2T` never branches. Buses without `Bus::vu0` (test
+  buses) report COP2 as `EeError::Unimplemented`.
 - TLB-based translation and TLB refill/invalid/modified exceptions.
 - Level 2 exceptions (NMI, performance counter, debug) and the
   `MFPS`/`MTPS`/`MFBPC`... sub-encodings of COP0 regs 24/25.

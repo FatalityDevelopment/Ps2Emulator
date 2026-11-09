@@ -114,8 +114,10 @@ fn reserved_instruction_raises_exception() {
 
 #[test]
 fn unimplemented_instruction_reports_error_and_keeps_pc() {
+    // COP2 is unimplemented on a bus without a VU0 (the test bus).
     let qmfc2 = (0x12 << 26) | (0x01 << 21);
     let (mut ee, mut bus) = setup(&[qmfc2]);
+    ee.cop0_mut().write(cop0_reg::STATUS, STATUS_KERNEL | (1 << 30)); // CU2
     let error = ee.step(&mut bus).unwrap_err();
     assert!(matches!(error, EeError::Unimplemented { pc: PROGRAM_BASE, .. }));
     assert_eq!(ee.pc(), PROGRAM_BASE);

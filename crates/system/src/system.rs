@@ -114,6 +114,8 @@ impl System {
     #[cold]
     fn run_events(&mut self, now: u64) {
         // VIF first: it may mask PATH3 or feed PATH2 ahead of the GIF DMA.
+        self.run_spr_dma();
+        self.run_ipu_dma();
         self.run_vif_dma();
         self.run_gif_dma();
         while let Some((event, at)) = self.bus.scheduler.pop_due(now) {
