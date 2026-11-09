@@ -1,0 +1,324 @@
+use super::*;
+
+/// Field masks.
+const XYZW: u32 = 0xf;
+const X: u32 = 8;
+
+fn bits(value: f32) -> u32 {
+    value.to_bits()
+}
+
+/// Upper FMAC operation (`function` < 0x3c) with dest, ft, fs, fd.
+fn up(function: u32, dest: u32, ft: u32, fs: u32, fd: u32) -> u32 {
+    (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | function
+}
+
+/// Upper special-2 operation by table index.
+fn up2(index: u32, dest: u32, ft: u32, fs: u32) -> u32 {
+    (dest << 21) | (ft << 16) | (fs << 11) | ((index >> 2) << 6) | 0x3c | (index & 3)
+}
+
+/// Lower operation with the usual fields.
+fn lo(opcode: u32, dest: u32, t: u32, s: u32, low11: u32) -> u32 {
+    (opcode << 25) | (dest << 21) | (t << 16) | (s << 11) | (low11 & 0x7ff)
+}
+
+/// Lower special operation by table index.
+fn lo2(index: u32, dest: u32, t: u32, s: u32) -> u32 {
+    lo(0x40, dest, t, s, ((index >> 2) << 6) | 0x3c | (index & 3))
+}
+
+const NOP_UPPER: u32 = 0x0000_02ff;
+const NOP_LOWER: u32 = 0x8000_033c;
+const E_BIT: u32 = 1 << 30;
+const I_BIT: u32 = 1 << 31;
+
+/// Loads `(upper, lower)` pairs at PC 0, ends with an E-bit pair and runs.
+fn run(vu: &mut Vu, memory: &mut VuMemory, program: &[(u32, u32)]) -> Vec<VuOutput> {
+    let mut pairs = program.to_vec();
+    pairs.push((NOP_UPPER | E_BIT, NOP_LOWER));
+    pairs.push((NOP_UPPER, NOP_LOWER));
+    for (n, (upper, lower)) in pairs.into_iter().enumerate() {
+        memory.write_micro_word(n * 8, lower);
+        memory.write_micro_word(n * 8 + 4, upper);
+    }
+    let mut out = Vec::new();
+    vu.start(Some(0));
+    vu.run(memory, 10_000, &mut out);
+    assert!(!vu.running(), "program ended");
+    out
+}
+
+fn setup() -> (Vu, VuMemory) {
+    (Vu::default(), VuMemory::vu1())
+}
+
+fn floats(v: [u32; 4]) -> [f32; 4] {
+    v.map(f32::from_bits)
+}
+
+#[test]
+fn arithmetic_with_broadcast_q_and_the_i_bit() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1.0, 2.0, 3.0, 4.0].map(bits);
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            // LOI 1.5 (the I bit makes the lower word a float).
+            (NOP_UPPER | I_BIT, bits(1.5)),
+            (up(0x1e, XYZW, 0, 1, 2), NOP_LOWER), // MULi vf2 = vf1 * I
+            (up(0x03, XYZW, 1, 1, 3), NOP_LOWER), // ADDw vf3 = vf1 + vf1.w
+            (up(0x2c, 0b0101, 1, 2, 4), NOP_LOWER), // SUB.yw vf4 = vf2 - vf1
+        ],
+    );
+    assert_eq!(floats(vu.vf[2]), [1.5, 3.0, 4.5, 6.0]);
+    assert_eq!(floats(vu.vf[3]), [5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(floats(vu.vf[4]), [0.0, 1.0, 0.0, 2.0]);
+    assert_eq!(vu.vf[0], [0, 0, 0, bits(1.0)], "VF0 is constant");
+}
+
+#[test]
+fn accumulator_chains_compute_a_matrix_product() {
+    let (mut vu, mut memory) = setup();
+    // Rows of a scale-by-2 matrix and the vector (1, 2, 3, 1).
+    vu.vf[1] = [2.0, 0.0, 0.0, 0.0].map(bits);
+    vu.vf[2] = [0.0, 2.0, 0.0, 0.0].map(bits);
+    vu.vf[3] = [0.0, 0.0, 2.0, 0.0].map(bits);
+    vu.vf[4] = [0.0, 0.0, 0.0, 1.0].map(bits);
+    vu.vf[5] = [1.0, 2.0, 3.0, 1.0].map(bits);
+    // ACC = row1 * v.x + row2 * v.y + row3 * v.z, then vf6 = ACC + row4 * v.w.
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (up2(0x18, XYZW, 5, 1), NOP_LOWER),   // MULAx
+            (up2(0x09, XYZW, 5, 2), NOP_LOWER),   // MADDAy
+            (up2(0x0a, XYZW, 5, 3), NOP_LOWER),   // MADDAz
+            (up(0x0b, XYZW, 5, 4, 6), NOP_LOWER), // MADDw vf6 = ACC + vf4 * vf5.w
+        ],
+    );
+    assert_eq!(floats(vu.vf[6]), [2.0, 4.0, 6.0, 1.0]);
+}
+
+#[test]
+fn lower_reads_old_values_and_loses_write_conflicts() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1.0; 4].map(bits);
+    memory.write_qword(0, [bits(9.0); 4]);
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            // ADD vf1 = vf1 + vf1 | MOVE vf2 = vf1 (sees the old vf1).
+            (up(0x28, XYZW, 1, 1, 1), lo2(0x30, XYZW, 2, 1)),
+            // ADD vf3 = vf1 + vf1 | LQ vf3 (discarded: same destination).
+            (up(0x28, XYZW, 1, 1, 3), lo(0x00, XYZW, 3, 0, 0)),
+        ],
+    );
+    assert_eq!(floats(vu.vf[2]), [1.0; 4]);
+    assert_eq!(floats(vu.vf[3]), [4.0; 4]);
+}
+
+#[test]
+fn branches_have_a_delay_slot_and_e_runs_one_more_pair() {
+    let (mut vu, mut memory) = setup();
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, lo(0x08, 0, 2, 0, 3)), // IADDIU vi2 = vi0 + 3
+            (NOP_UPPER, lo(0x40, 0, 1, 1, (1 << 6) | 0x32)), // IADDI vi1 = vi1 + 1
+            (NOP_UPPER, lo(0x29, 0, 2, 1, (-2i32) as u32)), // IBNE vi1, vi2, back to pair 1
+            (NOP_UPPER, lo(0x40, 0, 3, 3, (1 << 6) | 0x32)), // delay slot: vi3 += 1
+        ],
+    );
+    assert_eq!((vu.vi[1], vu.vi[3]), (3, 3));
+
+    // The pair after an E bit still executes.
+    let (mut vu, mut memory) = setup();
+    for (n, (upper, lower)) in [
+        (NOP_UPPER | E_BIT, NOP_LOWER),
+        (NOP_UPPER, lo(0x08, 0, 5, 0, 7)),
+        (NOP_UPPER, lo(0x08, 0, 6, 0, 7)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        memory.write_micro_word(n * 8, lower);
+        memory.write_micro_word(n * 8 + 4, upper);
+    }
+    vu.start(Some(0));
+    vu.run(&mut memory, 100, &mut Vec::new());
+    assert_eq!((vu.vi[5], vu.vi[6], vu.running()), (7, 0, false));
+}
+
+#[test]
+fn bal_and_jr_link_and_return() {
+    let (mut vu, mut memory) = setup();
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, lo(0x21, 0, 15, 0, 4)), // BAL vi15 → pair 5
+            (NOP_UPPER, NOP_LOWER),             // delay slot
+            (NOP_UPPER, lo(0x08, 0, 4, 0, 1)),  // return lands here: vi4 = 1
+            (NOP_UPPER, lo(0x20, 0, 0, 0, 3)),  // B → pair 7 (the E-bit pair)
+            (NOP_UPPER, NOP_LOWER),             // delay slot
+            (NOP_UPPER, lo(0x24, 0, 0, 15, 0)), // pair 5: JR vi15
+            (NOP_UPPER, NOP_LOWER),             // delay slot
+        ],
+    );
+    assert_eq!((vu.vi[15], vu.vi[4]), (2, 1));
+}
+
+#[test]
+fn loads_and_stores_with_increment_and_integer_fields() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1, 2, 3, 4];
+    vu.vi[1] = 10;
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, lo2(0x35, XYZW, 1, 1)),      // SQI vf1, (vi1++)
+            (NOP_UPPER, lo2(0x34, 0b0011, 2, 1)),    // LQI.zw vf2, (vi1++) — reads qword 11
+            (NOP_UPPER, lo(0x04, 0b0100, 3, 0, 10)), // ILW.y vi3, 10(vi0)
+            (NOP_UPPER, lo(0x05, 0b0001, 3, 0, 20)), // ISW.w vi3, 20(vi0)
+            (NOP_UPPER, lo(0x01, 0b1000, 0, 1, 30)), // SQ.x vf1, 30(vi0)
+        ],
+    );
+    assert_eq!(memory.read_qword(10), [1, 2, 3, 4]);
+    assert_eq!(vu.vi[1], 12);
+    assert_eq!(vu.vf[2], [0; 4]);
+    assert_eq!(vu.vi[3], 2);
+    assert_eq!(memory.read_qword(20), [0, 0, 0, 2]);
+    assert_eq!(memory.read_qword(30), [1, 0, 0, 0]);
+}
+
+#[test]
+fn fdiv_results_and_flags() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [6.0, 0.0, -4.0, 0.0].map(bits);
+    vu.vf[2] = [3.0, 0.0, 16.0, 0.0].map(bits);
+    // DIV Q = vf1.x / vf2.x
+    let div = |fsf: u32, ftf: u32, t: u32, s: u32| lo2(0x38, (ftf << 2) | fsf, t, s);
+    run(&mut vu, &mut memory, &[(NOP_UPPER, div(0, 0, 2, 1))]);
+    assert_eq!((f32::from_bits(vu.q), vu.status & 0x30), (2.0, 0));
+    run(&mut vu, &mut memory, &[(NOP_UPPER, div(0, 1, 2, 1))]); // 6 / 0
+    assert_eq!((vu.q, vu.status & 0x30), (float::MAX, 0x20), "divide by zero");
+    run(&mut vu, &mut memory, &[(NOP_UPPER, div(1, 1, 2, 1))]); // 0 / 0
+    assert_eq!(vu.status & 0x30, 0x10, "invalid");
+    assert_eq!(vu.status & 0xc00, 0xc00, "sticky I and D");
+    // SQRT Q = sqrt(vf2.z); RSQRT Q = vf1.x / sqrt(vf2.z).
+    run(&mut vu, &mut memory, &[(NOP_UPPER, lo2(0x39, 2 << 2, 2, 0))]);
+    assert_eq!(f32::from_bits(vu.q), 4.0);
+    run(&mut vu, &mut memory, &[(NOP_UPPER, lo2(0x3a, 2 << 2, 2, 1))]);
+    assert_eq!(f32::from_bits(vu.q), 1.5);
+    run(&mut vu, &mut memory, &[(NOP_UPPER, lo2(0x39, 2 << 2, 1, 0))]); // sqrt(-4)
+    assert_eq!((f32::from_bits(vu.q), vu.status & 0x30), (2.0, 0x10));
+}
+
+#[test]
+fn mac_and_status_flags_follow_fmac_results() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1.0, -2.0, 0.0, 3.0].map(bits);
+    vu.vf[2] = [1.0, 0.0, 0.0, 0.0].map(bits);
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (up(0x2c, XYZW, 2, 1, 3), NOP_LOWER), // SUB vf3 = vf1 - vf2: (0, -2, 0, 3)
+            (NOP_UPPER, lo(0x1a, 0, 4, 5, 0)),    // FMAND vi4 = MAC & vi5
+            (NOP_UPPER, lo(0x16, 0, 6, 0, 0x7ff)), // FSAND vi6 = status & 0x7ff
+        ][..1],
+    );
+    assert_eq!(vu.mac, 0b1010 | (0b0100 << 4), "x and z zero, y negative");
+    assert_eq!(vu.status & 0xf, 0b0011, "Z and S");
+    assert_eq!(vu.status & 0xc0, 0xc0, "sticky");
+    vu.vi[5] = 0xffff;
+    run(
+        &mut vu,
+        &mut memory,
+        &[(NOP_UPPER, lo(0x1a, 0, 4, 5, 0)), (NOP_UPPER, lo(0x16, 0, 6, 0, 0x7ff))],
+    );
+    assert_eq!((vu.vi[4], vu.vi[6]), (0x4a, 0xc3));
+    // Overflow clamps with the O flag.
+    vu.vf[7] = [f32::MAX; 4].map(bits);
+    run(&mut vu, &mut memory, &[(up(0x28, X, 7, 7, 8), NOP_LOWER)]);
+    assert_eq!((vu.vf[8][0], vu.mac >> 12), (float::MAX, 0b1000));
+}
+
+#[test]
+fn clip_judgements_shift_and_fc_tests_read_them() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [2.0, -2.0, 0.5, 1.0].map(bits);
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (up2(0x1f, 0b1110, 1, 1), NOP_LOWER),   // CLIP vf1.xyz, vf1.w
+            (NOP_UPPER, lo(0x12, 0, 0, 0, 0b0001)), // FCAND vi1 = clip & +x
+            (NOP_UPPER, lo(0x1c, 0, 2, 0, 0)),      // FCGET vi2
+        ],
+    );
+    assert_eq!(vu.clip, 0b00_10_01);
+    assert_eq!((vu.vi[1], vu.vi[2]), (1, 0b1001));
+    run(&mut vu, &mut memory, &[(up2(0x1f, 0b1110, 1, 1), NOP_LOWER)]);
+    assert_eq!(vu.clip, 0b1001_001001, "previous judgement shifted up");
+}
+
+#[test]
+fn conversions_abs_min_max_and_cross_product() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1.5, -2.25, 100.0, -0.5].map(bits);
+    vu.vf[2] = [0.0, 0.0, 1.0, 0.0].map(bits); // z
+    vu.vf[3] = [1.0, 0.0, 0.0, 0.0].map(bits); // x
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (up2(0x15, XYZW, 4, 1), NOP_LOWER),     // FTOI4 vf4
+            (up2(0x10, XYZW, 5, 4), NOP_LOWER),     // ITOF0 vf5 = vf4 as integers
+            (up2(0x1d, XYZW, 6, 1), NOP_LOWER),     // ABS vf6
+            (up(0x2b, XYZW, 3, 1, 7), NOP_LOWER),   // MAX vf7 = max(vf1, vf3)
+            (up(0x1f, XYZW, 0, 1, 8), NOP_LOWER),   // MINIi vf8 = min(vf1, I=0)
+            (up2(0x2e, 0b1110, 3, 2), NOP_LOWER),   // OPMULA ACC = vf2 × vf3 terms
+            (up(0x2e, 0b1110, 2, 3, 9), NOP_LOWER), // OPMSUB vf9 = z × x = y
+        ],
+    );
+    assert_eq!(vu.vf[4], [24, (-36i32) as u32, 1600, (-8i32) as u32]);
+    assert_eq!(floats(vu.vf[5]), [24.0, -36.0, 1600.0, -8.0]);
+    assert_eq!(floats(vu.vf[6]), [1.5, 2.25, 100.0, 0.5]);
+    assert_eq!(floats(vu.vf[7]), [1.5, 0.0, 100.0, 0.0]);
+    assert_eq!(floats(vu.vf[8]), [0.0, -2.25, 0.0, -0.5]);
+    assert_eq!(floats(vu.vf[9])[..3], [0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn integer_ops_flags_random_efu_and_xgkick() {
+    let (mut vu, mut memory) = setup();
+    vu.vi[1] = 0x00f0;
+    vu.vi[2] = 0x0f0f;
+    vu.vf[1] = [3.0, 4.0, 0.0, 0.0].map(bits);
+    let out = run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, lo(0x40, 0, 2, 1, (3 << 6) | 0x34)), // IAND vi3 = vi1 & vi2
+            (NOP_UPPER, lo(0x40, 0, 2, 1, (4 << 6) | 0x35)), // IOR vi4
+            (NOP_UPPER, lo(0x40, 0, 2, 1, (5 << 6) | 0x31)), // ISUB vi5 = vi1 - vi2
+            (NOP_UPPER, lo(0x09, 0, 6, 0, 1)),               // ISUBIU vi6 = 0 - 1
+            (NOP_UPPER, lo2(0x72, 0b1110, 0, 1)),            // ELENG P = |vf1.xyz|
+            (NOP_UPPER, lo2(0x64, XYZW, 7, 0)),              // MFP vf7
+            (NOP_UPPER, lo2(0x3d, XYZW, 8, 6)),              // MFIR vf8 = vi6 sign-extended
+            (NOP_UPPER, lo2(0x40, XYZW, 9, 0)),              // RNEXT vf9
+            (NOP_UPPER, lo2(0x6c, 0, 0, 1)),                 // XGKICK vi1
+        ],
+    );
+    assert_eq!((vu.vi[3], vu.vi[4], vu.vi[5], vu.vi[6]), (0x0000, 0x0fff, 0xf1e1, 0xffff));
+    assert_eq!(floats(vu.vf[7]), [5.0; 4]);
+    assert_eq!(vu.vf[8], [u32::MAX; 4]);
+    assert_eq!(vu.vf[9][0] & 0xff80_0000, 0x3f80_0000, "random in [1, 2)");
+    assert_eq!(out, [VuOutput::Kick(0xf0)]);
+}

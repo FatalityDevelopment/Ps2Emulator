@@ -5,12 +5,14 @@
 //!   unpacks vertex data into VU data memory, uploads microprograms and
 //!   (VIF1) forwards `DIRECT` data to the GIF as PATH2.
 //!
-//! The VU micro-mode interpreter is not implemented yet: microprogram
-//! starts are reported as [`VifOutput::Microprogram`] and otherwise
-//! complete at once.
+//! - [`Vu`]: the micro-mode interpreter that runs microprograms (see
+//!   [`micro`](crate::Vu) for pair semantics and what is not modelled).
 
+mod float;
 mod memory;
+mod micro;
 mod vif;
 
 pub use memory::VuMemory;
+pub use micro::{Vu, VuOutput};
 pub use vif::{Vif, VifOutput, reg as vif_reg};
