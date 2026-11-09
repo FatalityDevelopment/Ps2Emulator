@@ -3,6 +3,7 @@
 
 pub mod bios;
 pub mod bus;
+mod cdvd_dma;
 mod counter;
 pub mod dmac;
 pub mod elf;

@@ -117,6 +117,7 @@ impl System {
                 self.run_iop(at);
                 self.run_sif_dma();
                 self.run_sio2_dma();
+                self.run_cdvd_dma();
                 self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
                 continue;
             }
