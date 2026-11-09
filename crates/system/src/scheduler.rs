@@ -14,16 +14,19 @@ pub enum Event {
     VblankStart,
     /// The GS leaves vertical blank.
     VblankEnd,
+    /// The IOP catches up with the EE.
+    IopSync,
 }
 
 impl Event {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 
     fn slot(self) -> usize {
         match self {
             Self::Timer(n) => n,
             Self::VblankStart => 4,
             Self::VblankEnd => 5,
+            Self::IopSync => 6,
         }
     }
 
@@ -31,7 +34,8 @@ impl Event {
         match slot {
             0..=3 => Self::Timer(slot),
             4 => Self::VblankStart,
-            _ => Self::VblankEnd,
+            5 => Self::VblankEnd,
+            _ => Self::IopSync,
         }
     }
 }

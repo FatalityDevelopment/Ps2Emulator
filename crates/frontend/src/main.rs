@@ -7,7 +7,7 @@ use std::{collections::VecDeque, process::ExitCode, time::Instant};
 
 use args::{Args, Command};
 use ps2_ee::{Bus, Instruction, disassemble};
-use ps2_system::{BIOS_SIZE, Bios, System};
+use ps2_system::{BIOS_SIZE, Bios, System, unhandled::UnhandledLog};
 
 fn main() -> ExitCode {
     let args = match args::parse(std::env::args().skip(1)) {
@@ -100,17 +100,8 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
         println!("{pc:08x}: {word:08x}  {}", disassemble(Instruction(word), pc));
     }
 
-    let mut unhandled: Vec<_> = system.bus.unhandled().iter().collect();
-    unhandled.sort_by_key(|(_, access)| std::cmp::Reverse(access.reads + access.writes));
-    if !unhandled.is_empty() {
-        println!("unhandled accesses ({} addresses, top 10):", unhandled.len());
-        for (addr, access) in unhandled.iter().take(10) {
-            println!(
-                "  {addr:#010x}: {} reads, {} writes (last {:#x})",
-                access.reads, access.writes, access.last_write
-            );
-        }
-    }
+    print_unhandled("EE", system.bus.unhandled());
+    print_unhandled("IOP", system.bus.iop_unhandled());
 
     let dmac = &system.bus.dmac;
     let started: Vec<_> = (0..dmac.starts.len())
@@ -123,7 +114,26 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
 
     let mips = executed as f64 / seconds.max(f64::EPSILON) / 1e6;
     println!(
-        "executed {executed} instructions in {seconds:.3}s ({mips:.1} MIPS), pc = {:#010x}",
-        system.ee.pc()
+        "executed {executed} EE instructions in {seconds:.3}s ({mips:.1} MIPS), \
+         EE pc = {:#010x}, IOP pc = {:#010x}",
+        system.ee.pc(),
+        system.iop.pc()
     );
+}
+
+fn print_unhandled(side: &str, log: &UnhandledLog) {
+    if log.is_empty() {
+        return;
+    }
+    println!(
+        "{side} unhandled accesses ({} addresses, {} more dropped, top 10):",
+        log.entries().len(),
+        log.overflow()
+    );
+    for (addr, access) in log.top(10) {
+        println!(
+            "  {addr:#010x}: {} reads, {} writes (last {:#x})",
+            access.reads, access.writes, access.last_write
+        );
+    }
 }
