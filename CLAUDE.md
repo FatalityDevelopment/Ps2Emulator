@@ -34,7 +34,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p ps2 -- bench   # throughput (MIPS)
-scripts/bench-ab.sh                   # A/B vs HEAD — use this for hot-path changes
+scripts/bench-ab.sh --icount          # deterministic A/B vs HEAD — the hot-path gate
+scripts/bench-ab.sh                   # wall-clock A/B (±15% layout noise)
 ```
 
 ## Skills
