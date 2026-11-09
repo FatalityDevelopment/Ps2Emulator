@@ -1,8 +1,7 @@
-//! EE DMAC transfer helpers shared by the channel engines: DMA tags,
-//! source-chain tag semantics (`MADR`/`TADR`/`ASR` updates) and physical
-//! memory access (main RAM, or the scratchpad when address bit 31 is set).
+//! EE DMA helpers shared by the channel implementations: DMA tags, the
+//! source-chain walk and physical/scratchpad addressing.
 
-use crate::dmac::Channel;
+use crate::{bus::RAM_SIZE, dmac::Channel, memory::Memory};
 
 /// EE `CHCR` fields.
 pub(crate) mod chcr {
@@ -34,7 +33,7 @@ pub(crate) struct EeTag {
     pub(crate) irq: bool,
     pub(crate) addr: u32,
     /// Upper 16 bits of the tag's first word, mirrored into `CHCR.TAG`.
-    pub(crate) chcr_tag: u32,
+    chcr_tag: u32,
 }
 
 impl EeTag {
@@ -121,7 +120,7 @@ fn set_asp(channel: &mut Channel, depth: usize) {
 
 /// EE DMA addresses are physical; bit 31 selects the scratchpad.
 pub(crate) fn ee_read(
-    ram: &crate::memory::Memory<{ crate::bus::RAM_SIZE }>,
+    ram: &Memory<RAM_SIZE>,
     scratchpad: &[u8; ps2_ee::SCRATCHPAD_SIZE],
     addr: u32,
 ) -> u128 {
@@ -134,7 +133,7 @@ pub(crate) fn ee_read(
 }
 
 pub(crate) fn ee_write(
-    ram: &mut crate::memory::Memory<{ crate::bus::RAM_SIZE }>,
+    ram: &mut Memory<RAM_SIZE>,
     scratchpad: &mut [u8; ps2_ee::SCRATCHPAD_SIZE],
     addr: u32,
     value: u128,
