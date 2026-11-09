@@ -227,7 +227,7 @@ impl Target<'_> {
             return;
         }
         let (buffer, mask) = (self.context.frame_buffer(), self.context.frame_mask());
-        self.memory.write_pixel(buffer, x as u32, y as u32, u32::from_le_bytes(rgba), mask);
+        self.memory.write(buffer, x as u32, y as u32, u32::from_le_bytes(rgba), mask);
     }
 
     fn point(&mut self, v: Vertex) {
