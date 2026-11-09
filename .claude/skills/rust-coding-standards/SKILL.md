@@ -59,7 +59,19 @@ reason is documented on the same line.
   the file; behaviour tests that execute instructions in `crates/<crate>/tests/`.
 - See the `emulator-testing` skill for helpers.
 
+## Performance is a requirement
+
+- Hot paths (`Ee::step`, decode, `Bus` dispatch, RAM access) must not
+  allocate, lock, use dynamic dispatch, or format strings.
+- Mark small hot helpers `#[inline]`; keep cold paths (`unimplemented`,
+  logging, exception entry) out of line with `#[cold]` where it helps.
+- Measure, don't guess: follow the `performance` skill for any hot-path change.
+
 ## Commits and PRs
+
+- **Author every commit as `Tyler <tholubeshen@gmail.com>`** — never as an AI.
+  The committer may be `Claude <noreply@anthropic.com>` where tooling needs it;
+  never `--reset-author`. Verify with `git log -1 --format='%an <%ae> / %cn <%ce>'`.
 
 - Small, focused commits with an imperative subject (`ee: implement PDIVBW`).
 - Prefix with the crate/area: `ee:`, `iop:`, `gs:`, `ci:`, `docs:`.

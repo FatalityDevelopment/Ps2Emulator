@@ -19,6 +19,7 @@ description: How to add, fix or review Emotion Engine (R5900) instructions in cr
 | `interpreter/mmi.rs` | MMI0-3, PMFHL/PMTHL, packed shifts |
 | `interpreter/cop0.rs` / `cop1.rs` | COP0 and FPU instructions |
 | `crates/ee/src/fpu.rs` | PS2 float rules (no NaN/Inf, denormals → 0, round toward zero, clamping) |
+| `crates/ee/src/disasm.rs` | disassembler — add the mnemonic here too when adding an instruction |
 
 ## Execution model
 
@@ -70,7 +71,18 @@ description: How to add, fix or review Emotion Engine (R5900) instructions in cr
    `round_toward_zero` (no flags).
 6. Add tests (see the `emulator-testing` skill): normal case + every edge
    case (overflow, division by zero, saturation, sign extension, `$zero`).
-7. `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
+7. Add the mnemonic/operand layout to `disasm.rs` with a test.
+8. `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
+9. Hot path? Run `ps2 bench` before/after (see the `performance` skill).
+
+## Debugging boot
+
+```sh
+cargo run --release -p ps2 -- bios path/to/bios.bin --steps 5000000 --trace 40
+```
+
+Prints console output (KPUTCHAR), the last 40 instructions disassembled,
+the most-hit unhandled MMIO addresses and where execution stopped.
 
 ## Known gaps (good next tasks)
 
@@ -80,4 +92,3 @@ description: How to add, fix or review Emotion Engine (R5900) instructions in cr
 - Level 2 exceptions (NMI, performance counter, debug) and the
   `MFPS`/`MTPS`/`MFBPC`... sub-encodings of COP0 regs 24/25.
 - Cycle-accurate timing (currently 1 cycle per instruction) and caches.
-- A disassembler for traces and the debugger.
