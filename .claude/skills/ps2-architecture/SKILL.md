@@ -70,9 +70,10 @@ crates/
              1 KiB NVRAM with BIOS-version layouts, RTC in emulated time.
   spu2/      ps2-spu2: SPU2 register file (reset values, ATTR/STATX), 2 MiB
              sound RAM via the TSA data port. No synthesis/DMA/IRQ yet.
-  sio2/      ps2-sio2: SIO2 command queue/FIFOs and a DualShock 2 (PCSX2
-             protocol: poll, config, mode switch, response bytes, motors).
-             Memory cards/multitap report missing. No DMA yet.
+  sio2/      ps2-sio2: SIO2 command queue/FIFOs, a DualShock 2 (poll,
+             config, mode switch, response bytes, motors) and an 8 MiB memory
+             card (PCSX2 protocol, flash AND-writes, block erase, standard
+             .ps2 images). Multitap reports missing. No DMA yet.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
@@ -100,7 +101,7 @@ per-step work.
 ## Boot roadmap (next blockers, in order)
 
 1. Device behaviour behind the register files: SPU2 DMA (IOP channels 4/7)
-   and IRQ, SIO2 DMA (11/12), a memory card, then CDVD disc
+   and IRQ, SIO2 DMA (11/12), then CDVD disc
    reading (ISO images, N-command reads, DMA channel 3). All IOP-side
    register files the BIOS touches at boot now exist.
 2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
