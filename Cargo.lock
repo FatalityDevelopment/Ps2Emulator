@@ -51,6 +51,7 @@ dependencies = [
  "ps2-ee",
  "ps2-gs",
  "ps2-iop",
+ "ps2-ipu",
  "ps2-sio2",
  "ps2-spu2",
  "ps2-vu",

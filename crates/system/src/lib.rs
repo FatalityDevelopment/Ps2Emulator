@@ -14,6 +14,7 @@ pub mod iop_bus;
 pub mod iop_dma;
 pub mod iop_intc;
 pub mod iop_timers;
+mod ipu_dma;
 pub mod mch;
 pub mod memory;
 pub mod scheduler;
