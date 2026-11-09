@@ -84,6 +84,9 @@ pub struct Sio2 {
     queue_position: usize,
     /// Bytes still expected for the current command (`None` = between commands).
     remaining: Option<usize>,
+    /// DMA block size in bytes (0 = programmed I/O, commands end at their
+    /// `SEND3` length).
+    dma_block: usize,
     fifo_in: Vec<u8>,
     fifo_out: VecDeque<u8>,
     pads: [Option<DualShock2>; 2],
@@ -112,6 +115,7 @@ impl Sio2 {
             istat: 0,
             queue_position: 0,
             remaining: None,
+            dma_block: 0,
             fifo_in: Vec::with_capacity(32),
             fifo_out: VecDeque::with_capacity(256),
             pads: [None, None],
@@ -215,8 +219,25 @@ impl Sio2 {
     fn soft_reset(&mut self) {
         self.queue_position = 0;
         self.remaining = None;
+        self.dma_block = 0;
         self.fifo_in.clear();
         self.cmd_stat = 0;
+    }
+
+    /// Starts a DMA input transfer of `block_size`-byte blocks: each command
+    /// consumes one whole block. Reset by the next `SEND3[0]` write.
+    pub fn begin_dma_block(&mut self, block_size: usize) {
+        self.dma_block = block_size;
+    }
+
+    /// Feeds one byte from DMA channel 11.
+    pub fn dma_write(&mut self, byte: u8) {
+        self.write_data(byte);
+    }
+
+    /// Takes one reply byte for DMA channel 12 (`0xff` when empty).
+    pub fn dma_read(&mut self) -> u8 {
+        self.fifo_out.pop_front().unwrap_or(0xff)
     }
 
     /// Collects command bytes; a complete command is answered at once.
@@ -226,7 +247,8 @@ impl Sio2 {
             None => {
                 let Some(&command) = self.send3.get(self.queue_position) else { return };
                 self.fifo_in.clear();
-                ((command >> 8) & 0x3ff) as usize
+                let length = ((command >> 8) & 0x3ff) as usize;
+                if length > 0 && self.dma_block > 0 { self.dma_block } else { length }
             }
         };
         if remaining == 0 {
@@ -239,10 +261,19 @@ impl Sio2 {
             self.remaining = Some(remaining - 1);
             return;
         }
-        let port = (self.send3[self.queue_position] & 1) as usize;
+        let command = self.send3[self.queue_position];
+        let port = (command & 1) as usize;
         self.remaining = None;
         self.queue_position += 1;
+        // A DMA block may carry padding beyond the command itself.
+        self.fifo_in.truncate(((command >> 8) & 0x3ff) as usize);
+        let start = self.fifo_out.len();
         self.respond(port);
+        if self.dma_block > 0 {
+            let written = self.fifo_out.len() - start;
+            let padding = (self.dma_block - written % self.dma_block) % self.dma_block;
+            self.fifo_out.extend(std::iter::repeat_n(0x00, padding));
+        }
     }
 
     /// Answers a complete command from the device it addresses.
@@ -355,6 +386,23 @@ mod tests {
         sio2.write(reg::ISTAT, 1); // acknowledge, as SIO2MAN does
         let empty_port = transfer(&mut sio2, 0, &[mode::MEMCARD, 0x11, 0x00, 0x00]);
         assert_eq!(empty_port, [0xff; 4]);
+    }
+
+    #[test]
+    fn dma_blocks_carry_one_command_each_and_pad_replies() {
+        let mut sio2 = Sio2::new();
+        sio2.connect_pad(0);
+        sio2.write(reg::SEND3, 5 << 8); // port 0, 5-byte poll
+        sio2.write(reg::SEND3 + 4, 5 << 8);
+        sio2.begin_dma_block(8);
+        let block = [mode::PAD, 0x42, 0, 0, 0, 0xee, 0xee, 0xee];
+        for &byte in block.iter().chain(&block) {
+            sio2.dma_write(byte);
+        }
+        let reply: Vec<u8> = (0..16).map(|_| sio2.dma_read()).collect();
+        let expected = [0xff, 0x41, 0x5a, 0xff, 0xff, 0, 0, 0];
+        assert_eq!(reply[..8], expected);
+        assert_eq!(reply[8..], expected, "second block, second command");
     }
 
     #[test]
