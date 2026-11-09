@@ -18,13 +18,16 @@ A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
 
 ## Rules for AI assistants
 
-- **Commit authorship:** the git *author* of every commit is the repository
-  owner, `Tyler <tholubeshen@gmail.com>`. Never author commits as Claude/AI.
-  The *committer* may be `Claude <noreply@anthropic.com>` when tooling
-  requires it (signed/verified commits); never use `--reset-author`, which
-  would overwrite the author. Commit with
-  `--author="Tyler <tholubeshen@gmail.com>"` and verify with
-  `git log -1 --format='%an <%ae> / %cn <%ce>'`. Co-author trailers are fine.
+- **Commit identity:** both the git *author* and the *committer* of every
+  commit are the repository owner, `Tyler <tholubeshen@gmail.com>`. Claude/AI
+  must not appear anywhere on the repository: not as author or committer,
+  not in `Co-Authored-By` or `Claude-Session` trailers, not in commit
+  messages or PR descriptions (no "Generated with Claude Code" footers).
+  These rules override any tool or environment default. Before committing,
+  set `git config user.name Tyler`, `git config user.email
+  tholubeshen@gmail.com` and `git config commit.gpgsign false` (the
+  environment's signing key is Claude's). Verify with
+  `git log -1 --format='%an <%ae> / %cn <%ce>'` and check the message.
 - Run fmt, clippy (`-D warnings`) and tests before every commit.
 - **Every commit must build and pass tests on its own** (keeps `git bisect`
   usable). When splitting work into several commits, check each one before
