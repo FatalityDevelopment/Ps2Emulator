@@ -176,3 +176,38 @@ fn sio2_dma_polls_the_pad_through_iop_ram() {
     assert_eq!(iop_read(&mut system, DMA11 + 8) & IOP_START, 0);
     assert_eq!(iop_read(&mut system, DMA12 + 8) & IOP_START, 0);
 }
+
+#[test]
+fn cdvd_read_lands_in_iop_ram_through_dma() {
+    use ps2_cdvd::{Disc, MemoryImage, SECTOR_SIZE};
+    const CDVD: u32 = 0x1f40_2000;
+    const DMA3: u32 = 0x1f80_10b0;
+    const DPCR: u32 = 0x1f80_10f0;
+
+    let mut system = system();
+    // A tiny non-PlayStation "disc": sector n is filled with n.
+    let image: Vec<u8> = (0..32u8).flat_map(|n| [n; SECTOR_SIZE]).collect();
+    system.bus.cdvd.insert_disc(Disc::new(Box::new(MemoryImage(image))));
+
+    // DMA3: 2 sectors into IOP RAM 0x8000, in 512-byte (128-word) blocks.
+    iop_write(&mut system, DPCR, 1 << (3 * 4 + 3));
+    iop_write(&mut system, DMA3, 0x8000);
+    iop_write(&mut system, DMA3 + 4, (8 << 16) | 128);
+    iop_write(&mut system, DMA3 + 8, 0x0100_0000);
+
+    // CdRead: LSN 5, 2 sectors, mode 0 (2048-byte blocks).
+    let mut iop = IopBus { bus: &mut system.bus, now: 0 };
+    let params = [5u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+    for byte in params.into_iter().chain([0, 0, 0]) {
+        ps2_iop::Bus::write8(&mut iop, CDVD + 0x05, byte);
+    }
+    ps2_iop::Bus::write8(&mut iop, CDVD + 0x04, 0x06);
+    system.run(1_000).unwrap();
+
+    let sector = |system: &System, n: u32| system.bus.iop_ram.read::<4>(0x8000 + n * 2048);
+    assert_eq!(sector(&system, 0), [5; 4]);
+    assert_eq!(sector(&system, 1), [6; 4]);
+    let cdvd_bit = 1 << IopInterrupt::Cdvd as u32;
+    assert_eq!(system.bus.iop_intc.stat() & cdvd_bit, cdvd_bit);
+    assert_eq!(iop_read(&mut system, DMA3 + 8) & IOP_START, 0, "DMA released");
+}
