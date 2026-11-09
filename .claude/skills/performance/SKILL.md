@@ -59,6 +59,9 @@ scripts/bench-ab.sh main 9     # vs another ref, 9 runs
 1. Run `scripts/bench-ab.sh` before committing a hot-path change.
 2. Put its output line in the commit message (`bench: HEAD 141.7 -> 149.6 MIPS`).
 3. A regression > 2% needs a justification (e.g. a correctness fix).
+   Best-of-7 still swings about ±4% on shared cloud machines: if the result
+   is within ±5%, run again with 11 runs before acting on it, and report
+   both runs (e.g. `−4.0% / +4.3%: no measurable change`).
 4. If something regresses, check inlining first:
    `nm -C --size-sort target/release/ps2 | grep SystemBus` — a hot function
    that suddenly appears as a symbol is no longer being inlined.

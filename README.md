@@ -14,8 +14,8 @@ A PlayStation 2 emulator written in Rust.
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
-| IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad |
-| IOP devices (timers, DMA, CDVD, SPU2, SIO2) | Not started |
+| IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
+| IOP devices (DMA, CDVD, SPU2, SIO2) | Not started |
 | VU, GIF/rasterizer | Not started |
 
 ## Building
