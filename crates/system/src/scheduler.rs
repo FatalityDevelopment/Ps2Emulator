@@ -18,10 +18,13 @@ pub enum Event {
     IopSync,
     /// IOP timer `n` reaches its target or overflows.
     IopTimer(usize),
+    /// The DMA transfer of SPU2 core `n` completes.
+    Spu2Dma(usize),
 }
 
 impl Event {
-    const COUNT: usize = 7 + crate::iop_timers::COUNT;
+    const SPU2_DMA: usize = 7 + crate::iop_timers::COUNT;
+    const COUNT: usize = Self::SPU2_DMA + 2;
 
     fn slot(self) -> usize {
         match self {
@@ -30,6 +33,7 @@ impl Event {
             Self::VblankEnd => 5,
             Self::IopSync => 6,
             Self::IopTimer(n) => 7 + n,
+            Self::Spu2Dma(n) => Self::SPU2_DMA + n,
         }
     }
 
@@ -39,6 +43,7 @@ impl Event {
             4 => Self::VblankStart,
             5 => Self::VblankEnd,
             6 => Self::IopSync,
+            n if n >= Self::SPU2_DMA => Self::Spu2Dma(n - Self::SPU2_DMA),
             n => Self::IopTimer(n - 7),
         }
     }
@@ -124,6 +129,13 @@ mod tests {
         assert_eq!(scheduler.pop_due(200), Some((Event::VblankEnd, 75)));
         assert_eq!(scheduler.pop_due(200), Some((Event::VblankStart, 100)));
         assert_eq!(scheduler.next_deadline(), u64::MAX);
+    }
+
+    #[test]
+    fn every_slot_round_trips() {
+        for slot in 0..Event::COUNT {
+            assert_eq!(Event::from_slot(slot).slot(), slot);
+        }
     }
 
     #[test]

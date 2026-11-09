@@ -211,3 +211,49 @@ fn cdvd_read_lands_in_iop_ram_through_dma() {
     assert_eq!(system.bus.iop_intc.stat() & cdvd_bit, cdvd_bit);
     assert_eq!(iop_read(&mut system, DMA3 + 8) & IOP_START, 0, "DMA released");
 }
+
+#[test]
+fn spu2_dma_fills_sound_ram_and_fires_irqa() {
+    const SPU2: u32 = 0x1f90_0000;
+    const CORE1: u32 = 0x400;
+    const DMA7: u32 = 0x1f80_1500;
+    const DICR2: u32 = 0x1f80_1574;
+
+    let mut system = system();
+    // 16 words (8 per block × 2 blocks of 32 bits) of a ramp at IOP RAM 0x5000.
+    for k in 0..16u32 {
+        system.bus.iop_ram.write(0x5000 + 2 * k, (0x100 + k as u16).to_le_bytes());
+    }
+    let mut iop = IopBus { bus: &mut system.bus, now: 0 };
+    let spu2_write = |iop: &mut IopBus<'_>, offset: u32, value: u16| {
+        ps2_iop::Bus::write16(iop, SPU2 + CORE1 + offset, value);
+    };
+    spu2_write(&mut iop, 0x19a, (1 << 6) | (2 << 4)); // ATTR: IRQ enable, DMA write
+    spu2_write(&mut iop, 0x19c, 0x0001); // IRQA = 0x1_0008
+    spu2_write(&mut iop, 0x19e, 0x0008);
+    spu2_write(&mut iop, 0x1a8, 0x0001); // TSA = 0x1_0000
+    spu2_write(&mut iop, 0x1aa, 0x0000);
+
+    // Channel 7: slot 0 of DPCR2/DICR2, 2 blocks of 4 words.
+    iop_write(&mut system, IOP_DPCR2, 1 << 3);
+    iop_write(&mut system, DICR2, (1 << 23) | (1 << 16));
+    iop_write(&mut system, DMA7, 0x5000);
+    iop_write(&mut system, DMA7 + 4, (2 << 16) | 4);
+    iop_write(&mut system, DMA7 + 8, 0x0100_0201);
+    system.run(1_000).unwrap();
+
+    let ram = system.bus.spu2.sound_ram();
+    assert_eq!(ram[0x1_0000..0x1_0010], (0x100..0x110).collect::<Vec<u16>>()[..]);
+    assert_eq!(iop_read(&mut system, DMA7 + 8) & IOP_START, IOP_START, "still transferring");
+    let spu2_bit = 1 << IopInterrupt::Spu2 as u32;
+    assert_eq!(system.bus.iop_intc.stat() & spu2_bit, 0, "IRQ waits for completion");
+
+    // 16 words × 24 IOP cycles × 8 EE cycles, plus a sync slice.
+    system.run(16 * 24 * 8).unwrap();
+    assert_eq!(iop_read(&mut system, DMA7 + 8) & IOP_START, 0);
+    assert_eq!(iop_read(&mut system, DMA7), 0x5020, "MADR past the data");
+    assert_ne!(iop_read(&mut system, DICR2) & (1 << 24), 0, "channel 7 flagged");
+    assert_eq!(system.bus.iop_intc.stat() & spu2_bit, spu2_bit);
+    let irqinfo = ps2_iop::Bus::read16(&mut IopBus { bus: &mut system.bus, now: 0 }, SPU2 + 0x7c2);
+    assert_eq!(irqinfo, 4 << 1, "core 1 IRQ flagged");
+}
