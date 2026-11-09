@@ -59,8 +59,6 @@ pub struct SystemBus {
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
     pub(crate) now: u64,
-    /// Set when a write may have changed INT0/INT1/CPCOND0.
-    pub(crate) lines_dirty: bool,
     mch: Mch,
     pub(crate) console: Vec<u8>,
     unhandled: UnhandledLog,
@@ -95,7 +93,6 @@ impl SystemBus {
             gs: Gs::default(),
             scheduler: Scheduler::default(),
             now: 0,
-            lines_dirty: true,
             mch: Mch::default(),
             console: Vec::new(),
             unhandled: UnhandledLog::default(),
@@ -108,6 +105,13 @@ impl SystemBus {
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
         }
+    }
+
+    /// Flags the EE input lines (INT0/INT1/CPCOND0) for re-evaluation: the
+    /// scheduler is woken and `System` syncs the lines after its events.
+    #[inline]
+    pub(crate) fn mark_lines_dirty(&mut self) {
+        self.scheduler.wake();
     }
 
     /// Takes the bytes written to the debug console since the last call.
@@ -216,7 +220,7 @@ impl SystemBus {
     }
 
     fn io_write32(&mut self, addr: u32, value: u32) {
-        self.lines_dirty = true;
+        self.mark_lines_dirty();
         let handled = match addr {
             KPUTCHAR => {
                 self.console.push(value as u8);

@@ -233,7 +233,7 @@ impl System {
         if path.ee_end || !is_chain(channel) {
             path.ee_active = false;
             self.bus.dmac.complete(EE_SIF0);
-            self.bus.lines_dirty = true;
+            self.bus.mark_lines_dirty();
             return true;
         }
         if path.fifo.len() < 4 {
@@ -275,7 +275,7 @@ impl System {
         if path.ee_end || !is_chain(channel) {
             path.ee_active = false;
             self.bus.dmac.complete(EE_SIF1);
-            self.bus.lines_dirty = true;
+            self.bus.mark_lines_dirty();
             return true;
         }
         let tte = channel.chcr & chcr::TTE != 0;

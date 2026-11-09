@@ -43,20 +43,19 @@ impl System {
     pub fn new(bios: Bios) -> Self {
         let timing = VideoTiming::NTSC;
         let mut bus = SystemBus::new(bios);
+        bus.mark_lines_dirty();
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
         bus.scheduler.schedule(Event::IopSync, IOP_SLICE);
         Self { ee: Ee::new(), iop: Iop::new(), bus, timing }
     }
 
-    /// Executes one EE instruction, first delivering any due events.
+    /// Executes one EE instruction, first delivering any due events and
+    /// pending input-line changes (both signalled through the scheduler).
     #[inline]
     pub fn step(&mut self) -> Result<(), EeError> {
         let now = self.ee.cycles();
         if now >= self.bus.scheduler.next_deadline() {
             self.run_events(now);
-        }
-        if self.bus.lines_dirty {
-            self.sync_lines();
         }
         self.bus.now = now;
         self.ee.step(&mut self.bus)
@@ -133,7 +132,7 @@ impl System {
                 }
             }
         }
-        self.bus.lines_dirty = true;
+        self.sync_lines();
     }
 
     /// Runs the IOP until it has caught up with EE cycle `now`.
@@ -149,13 +148,12 @@ impl System {
         }
     }
 
-    /// Propagates device outputs to the EE's input lines.
-    #[cold]
+    /// Propagates device outputs to the EE's input lines. Runs after every
+    /// event batch, which also covers MMIO writes (they wake the scheduler).
     fn sync_lines(&mut self) {
         let bus = &mut self.bus;
         self.ee.set_int0(bus.intc.pending());
         self.ee.set_int1(bus.dmac.int1());
         self.ee.set_cpcond0(bus.dmac.cpcond0());
-        bus.lines_dirty = false;
     }
 }
