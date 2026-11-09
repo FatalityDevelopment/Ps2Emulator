@@ -109,6 +109,10 @@ impl System {
             match event {
                 Event::Timer(n) => bus.timers.on_event(n, at, &mut bus.intc, &mut bus.scheduler),
                 Event::IopSync => unreachable!("handled above"),
+                Event::IopTimer(n) => {
+                    bus.iop_timers.on_event(n, at, &mut bus.iop_intc, &mut bus.scheduler);
+                    bus.iop_lines_dirty = true;
+                }
                 Event::VblankStart => {
                     bus.intc.raise(Interrupt::VblankStart);
                     bus.iop_intc.raise(IopInterrupt::VblankStart);
@@ -139,7 +143,8 @@ impl System {
                 self.iop.set_interrupt(self.bus.iop_intc.pending());
                 self.bus.iop_lines_dirty = false;
             }
-            self.iop.step(&mut IopBus(&mut self.bus));
+            let now = self.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
+            self.iop.step(&mut IopBus { bus: &mut self.bus, now });
         }
     }
 
