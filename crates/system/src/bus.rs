@@ -3,6 +3,7 @@
 //! Dispatch order matters for performance: main RAM is checked first since
 //! the vast majority of accesses hit it.
 
+use ps2_cdvd::{Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
 
@@ -72,6 +73,8 @@ pub struct SystemBus {
     pub iop_dma: IopDma,
     /// SIF DMA FIFOs and transfer state.
     pub sif_dma: SifDma,
+    /// CDVD drive and MechaCon (IOP side).
+    pub cdvd: Cdvd,
     /// IOP scratchpad (1 KiB at `0x1f80_0000`).
     pub iop_scratchpad: Memory<IOP_SCRATCHPAD_SIZE>,
     /// IOP cache control register (`0xfffe_0130`).
@@ -80,8 +83,10 @@ pub struct SystemBus {
 }
 
 impl SystemBus {
-    /// Creates a bus with `bios` mapped at `0x1fc0_0000`.
-    pub fn new(bios: Bios) -> Self {
+    /// Creates a bus with `bios` mapped at `0x1fc0_0000`. The MechaCon clock
+    /// starts at `rtc_start`.
+    pub fn new(bios: Bios, rtc_start: DateTime) -> Self {
+        let nvm_layout = NvmLayout::for_romver(bios.version());
         Self {
             ram: Memory::new(),
             iop_ram: Memory::new(),
@@ -101,6 +106,7 @@ impl SystemBus {
             iop_timers: IopTimers::default(),
             iop_dma: IopDma::default(),
             sif_dma: SifDma::default(),
+            cdvd: Cdvd::new(nvm_layout, rtc_start),
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
@@ -323,7 +329,7 @@ mod tests {
     fn bus() -> SystemBus {
         let mut image = vec![0; BIOS_SIZE];
         image[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        SystemBus::new(Bios::new(image).unwrap())
+        SystemBus::new(Bios::new(image).unwrap(), crate::DEFAULT_RTC)
     }
 
     #[test]

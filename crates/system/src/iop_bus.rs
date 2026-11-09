@@ -6,6 +6,7 @@
 //! The IOP runs in slices behind the EE, so time-dependent devices (timers)
 //! are evaluated at the IOP's own time, carried in [`IopBus::now`].
 
+use ps2_cdvd::{CDVD_BASE, CDVD_END};
 use ps2_iop::Bus;
 
 use crate::{
@@ -50,6 +51,7 @@ impl IopBus<'_> {
         match addr {
             BIOS_BASE..BIOS_END => self.bus.bios.read(addr - BIOS_BASE),
             SCRATCHPAD_BASE..SCRATCHPAD_END => self.bus.iop_scratchpad.read(addr - SCRATCHPAD_BASE),
+            CDVD_BASE..CDVD_END => std::array::from_fn(|k| self.cdvd_read(addr + k as u32)),
             _ => {
                 let word = self.io_read32(addr & !3).to_le_bytes();
                 let start = (addr & 3) as usize;
@@ -66,12 +68,39 @@ impl IopBus<'_> {
             }
             // The boot ROM is read-only.
             BIOS_BASE..BIOS_END => {}
+            CDVD_BASE..CDVD_END => {
+                for (k, byte) in bytes.into_iter().enumerate() {
+                    self.cdvd_write(addr + k as u32, byte);
+                }
+            }
             _ => {
                 let mut word = [0u8; 4];
                 word[..N].copy_from_slice(&bytes);
                 let value = u32::from_le_bytes(word) << ((addr & 3) * 8);
                 self.io_write32(addr & !3, value);
             }
+        }
+    }
+
+    /// CDVD registers are byte-wide and have read side effects (FIFO pops,
+    /// clear-on-read), so they are accessed one byte at a time.
+    fn cdvd_read(&mut self, addr: u32) -> u8 {
+        let bus = &mut *self.bus;
+        bus.cdvd.read((addr - CDVD_BASE) as u8).unwrap_or_else(|| {
+            bus.iop_unhandled.record(addr, None);
+            0
+        })
+    }
+
+    fn cdvd_write(&mut self, addr: u32, value: u8) {
+        let bus = &mut *self.bus;
+        match bus.cdvd.write((addr - CDVD_BASE) as u8, value, self.now) {
+            Some(true) => {
+                bus.iop_intc.raise(crate::iop_intc::IopInterrupt::Cdvd);
+                bus.iop_lines_dirty = true;
+            }
+            Some(false) => {}
+            None => bus.iop_unhandled.record(addr, Some(u32::from(value))),
         }
     }
 
@@ -171,7 +200,7 @@ mod tests {
     fn bus() -> SystemBus {
         let mut image = vec![0; BIOS_SIZE];
         image[..4].copy_from_slice(&0xcafe_f00du32.to_le_bytes());
-        SystemBus::new(Bios::new(image).unwrap())
+        SystemBus::new(Bios::new(image).unwrap(), crate::DEFAULT_RTC)
     }
 
     #[test]
@@ -187,11 +216,28 @@ mod tests {
     }
 
     #[test]
+    fn cdvd_byte_registers_keep_their_side_effects() {
+        let mut system_bus = bus();
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        // S-command 0x03/0x00: MechaCon version, read back byte by byte.
+        iop.write8(CDVD_BASE + 0x17, 0x00);
+        iop.write8(CDVD_BASE + 0x16, 0x03);
+        let version: Vec<u8> = (0..4).map(|_| iop.read8(CDVD_BASE + 0x18)).collect();
+        assert_eq!(version, [0x03, 0x06, 0x02, 0x00]);
+        assert_eq!(iop.read8(CDVD_BASE + 0x17) & 0x40, 0x40, "result FIFO drained");
+
+        // An N-command raises the IOP CDVD interrupt.
+        iop.write8(CDVD_BASE + 0x04, 0x00);
+        let cdvd_bit = 1 << crate::iop_intc::IopInterrupt::Cdvd as u32;
+        assert_eq!(system_bus.iop_intc.stat() & cdvd_bit, cdvd_bit);
+    }
+
+    #[test]
     fn records_unknown_registers_separately() {
         let mut system_bus = bus();
         let mut iop = IopBus { bus: &mut system_bus, now: 0 };
-        assert_eq!(iop.read32(0x1f40_2004), 0); // CDVD (not emulated yet)
-        iop.write16(0x1f40_2008, 7);
+        assert_eq!(iop.read32(0x1f90_0000), 0); // SPU2 (not emulated yet)
+        iop.write16(0x1f90_0008, 7);
         assert!(system_bus.unhandled().is_empty());
         assert_eq!(system_bus.iop_unhandled().entries().len(), 2);
     }

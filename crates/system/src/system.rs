@@ -1,5 +1,6 @@
 //! Top-level machine: owns every component and drives execution.
 
+use ps2_cdvd::DateTime;
 use ps2_ee::{Ee, EeError, cop0_reg};
 use ps2_gs::VideoTiming;
 use ps2_iop::Iop;
@@ -39,10 +40,19 @@ pub struct System {
 
 impl System {
     /// Powers on an NTSC console with `bios`; execution starts at the reset
-    /// vector.
+    /// vector. The MechaCon clock starts at the host's current UTC time.
     pub fn new(bios: Bios) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Self::with_rtc(bios, DateTime::from_unix(now))
+    }
+
+    /// Like [`System::new`], with an explicit MechaCon clock start time
+    /// (deterministic runs, tests).
+    pub fn with_rtc(bios: Bios, rtc_start: DateTime) -> Self {
         let timing = VideoTiming::NTSC;
-        let mut bus = SystemBus::new(bios);
+        let mut bus = SystemBus::new(bios, rtc_start);
         bus.mark_lines_dirty();
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
         bus.scheduler.schedule(Event::IopSync, IOP_SLICE);

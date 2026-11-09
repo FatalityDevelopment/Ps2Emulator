@@ -21,6 +21,11 @@ pub mod timers;
 pub mod unhandled;
 
 pub use bios::{BIOS_SIZE, Bios, BiosError};
+pub use ps2_cdvd::DateTime;
+
+/// Fixed MechaCon clock start for deterministic tests (2026-01-01 00:00:00).
+pub const DEFAULT_RTC: DateTime =
+    DateTime { year: 26, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
 pub use bus::SystemBus;
 pub use elf::{Elf, ElfError};
 pub use system::{EE_CYCLES_PER_IOP_CYCLE, System};

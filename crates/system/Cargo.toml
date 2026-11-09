@@ -11,6 +11,7 @@ repository.workspace = true
 ps2-ee = { path = "../ee" }
 ps2-gs = { path = "../gs" }
 ps2-iop = { path = "../iop" }
+ps2-cdvd = { path = "../cdvd" }
 
 [lints]
 workspace = true
