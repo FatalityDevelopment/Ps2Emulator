@@ -37,6 +37,8 @@ const IO_END: u32 = 0x1001_0000;
 const IOP_RAM_BASE: u32 = 0x1c00_0000;
 pub(crate) const BIOS_BASE: u32 = 0x1fc0_0000;
 pub(crate) const BIOS_END: u32 = 0x2000_0000;
+/// GIF FIFO (PATH3 by direct stores).
+const GIF_FIFO: u32 = 0x1000_6000;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
 
@@ -204,8 +206,18 @@ impl SystemBus {
     }
 
     /// MMIO writes are performed per 32-bit register; narrow writes are
-    /// shifted into position with zeroes elsewhere.
+    /// shifted into position with zeroes elsewhere. Quadword stores to the
+    /// GIF FIFO go straight to the GS.
     fn io_write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
+        if N == 16 && addr & !0xf == GIF_FIFO {
+            let qword = u128::from_le_bytes(bytes[..16].try_into().expect("N == 16"));
+            self.gs.write_gif(qword);
+            if self.gs.take_interrupt() {
+                self.intc.raise(crate::intc::Interrupt::Gs);
+            }
+            self.mark_lines_dirty();
+            return;
+        }
         if N >= 4 {
             for (k, chunk) in bytes.chunks_exact(4).enumerate() {
                 let value = u32::from_le_bytes(chunk.try_into().unwrap());

@@ -109,9 +109,11 @@ impl System {
         Ok(elf.entry)
     }
 
-    /// Delivers every event due at `now`.
+    /// Delivers every event due at `now`, then runs EE DMA started since
+    /// the last batch (a `CHCR` start wakes the scheduler).
     #[cold]
     fn run_events(&mut self, now: u64) {
+        self.run_gif_dma();
         while let Some((event, at)) = self.bus.scheduler.pop_due(now) {
             if event == Event::IopSync {
                 self.run_iop(at);
