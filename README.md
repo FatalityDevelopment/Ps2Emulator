@@ -20,7 +20,7 @@ A PlayStation 2 emulator written in Rust.
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
 | VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU micro-mode interpreter (no timing model) run by MSCAL; XGKICK (PATH1) and DIRECT (PATH2) |
-| IPU | Registers, FIFOs, DMA; BCLR/FDEC/SETIQ/SETVQ/SETTH, CSC and PACK colour conversion. MPEG decoding (IDEC/BDEC/VDEC) not started |
+| IPU | Registers, FIFOs, DMA; every command: MPEG-2 decoding (IDEC intra slices to RGB, BDEC macroblocks, VDEC symbols; bit-exact with PCSX2's integer IDCT), CSC/PACK colour conversion, SETIQ/SETVQ/SETTH |
 
 ## Building
 
