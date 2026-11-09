@@ -4,13 +4,16 @@
 //! Implemented: points, lines, triangles (flat and Gouraud), strips, fans
 //! and sprites into PSMCT32/PSMCT24 frame buffers, with XYOFFSET, the
 //! scissor and FBMSK, optionally textured (`PRIM.TME`; see
-//! [`crate::texture`]) with UV (`FST`) or perspective-correct STQ
-//! coordinates. Not yet: depth test, alpha blending/test, fog, dithering
-//! and other frame buffer formats (such draws are counted in
+//! `texture.rs`) with UV (`FST`) or perspective-correct STQ
+//! coordinates and interpolated depth. Each pixel then goes through
+//! `pixel.rs`: alpha and destination alpha tests, depth test,
+//! blending (`PRIM.ABE`), `FBA` and `FBMSK`. Not yet: fog, dithering,
+//! anti-aliasing and 16-bit frame buffers (such draws are counted in
 //! [`DrawState::skipped`]).
 
 use crate::{
     memory::{Buffer, LocalMemory, psm},
+    pixel::{self, Pipeline, PixelRegs},
     texture::{self, TextureState},
 };
 
@@ -59,6 +62,7 @@ mod prim {
 mod attr {
     pub(super) const IIP: u64 = 1 << 3;
     pub(super) const TME: u64 = 1 << 4;
+    pub(super) const ABE: u64 = 1 << 6;
     pub(super) const FST: u64 = 1 << 8;
     pub(super) const CTXT: u64 = 1 << 9;
 }
@@ -74,6 +78,8 @@ struct Vertex {
     s: f32,
     t: f32,
     q: f32,
+    /// Depth (24 bits from `XYZF`, 32 from `XYZ`).
+    z: u32,
 }
 
 /// Texture coordinates of a pixel, as (s, t, q).
@@ -120,6 +126,9 @@ pub struct DrawState {
     uv: u64,
     texture: TextureState,
     contexts: [Context; 2],
+    pixel: [PixelRegs; 2],
+    pabe: bool,
+    colclamp: bool,
     /// Vertices since the last kick (strips/fans keep history).
     queue: Vec<Vertex>,
     /// First vertex of a fan.
@@ -154,7 +163,12 @@ impl DrawState {
                 self.contexts[usize::from(register & 1)].scissor = value;
             }
             reg::FRAME_1 | reg::FRAME_2 => self.contexts[usize::from(register & 1)].frame = value,
-            _ => return self.texture.write(register, value, memory),
+            pixel::reg::PABE => self.pabe = value & 1 != 0,
+            pixel::reg::COLCLAMP => self.colclamp = value & 1 != 0,
+            _ => {
+                return PixelRegs::write(&mut self.pixel, register, value)
+                    || self.texture.write(register, value, memory);
+            }
         }
         true
     }
@@ -188,14 +202,15 @@ impl DrawState {
 
     /// Adds a vertex from `XYZ(F)2/3`; `kick` draws when a primitive is
     /// complete.
-    fn vertex(&mut self, value: u64, _fog: bool, kick: bool, memory: &mut LocalMemory) {
+    fn vertex(&mut self, value: u64, fog: bool, kick: bool, memory: &mut LocalMemory) {
         let (ofx, ofy) = self.context().offset();
         let x = (value & 0xffff) as i32 - ofx;
         let y = ((value >> 16) & 0xffff) as i32 - ofy;
         let c = self.rgbaq;
         let rgba = [c as u8, (c >> 8) as u8, (c >> 16) as u8, (c >> 24) as u8];
         let (s, t, q) = self.texture_coordinates();
-        let vertex = Vertex { x, y, rgba, s, t, q };
+        let z = if fog { (value >> 32) as u32 & 0x00ff_ffff } else { (value >> 32) as u32 };
+        let vertex = Vertex { x, y, rgba, s, t, q, z };
 
         let kind = (self.prim & 7) as u8;
         if kind == prim::TRIANGLE_FAN && self.fan_origin.is_none() {
@@ -243,7 +258,15 @@ impl DrawState {
         }
         let textured = self.attributes() & attr::TME != 0;
         let texture = textured.then_some((&self.texture, self.context_index()));
-        let mut target = Target { memory, context, texture };
+        let pipeline = Pipeline {
+            regs: self.pixel[self.context_index()],
+            frame: context.frame_buffer(),
+            fbmsk: context.frame_mask(),
+            blend: self.attributes() & attr::ABE != 0,
+            pabe: self.pabe,
+            clamp: self.colclamp,
+        };
+        let mut target = Target { memory, context, texture, pipeline };
         let gouraud = self.attributes() & attr::IIP != 0;
         match kind {
             prim::POINT => target.point(vertices[0]),
@@ -261,11 +284,13 @@ struct Target<'a> {
     memory: &'a mut LocalMemory,
     context: Context,
     texture: Option<(&'a TextureState, usize)>,
+    pipeline: Pipeline,
 }
 
 impl Target<'_> {
-    /// Writes one pixel: textures it if enabled, then scissor and FBMSK.
-    fn plot(&mut self, x: i32, y: i32, rgba: [u8; 4], stq: Stq) {
+    /// Writes one pixel inside the scissor: textures it if enabled, then
+    /// runs the pixel pipeline (tests, blending, masks).
+    fn plot(&mut self, x: i32, y: i32, rgba: [u8; 4], stq: Stq, z: u32) {
         let (x0, x1, y0, y1) = self.context.scissor();
         if x < x0 || x > x1 || y < y0 || y > y1 || x < 0 || y < 0 {
             return;
@@ -280,12 +305,11 @@ impl Target<'_> {
             }
             None => rgba,
         };
-        let (buffer, mask) = (self.context.frame_buffer(), self.context.frame_mask());
-        self.memory.write_pixel(buffer, x as u32, y as u32, u32::from_le_bytes(rgba), mask);
+        self.pipeline.write(self.memory, x as u32, y as u32, rgba, z);
     }
 
     fn point(&mut self, v: Vertex) {
-        self.plot(round(v.x), round(v.y), v.rgba, (v.s, v.t, v.q));
+        self.plot(round(v.x), round(v.y), v.rgba, (v.s, v.t, v.q), v.z);
     }
 
     /// Sprites cover `[x0, x1) × [y0, y1)` in pixel centres, flat colour
@@ -302,7 +326,7 @@ impl Target<'_> {
             for x in ceil(x0)..ceil(x1) {
                 let tx = along(x * 16, a.x, b.x);
                 let stq = (a.s + (b.s - a.s) * tx, a.t + (b.t - a.t) * ty, a.q + (b.q - a.q) * tx);
-                self.plot(x, y, b.rgba, stq);
+                self.plot(x, y, b.rgba, stq, b.z);
             }
         }
     }
@@ -318,7 +342,8 @@ impl Target<'_> {
             let rgba = if gouraud { lerp(a.rgba, b.rgba, t) } else { b.rgba };
             let mix = |p: f32, q: f32| p + (q - p) * t;
             let stq = (mix(a.s, b.s), mix(a.t, b.t), mix(a.q, b.q));
-            self.plot(round(x as i32), round(y as i32), rgba, stq);
+            let z = (f64::from(a.z) + (f64::from(b.z) - f64::from(a.z)) * f64::from(t)) as u32;
+            self.plot(round(x as i32), round(y as i32), rgba, stq, z);
         }
     }
 
@@ -360,7 +385,11 @@ impl Target<'_> {
                 } else {
                     c.rgba
                 };
-                self.plot(x, y, rgba, stq);
+                let z = (w0 as f64 * f64::from(a.z)
+                    + w1 as f64 * f64::from(b.z)
+                    + w2 as f64 * f64::from(c.z))
+                    / area as f64;
+                self.plot(x, y, rgba, stq, z as u32);
             }
         }
     }
@@ -574,6 +603,33 @@ mod tests {
         state.write(reg::RGBAQ, 0x1234, &mut memory);
         state.write(reg::XYZ2, xyz(3, 3), &mut memory);
         assert_eq!(pixel(&memory, 3, 3), 0x1234);
+    }
+
+    #[test]
+    fn depth_test_keeps_the_nearer_sprite_and_blending_mixes() {
+        let (mut state, mut memory) = state();
+        // Z32 buffer at page 100; ZTE with GEQUAL (larger Z is nearer).
+        state.write(pixel::reg::ZBUF_1, 100, &mut memory);
+        state.write(pixel::reg::TEST_1, (1 << 16) | (2 << 17), &mut memory);
+        state.write(reg::PRIM, u64::from(prim::SPRITE), &mut memory);
+        let sprite = |state: &mut DrawState, memory: &mut LocalMemory, z: u64, colour: u64| {
+            state.write(reg::RGBAQ, colour, memory);
+            state.write(reg::XYZ2, xyz(0, 0) | (z << 32), memory);
+            state.write(reg::XYZ2, xyz(4, 4) | (z << 32), memory);
+        };
+        sprite(&mut state, &mut memory, 500, 0x11);
+        sprite(&mut state, &mut memory, 100, 0x22);
+        assert_eq!(pixel(&memory, 1, 1), 0x11, "farther sprite hidden");
+        sprite(&mut state, &mut memory, 900, 0x8000_0033);
+        assert_eq!(pixel(&memory, 1, 1), 0x8000_0033);
+
+        // Source-over blend at alpha 0x40 onto red 0x33: (0xff - 0x33) / 2 + 0x33.
+        state.write(pixel::reg::TEST_1, 0, &mut memory);
+        state.write(pixel::reg::COLCLAMP, 1, &mut memory);
+        state.write(pixel::reg::ALPHA_1, 0b01_00_01_00, &mut memory);
+        state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::ABE, &mut memory);
+        sprite(&mut state, &mut memory, 0, 0x4000_00ff);
+        assert_eq!(pixel(&memory, 1, 1) & 0xff, 0x99);
     }
 
     #[test]
