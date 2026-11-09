@@ -16,7 +16,7 @@ A PlayStation 2 emulator written in Rust.
 | TLB translation | Registers/instructions only; fixed mapping used |
 | IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
 | IOP DMA | Register file, DICR/DICR2 interrupts; SIF channels transfer |
-| CDVD | Empty drive; MechaCon S-commands (version, RTC, NVRAM, config); no disc images yet |
+| CDVD | ISO disc images (PS2 CD/DVD detection, sector reads via DMA, DVD TOC); MechaCon S-commands |
 | SPU2 | Register file, sound RAM data port; no audio output/DMA yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
 | VU, GIF/rasterizer | Not started |
@@ -35,6 +35,7 @@ cargo test --workspace
 ```sh
 ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
          [--memcard card.ps2]                    # slot 1 card; created if missing, saved on exit
+         [--disc game.iso]                       # insert an ISO disc image
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 ```

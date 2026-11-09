@@ -65,9 +65,12 @@ crates/
   gs/        ps2-gs: GS privileged registers, vsync/field, `VideoTiming`.
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
-  cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers, N-commands
-             (empty drive), S-commands (version, RTC, NVRAM, config, IDs),
-             1 KiB NVRAM with BIOS-version layouts, RTC in emulated time.
+  cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
+             (seek/stop/pause/standby, CD and DVD reads, GetToc) over
+             `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF);
+             S-commands (version, RTC, NVRAM, config, IDs); 1 KiB NVRAM;
+             RTC in emulated time. Reads run as jobs pumped by
+             `system/src/cdvd_dma.rs` (IOP DMA channel 3).
   spu2/      ps2-spu2: SPU2 register file (reset values, ATTR/STATX), 2 MiB
              sound RAM via the TSA data port. No synthesis/DMA/IRQ yet.
   sio2/      ps2-sio2: SIO2 command queue/FIFOs, a DualShock 2 (poll,
@@ -101,10 +104,9 @@ per-step work.
 
 ## Boot roadmap (next blockers, in order)
 
-1. Device behaviour behind the register files: SPU2 DMA (IOP channels 4/7)
-   and IRQ, then CDVD disc
-   reading (ISO images, N-command reads, DMA channel 3). All IOP-side
-   register files the BIOS touches at boot now exist.
+1. SPU2 DMA (IOP channels 4/7) and IRQ; dual-layer DVDs and CD audio/TOC;
+   CDVD read timing (reads currently complete within one IOP sync).
+   All IOP-side register files the BIOS touches at boot now exist.
 2. DMAC transfers: GIF (PATH3), SPR, VIF, IPU. SIF0/SIF1 are done
    (`sif_dma.rs`).
 3. GIF + GS rasterizer, VIF/VU1, then CDVD, SPU2, pads/memcards.
