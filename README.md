@@ -16,7 +16,7 @@ A PlayStation 2 emulator written in Rust.
 | TLB translation | Registers/instructions only; fixed mapping used |
 | IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
 | IOP DMA | Register file, DICR/DICR2 interrupts; CDVD, SPU2, SIF and SIO2 channels transfer |
-| CDVD | ISO disc images (PS2 CD/DVD detection, sector reads via DMA, DVD TOC); MechaCon S-commands |
+| CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
 | VU, GIF/rasterizer | Not started |
