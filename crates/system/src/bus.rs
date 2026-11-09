@@ -3,8 +3,11 @@
 //! Dispatch order matters for performance: main RAM is checked first since
 //! the vast majority of accesses hit it.
 
+use ps2_cdvd::{Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
+use ps2_sio2::Sio2;
+use ps2_spu2::Spu2;
 
 use crate::{
     bios::{BIOS_SIZE, Bios},
@@ -59,8 +62,6 @@ pub struct SystemBus {
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
     pub(crate) now: u64,
-    /// Set when a write may have changed INT0/INT1/CPCOND0.
-    pub(crate) lines_dirty: bool,
     mch: Mch,
     pub(crate) console: Vec<u8>,
     unhandled: UnhandledLog,
@@ -74,6 +75,12 @@ pub struct SystemBus {
     pub iop_dma: IopDma,
     /// SIF DMA FIFOs and transfer state.
     pub sif_dma: SifDma,
+    /// CDVD drive and MechaCon (IOP side).
+    pub cdvd: Cdvd,
+    /// SPU2 sound processor (IOP side).
+    pub spu2: Spu2,
+    /// SIO2 controller/memory card interface (IOP side).
+    pub sio2: Sio2,
     /// IOP scratchpad (1 KiB at `0x1f80_0000`).
     pub iop_scratchpad: Memory<IOP_SCRATCHPAD_SIZE>,
     /// IOP cache control register (`0xfffe_0130`).
@@ -82,8 +89,10 @@ pub struct SystemBus {
 }
 
 impl SystemBus {
-    /// Creates a bus with `bios` mapped at `0x1fc0_0000`.
-    pub fn new(bios: Bios) -> Self {
+    /// Creates a bus with `bios` mapped at `0x1fc0_0000`. The MechaCon clock
+    /// starts at `rtc_start`.
+    pub fn new(bios: Bios, rtc_start: DateTime) -> Self {
+        let nvm_layout = NvmLayout::for_romver(bios.version());
         Self {
             ram: Memory::new(),
             iop_ram: Memory::new(),
@@ -95,7 +104,6 @@ impl SystemBus {
             gs: Gs::default(),
             scheduler: Scheduler::default(),
             now: 0,
-            lines_dirty: true,
             mch: Mch::default(),
             console: Vec::new(),
             unhandled: UnhandledLog::default(),
@@ -104,10 +112,20 @@ impl SystemBus {
             iop_timers: IopTimers::default(),
             iop_dma: IopDma::default(),
             sif_dma: SifDma::default(),
+            cdvd: Cdvd::new(nvm_layout, rtc_start),
+            spu2: Spu2::new(),
+            sio2: Sio2::new(),
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
         }
+    }
+
+    /// Flags the EE input lines (INT0/INT1/CPCOND0) for re-evaluation: the
+    /// scheduler is woken and `System` syncs the lines after its events.
+    #[inline]
+    pub(crate) fn mark_lines_dirty(&mut self) {
+        self.scheduler.wake();
     }
 
     /// Takes the bytes written to the debug console since the last call.
@@ -216,7 +234,7 @@ impl SystemBus {
     }
 
     fn io_write32(&mut self, addr: u32, value: u32) {
-        self.lines_dirty = true;
+        self.mark_lines_dirty();
         let handled = match addr {
             KPUTCHAR => {
                 self.console.push(value as u8);
@@ -319,7 +337,7 @@ mod tests {
     fn bus() -> SystemBus {
         let mut image = vec![0; BIOS_SIZE];
         image[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        SystemBus::new(Bios::new(image).unwrap())
+        SystemBus::new(Bios::new(image).unwrap(), crate::DEFAULT_RTC)
     }
 
     #[test]

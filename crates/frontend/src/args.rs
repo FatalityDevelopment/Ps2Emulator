@@ -4,13 +4,14 @@ use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "\
 usage:
-  ps2 bios  <bios.bin> [--steps N] [--trace N]
-  ps2 elf   <program.elf> [--bios <bios.bin>] [--steps N] [--trace N]
+  ps2 bios  <bios.bin> [--steps N] [--trace N] [--memcard <card.ps2>]
+  ps2 elf   <program.elf> [--bios <bios.bin>] [--steps N] [--trace N] [--memcard <card.ps2>]
   ps2 bench [--steps N]
 
 options:
-  --steps N   instructions to execute (default: bios/elf 100000000, bench 200000000)
-  --trace N   print the last N executed instructions when execution stops";
+  --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000)
+  --trace N          print the last N executed instructions when execution stops
+  --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -24,13 +25,14 @@ pub(crate) struct Args {
     pub(crate) command: Command,
     pub(crate) steps: u64,
     pub(crate) trace: usize,
+    pub(crate) memcard: Option<PathBuf>,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = args.into_iter();
     let name = args.next().ok_or("missing command")?;
     let mut positional = Vec::new();
-    let (mut steps, mut trace, mut bios) = (None, 0, None);
+    let (mut steps, mut trace, mut bios, mut memcard) = (None, 0, None, None);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -38,6 +40,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--steps" => steps = Some(number(&value("--steps")?)?),
             "--trace" => trace = number(&value("--trace")?)? as usize,
             "--bios" => bios = Some(PathBuf::from(value("--bios")?)),
+            "--memcard" => memcard = Some(PathBuf::from(value("--memcard")?)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -50,7 +53,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         "bench" => (Command::Bench, 200_000_000),
         other => return Err(format!("unknown command `{other}`")),
     };
-    Ok(Args { command, steps: steps.unwrap_or(default_steps), trace })
+    Ok(Args { command, steps: steps.unwrap_or(default_steps), trace, memcard })
 }
 
 fn number(text: &str) -> Result<u64, String> {
@@ -74,9 +77,12 @@ mod tests {
                 command: Command::Elf { path: "game.elf".into(), bios: Some("b.bin".into()) },
                 steps: 1000,
                 trace: 5,
+                memcard: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
+        let args = parse_str("bios b.bin --memcard card.ps2").unwrap();
+        assert_eq!(args.memcard, Some("card.ps2".into()));
     }
 
     #[test]

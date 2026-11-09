@@ -79,12 +79,25 @@ impl Scheduler {
         self.next
     }
 
+    /// Makes the next deadline check succeed immediately, so the owner
+    /// runs its event handling (e.g. to propagate a changed signal) without
+    /// adding a separate per-step check.
+    #[inline]
+    pub fn wake(&mut self) {
+        self.next = 0;
+    }
+
     /// Removes and returns the earliest event due at or before `now`.
     pub fn pop_due(&mut self, now: u64) -> Option<(Event, u64)> {
         if self.next > now {
             return None;
         }
         let (slot, &at) = self.deadlines.iter().enumerate().min_by_key(|&(_, at)| *at)?;
+        if at > now {
+            // Woken early: nothing is actually due yet.
+            self.next = at;
+            return None;
+        }
         self.deadlines[slot] = u64::MAX;
         self.recompute();
         Some((Event::from_slot(slot), at))
@@ -111,6 +124,16 @@ mod tests {
         assert_eq!(scheduler.pop_due(200), Some((Event::VblankEnd, 75)));
         assert_eq!(scheduler.pop_due(200), Some((Event::VblankStart, 100)));
         assert_eq!(scheduler.next_deadline(), u64::MAX);
+    }
+
+    #[test]
+    fn wake_forces_a_check_without_popping_future_events() {
+        let mut scheduler = Scheduler::default();
+        scheduler.schedule(Event::VblankStart, 100);
+        scheduler.wake();
+        assert_eq!(scheduler.next_deadline(), 0);
+        assert_eq!(scheduler.pop_due(10), None);
+        assert_eq!(scheduler.next_deadline(), 100);
     }
 
     #[test]

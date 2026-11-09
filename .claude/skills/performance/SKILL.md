@@ -78,16 +78,30 @@ scripts/bench-ab.sh main 9         # wall clock vs another ref
 | Scheduler, timers, vblank, DMAC/SIF/GS + bus fast/slow split | — | A/B 141.7 → 149.6 |
 | IOP alongside (1 IOP instr per 8 EE) | — | A/B 142.8 → 133.9 (more work) |
 | IOP DMA + SIF DMA | 100.81 → 100.56 | layout noise only |
+| Infallible dispatch groups return `()` (inlines `special`) | 100.49 → 94.13 | |
+| COP0 deadline: derived COUNT, one compare per step; lean step | 94.13 → 83.55 | |
+| EE input-line sync folded into the scheduler deadline | 83.55 → 81.54 | |
 
 `bench` counts EE instructions only; the IOP runs an idle loop beside them,
 so IOP costs show up per EE instruction.
 
-**Current target:** ~100 host instructions per EE instruction (IOP share
-included) is high for an interpreter; well-tuned ones manage 20–40. The
-per-instruction floor is fetch + decode + step bookkeeping; the next real
-win is a decoded-instruction cache (see roadmap).
+**Current state:** ~81.5 host instructions per EE instruction (IOP share
+included). Remaining per-instruction cost (callgrind, Nov 2026):
+step bookkeeping (cycle/pc/next_pc/delay slot) ~15, two-level decode
+dispatch ~17, virtual address translation for fetch+data ~10, bus ~3.5,
+IOP ~6.5. These are structural: the next real win is a decoded-block
+cache that skips per-instruction fetch, translation and decode (see
+roadmap), not further micro-tuning.
 
-Lessons:
+Rules learned from this round:
+- Hot paths must not return `Result` when they cannot fail: it blocked
+  inlining of `special` (33 host instructions per call before).
+- Never evaluate rarely-changing conditions per instruction; precompute a
+  deadline and invalidate it on writes (`Cop0::next_event`).
+- One deadline compare per step is the budget for "is anything due";
+  new signals piggyback on it (`Scheduler::wake`).
+
+Earlier lessons:
 - Device outputs are synced through dirty flags, never per step (the IOP
   interrupt line per-step sync cost ~6%).
 - `IOP_SLICE` 128 → 256 EE cycles halved scheduling overhead.
