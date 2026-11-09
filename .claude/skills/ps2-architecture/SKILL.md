@@ -38,13 +38,21 @@ yet consulted.
 
 ```
 crates/
-  ee/      ps2-ee: R5900 core (interpreter, COP0, FPU, scratchpad). Talks to the
-           rest of the system only through the `Bus` trait (physical addresses).
+  ee/        ps2-ee: R5900 core (interpreter, COP0, FPU, scratchpad, disassembler).
+             Talks to the rest of the system only through the `Bus` trait.
+  system/    ps2-system: `System` (owns every component), `SystemBus` (EE
+             physical memory map), `Memory<SIZE>`, BIOS/ROMDIR, INTC, MCH
+             (RDRAM init handshake), ELF loader.
+  frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
 ```
 
-Planned crates follow the same pattern (one crate per chip, no cross-crate
-globals): `iop`, `gs`, `vu`, `dmac`, and a `system` crate that owns the bus,
-scheduler and wires components together, plus a frontend binary.
+New chips get their own crate (`iop`, `gs`, `vu`, `dmac`, ...) with no
+cross-crate globals; `ps2-system` wires them together. Unknown MMIO is not an
+error: `SystemBus` returns 0, records it, and `ps2` prints the top offenders,
+which is the to-do list for boot progress.
+
+Signals between components are polled in `System::step` (e.g. INTC → EE
+INT0). When a scheduler is introduced it lives in `ps2-system`.
 
 ## Design rules
 

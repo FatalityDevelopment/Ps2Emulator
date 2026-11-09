@@ -6,7 +6,9 @@ A PlayStation 2 emulator written in Rust.
 
 | Component | State |
 |---|---|
-| EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad |
+| EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
+| System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
+| Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
 | VU0 macro mode (COP2) | Not started |
 | TLB translation | Registers/instructions only; fixed mapping used |
 | IOP, GS, VU, DMAC, SPU2, CDVD | Not started |
@@ -20,10 +22,22 @@ cargo build --release
 cargo test --workspace
 ```
 
+## Usage
+
+```sh
+ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
+ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
+ps2 bench [--steps N]                            # interpreter throughput (MIPS)
+```
+
+(`cargo run --release -p ps2 -- <args>` during development.)
+
 ## Layout
 
 ```
-crates/ee   ps2-ee — Emotion Engine core (reference interpreter)
+crates/ee        ps2-ee — Emotion Engine core (reference interpreter)
+crates/system    ps2-system — memory map, BIOS, devices, component wiring
+crates/frontend  ps2 — command-line frontend
 .claude/    AI assistant skills describing architecture and conventions
 ```
 
