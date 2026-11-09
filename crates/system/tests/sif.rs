@@ -147,3 +147,32 @@ fn restarted_iop_channel_begins_a_fresh_transfer() {
     assert_eq!(u32::from_le_bytes(system.bus.iop_ram.read(0x4000)), 7);
     assert_eq!(iop_read(&mut system, IOP_SIF1 + 0x8) & IOP_START, 0);
 }
+
+#[test]
+fn sio2_dma_polls_the_pad_through_iop_ram() {
+    const SIO2: u32 = 0x1f80_8200;
+    const DMA11: u32 = 0x1f80_1540;
+    const DMA12: u32 = 0x1f80_1550;
+    let mut system = system();
+    system.bus.sio2.pad_mut(0).unwrap().input.set(ps2_sio2::Button::Start, true);
+
+    // One 5-byte poll in an 8-byte (2-word) block at IOP RAM 0x3000.
+    let command = [0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    for (k, &byte) in command.iter().enumerate() {
+        system.bus.iop_ram.write(0x3000 + k as u32, [byte]);
+    }
+    iop_write(&mut system, SIO2, 5 << 8); // SEND3[0]: port 0, 5 bytes
+    // Enable channels 11 and 12 in DPCR2 (slots 4 and 5).
+    iop_write(&mut system, IOP_DPCR2, (1 << (4 * 4 + 3)) | (1 << (5 * 4 + 3)));
+    for (base, madr, chcr) in [(DMA12, 0x3100, 0x4100_0200), (DMA11, 0x3000, 0x0100_0201)] {
+        iop_write(&mut system, base, madr);
+        iop_write(&mut system, base + 4, (1 << 16) | 2); // 1 block of 2 words
+        iop_write(&mut system, base + 8, chcr);
+    }
+    system.run(1_000).unwrap();
+
+    let reply: Vec<u8> = (0..8).map(|k| system.bus.iop_ram.read::<1>(0x3100 + k)[0]).collect();
+    assert_eq!(reply[..5], [0xff, 0x41, 0x5a, !(1 << 3), 0xff], "Start pressed (active low)");
+    assert_eq!(iop_read(&mut system, DMA11 + 8) & IOP_START, 0);
+    assert_eq!(iop_read(&mut system, DMA12 + 8) & IOP_START, 0);
+}
