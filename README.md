@@ -19,7 +19,7 @@ A PlayStation 2 emulator written in Rust.
 | CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU memories; PATH2. VU micro-mode execution not started |
+| VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU micro-mode interpreter (no timing model) run by MSCAL; XGKICK (PATH1) and DIRECT (PATH2) |
 
 ## Building
 
@@ -53,7 +53,7 @@ crates/iop       ps2-iop — I/O processor (R3000A) core
 crates/cdvd      ps2-cdvd — CDVD drive and MechaCon
 crates/spu2      ps2-spu2 — SPU2 sound processor
 crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
-crates/vu        ps2-vu — VU memories and the VIF
+crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
 .claude/    AI assistant skills describing architecture and conventions

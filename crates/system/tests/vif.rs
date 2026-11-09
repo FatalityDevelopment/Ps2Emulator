@@ -181,3 +181,56 @@ fn mskpath3_holds_gif_dma_back() {
     system.run(10).unwrap();
     assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
 }
+
+/// Upper NOP / lower NOP / E bit.
+const VU_NOP_UPPER: u32 = 0x0000_02ff;
+const VU_NOP_LOWER: u32 = 0x8000_033c;
+const VU_E_BIT: u32 = 1 << 30;
+
+#[test]
+fn vu1_microprogram_transforms_a_vertex_and_xgkicks_it() {
+    let mut system = system();
+    let xyzw = 0xf << 21;
+    // LQ vf1, 10(vi0); FTOI4 vf2, vf1; SQ.xy vf2, 6(vi0); XGKICK vi0 (E).
+    let lq = xyzw | (1 << 16) | 10;
+    let ftoi4 = xyzw | (2 << 16) | (1 << 11) | (5 << 6) | 0x3c | 1;
+    let sq_xy = (0x01 << 25) | (0xc << 21) | (2 << 11) | 6;
+    let xgkick = (0x40 << 25) | (27 << 6) | 0x3c;
+    let program = [
+        (VU_NOP_UPPER, lq),
+        (ftoi4, VU_NOP_LOWER),
+        (VU_NOP_UPPER, sq_xy),
+        (VU_NOP_UPPER | VU_E_BIT, xgkick),
+        (VU_NOP_UPPER, VU_NOP_LOWER),
+    ];
+    // The packet's first vertex is patched by the program; (4, 4) would
+    // draw elsewhere if the transform did not happen.
+    let mut packet = sprite_packet(0xff); // red
+    packet[6] = (4 * 16) | ((4 * 16) << 32);
+
+    let mut stream = vec![(0x4a << 24) | ((program.len() as u32) << 16)]; // MPG at 0
+    for (upper, lower) in program {
+        stream.extend([lower, upper]);
+    }
+    stream.push(STCYCL_1_1);
+    stream.push(unpack_v4_32(packet.len() as u32, 0));
+    for q in &packet {
+        stream.extend((0..4).map(|k| (q >> (32 * k)) as u32));
+    }
+    stream.push(unpack_v4_32(1, 10));
+    stream.extend([8.0f32, 8.0, 0.0, 0.0].map(f32::to_bits));
+    stream.push(0x14 << 24); // MSCAL 0
+    while stream.len() % 4 != 0 {
+        stream.push(NOP);
+    }
+    let qwords: Vec<u128> = stream.chunks(4).map(|c| qword(c.try_into().unwrap())).collect();
+    store(&mut system, 0x60000, &qwords);
+    system.bus.write32(VIF1_MADR, 0x60000);
+    system.bus.write32(VIF1_QWC, qwords.len() as u32);
+    system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
+    system.run(10).unwrap();
+
+    assert!(!system.bus.vu_core[1].running());
+    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff], "drawn from the transformed vertex");
+    assert_eq!(pixel(&system, 5, 5), [0, 0, 0, 0xff]);
+}
