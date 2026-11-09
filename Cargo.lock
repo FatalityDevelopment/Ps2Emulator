@@ -47,3 +47,7 @@ dependencies = [
  "ps2-sio2",
  "ps2-spu2",
 ]
+
+[[package]]
+name = "ps2-vu"
+version = "0.1.0"
