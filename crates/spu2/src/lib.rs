@@ -5,9 +5,12 @@
 //! and shared registers (volumes, SPDIF) at `0x760..0x800`.
 //!
 //! Modelled so far: the register file with hardware reset values, `ATTR`
-//! side effects on `STATX`, and manual transfers through the data port
-//! (`TSA` + `0x1ac`). Voice synthesis, reverb, sound DMA and the SPU2
-//! interrupt are not implemented yet.
+//! side effects on `STATX`, transfers through the data port (`TSA` +
+//! `0x1ac`), DMA blocks (IOP channel 4 feeds core 0, channel 7 core 1;
+//! driven by `ps2-system`), auto-DMA (`ADMAS`) into the core's input
+//! buffer, and the SPU2 interrupt raised when a transfer passes `IRQA`.
+//! Voice synthesis and reverb are not implemented yet, so voices and the
+//! input buffer never trigger `IRQA`.
 
 /// Base physical address of the SPU2 registers (IOP side).
 pub const SPU2_BASE: u32 = 0x1f90_0000;
@@ -16,6 +19,13 @@ pub const SPU2_END: u32 = 0x1f90_0800;
 
 /// Sound RAM size in 16-bit words (2 MiB).
 pub const SOUND_RAM_WORDS: usize = 1 << 20;
+/// IOP cycles per output sample (36.864 MHz / 48 kHz).
+pub const IOP_CYCLES_PER_SAMPLE: u64 = 768;
+/// IOP cycles a plain DMA spends per 16-bit word (PCSX2's measured rate).
+pub const DMA_CYCLES_PER_WORD: u64 = 24;
+
+/// Sound RAM addresses are 20-bit word addresses.
+const ADDRESS_MASK: u32 = SOUND_RAM_WORDS as u32 - 1;
 
 /// Per-core register offsets (core 1 adds `CORE1`).
 mod reg {
@@ -28,25 +38,55 @@ mod reg {
     pub(crate) const IRQA: u16 = 0x19c;
     pub(crate) const TSA: u16 = 0x1a8;
     pub(crate) const DATA: u16 = 0x1ac;
+    pub(crate) const ADMAS: u16 = 0x1b0;
     pub(crate) const STATX: u16 = 0x344;
     pub(crate) const CORE1: u16 = 0x400;
     /// Start of the shared (non-core) registers.
     pub(crate) const SHARED: u16 = 0x760;
+    /// SPDIF `IRQINFO`: bit `2 + core` is set while that core's IRQ is
+    /// flagged.
+    pub(crate) const IRQINFO: u16 = 0x7c2;
 }
 
-/// `ATTR` DMA mode field (bits 4–5).
-const ATTR_DMA_MODE: u16 = 0b11 << 4;
-/// `STATX` bits.
-const STATX_DMA_BUSY: u16 = 1 << 7;
-const STATX_DMA_READY: u16 = 1 << 10;
+/// `ATTR` bits.
+mod attr {
+    /// DMA mode field (bits 4–5): 0 = none, 1 = manual, 2 = DMA write,
+    /// 3 = DMA read.
+    pub(crate) const DMA_MODE: u16 = 0b11 << 4;
+    /// `IRQA` interrupt enable.
+    pub(crate) const IRQ_ENABLE: u16 = 1 << 6;
+}
+
+/// `STATX` bits, as PCSX2 drives them: `DMA_READY` is set while a DMA
+/// mode is selected and the core can take a transfer, `DMA_BUSY` while a
+/// transfer runs.
+mod statx {
+    pub(crate) const DMA_READY: u16 = 1 << 7;
+    pub(crate) const DMA_BUSY: u16 = 1 << 10;
+}
+
+/// Auto-DMA input buffer of core 0 (core 1 at `+ 0x400`): left channel
+/// at `+0x000`, right at `+0x200`, each two halves of `0x100` words that
+/// are filled alternately.
+const ADMA_BUFFER: u32 = 0x2000;
+/// Words per auto-DMA block: `0x100` left samples, then `0x100` right.
+const ADMA_BLOCK: usize = 0x200;
 
 /// The SPU2.
 #[derive(Debug, Clone)]
 pub struct Spu2 {
     regs: Box<[u16; 0x400]>,
     sound_ram: Box<[u16]>,
-    /// Current transfer address per core (words), advanced by the data port.
-    transfer_address: [u32; 2],
+    /// Per core: a DMA transfer is in flight.
+    dma_busy: [bool; 2],
+    /// Per core: a DMA passed this core's `IRQA`; the IRQ fires when the
+    /// transfer completes (PCSX2 found hardware fires DMA IRQs late).
+    dma_irq: [bool; 2],
+    /// Per core: which half of the input buffer the next auto-DMA block
+    /// fills.
+    adma_half: [u32; 2],
+    /// The SPU2 interrupt line rose since the last `take_interrupt`.
+    interrupt: bool,
 }
 
 impl Default for Spu2 {
@@ -61,10 +101,13 @@ impl Spu2 {
         let mut spu2 = Self {
             regs: Box::new([0; 0x400]),
             sound_ram: vec![0; SOUND_RAM_WORDS].into_boxed_slice(),
-            transfer_address: [0; 2],
+            dma_busy: [false; 2],
+            dma_irq: [false; 2],
+            adma_half: [0; 2],
+            interrupt: false,
         };
-        for core in 0..2u16 {
-            let base = core * reg::CORE1;
+        for core in 0..2 {
+            let base = core_base(core);
             for mix in [reg::VMIXL, reg::VMIXEL, reg::VMIXR, reg::VMIXER] {
                 spu2.set(base + mix, 0x00ff);
                 spu2.set(base + mix + 2, 0xffff);
@@ -79,8 +122,8 @@ impl Spu2 {
     pub fn read(&mut self, offset: u16) -> u16 {
         let (core, local) = split(offset);
         if local == reg::DATA && offset < reg::SHARED {
-            let address = self.next_transfer_address(core);
-            return self.sound_ram[address];
+            let address = self.advance_tsa(core, 1);
+            return self.sound_ram[address as usize];
         }
         self.get(offset)
     }
@@ -91,8 +134,14 @@ impl Spu2 {
         if offset < reg::SHARED {
             match local {
                 reg::DATA => {
-                    let address = self.next_transfer_address(core);
-                    self.sound_ram[address] = value;
+                    let address = self.advance_tsa(core, 1);
+                    // Manual writes hit IRQA on the written address itself.
+                    for irq_core in 0..2 {
+                        if self.irqa(irq_core) == address {
+                            self.raise_irq(irq_core);
+                        }
+                    }
+                    self.sound_ram[address as usize] = value;
                     return;
                 }
                 reg::ATTR => self.write_attr(core, value),
@@ -100,12 +149,12 @@ impl Spu2 {
             }
         }
         self.set(offset, value);
-        if offset < reg::SHARED && (local == reg::TSA || local == reg::TSA + 2) {
-            let base = core_base(core);
-            let tsa = (u32::from(self.get(base + reg::TSA)) << 16)
-                | u32::from(self.get(base + reg::TSA + 2));
-            self.transfer_address[core] = tsa & (SOUND_RAM_WORDS as u32 - 1);
-        }
+    }
+
+    /// Takes the SPU2 interrupt request (IOP INTC source 9) raised since
+    /// the last call.
+    pub fn take_interrupt(&mut self) -> bool {
+        std::mem::take(&mut self.interrupt)
     }
 
     /// Sound RAM contents (16-bit words).
@@ -113,24 +162,147 @@ impl Spu2 {
         &self.sound_ram
     }
 
-    /// `ATTR` writes keep `STATX.DMA_BUSY` in step with the DMA mode.
-    fn write_attr(&mut self, core: usize, value: u16) {
-        let base = core_base(core);
-        let old_mode = self.get(base + reg::ATTR) & ATTR_DMA_MODE;
-        let new_mode = value & ATTR_DMA_MODE;
-        let mut statx = self.get(base + reg::STATX);
-        if new_mode == 0 && statx & STATX_DMA_READY == 0 {
-            statx &= !STATX_DMA_BUSY;
-        } else if old_mode == 0 && new_mode != 0 {
-            statx |= STATX_DMA_BUSY;
-        }
-        self.set(base + reg::STATX, statx);
+    /// Whether a DMA transfer is in flight on `core`.
+    pub fn dma_busy(&self, core: usize) -> bool {
+        self.dma_busy[core]
     }
 
-    fn next_transfer_address(&mut self, core: usize) -> usize {
-        let address = self.transfer_address[core];
-        self.transfer_address[core] = (address + 1) & (SOUND_RAM_WORDS as u32 - 1);
-        address as usize
+    /// Starts a DMA of `words` words from IOP RAM into `core`, pulling
+    /// each from `next`. Returns the IOP cycles until the transfer
+    /// completes (then call [`Spu2::dma_complete`]).
+    ///
+    /// Plain transfers write at `TSA`, which ends past the data; with the
+    /// core's `ADMAS` bit set the data streams into the core's input
+    /// buffer and the transfer lasts as long as the samples take to play.
+    pub fn dma_write(&mut self, core: usize, words: usize, mut next: impl FnMut() -> u16) -> u64 {
+        self.dma_busy[core] = true;
+        if self.get(core_base(core) + reg::ADMAS) & (1 << core) != 0 {
+            self.adma_write(core, words, next);
+            // A block holds one sample of each channel per word pair.
+            return (words as u64 / 2).max(1) * IOP_CYCLES_PER_SAMPLE;
+        }
+        self.begin_plain_dma(core);
+        let start = self.advance_tsa(core, words as u32);
+        for k in 0..words as u32 {
+            self.sound_ram[((start + k) & ADDRESS_MASK) as usize] = next();
+        }
+        self.flag_dma_irqs(start, words);
+        (words as u64).max(1) * DMA_CYCLES_PER_WORD
+    }
+
+    /// Starts a DMA of `words` words from `core`'s sound RAM at `TSA` to
+    /// IOP RAM, handing each to `put`. Returns the IOP cycles until the
+    /// transfer completes (then call [`Spu2::dma_complete`]).
+    pub fn dma_read(&mut self, core: usize, words: usize, mut put: impl FnMut(u16)) -> u64 {
+        self.dma_busy[core] = true;
+        self.begin_plain_dma(core);
+        let start = self.advance_tsa(core, words as u32);
+        for k in 0..words as u32 {
+            put(self.sound_ram[((start + k) & ADDRESS_MASK) as usize]);
+        }
+        self.flag_dma_irqs(start, words);
+        (words as u64).max(1) * DMA_CYCLES_PER_WORD
+    }
+
+    /// Ends `core`'s DMA transfer: updates `STATX` and fires the IRQs the
+    /// transfer passed.
+    pub fn dma_complete(&mut self, core: usize) {
+        self.dma_busy[core] = false;
+        let base = core_base(core);
+        let mut status = self.get(base + reg::STATX) & !statx::DMA_BUSY;
+        if self.get(base + reg::ATTR) & attr::DMA_MODE != 0 {
+            status |= statx::DMA_READY;
+        }
+        self.set(base + reg::STATX, status);
+        for irq_core in 0..2 {
+            if std::mem::take(&mut self.dma_irq[irq_core]) {
+                self.raise_irq(irq_core);
+            }
+        }
+    }
+
+    fn begin_plain_dma(&mut self, core: usize) {
+        let base = core_base(core);
+        let status = self.get(base + reg::STATX);
+        self.set(base + reg::STATX, (status & !statx::DMA_READY) | statx::DMA_BUSY);
+    }
+
+    /// Fills the input buffer block by block, alternating halves.
+    fn adma_write(&mut self, core: usize, words: usize, mut next: impl FnMut() -> u16) {
+        let buffer = ADMA_BUFFER + 0x400 * core as u32;
+        for k in 0..words {
+            let position = k % ADMA_BLOCK;
+            let channel = if position < ADMA_BLOCK / 2 { 0 } else { 0x200 };
+            let half = self.adma_half[core] * 0x100;
+            let address = buffer + channel + half + (position % 0x100) as u32;
+            self.sound_ram[address as usize] = next();
+            if position == ADMA_BLOCK - 1 {
+                self.adma_half[core] ^= 1;
+            }
+        }
+    }
+
+    /// Flags the IRQ of each core whose `IRQA` lies strictly inside the
+    /// transfer `start..start + words` (as in PCSX2: a transfer starting
+    /// at `IRQA` does not trigger it, Chaos Legion depends on this).
+    fn flag_dma_irqs(&mut self, start: u32, words: usize) {
+        for core in 0..2 {
+            let offset = self.irqa(core).wrapping_sub(start) & ADDRESS_MASK;
+            if offset != 0 && (offset as usize) < words {
+                self.dma_irq[core] = true;
+            }
+        }
+    }
+
+    /// Latches `core`'s IRQ in `IRQINFO` and raises the interrupt, unless
+    /// it is disabled or already flagged.
+    fn raise_irq(&mut self, core: usize) {
+        let flag = 4 << core;
+        let enabled = self.get(core_base(core) + reg::ATTR) & attr::IRQ_ENABLE != 0;
+        let info = self.get(reg::IRQINFO);
+        if enabled && info & flag == 0 {
+            self.set(reg::IRQINFO, info | flag);
+            self.interrupt = true;
+        }
+    }
+
+    /// `ATTR` writes keep `STATX` in step with the DMA mode; disabling
+    /// the IRQ acknowledges a flagged one.
+    fn write_attr(&mut self, core: usize, value: u16) {
+        let base = core_base(core);
+        let old = self.get(base + reg::ATTR);
+        let new_mode = value & attr::DMA_MODE;
+        let mut status = self.get(base + reg::STATX);
+        if new_mode == 0 && status & statx::DMA_BUSY == 0 {
+            status &= !statx::DMA_READY;
+        } else if old & attr::DMA_MODE == 0 && new_mode != 0 {
+            status |= statx::DMA_READY;
+        }
+        self.set(base + reg::STATX, status);
+        if value & attr::IRQ_ENABLE == 0 {
+            let info = self.get(reg::IRQINFO);
+            self.set(reg::IRQINFO, info & !(4 << core));
+        }
+    }
+
+    /// `core`'s interrupt address (20-bit word address).
+    fn irqa(&self, core: usize) -> u32 {
+        self.address_pair(core_base(core) + reg::IRQA)
+    }
+
+    /// Returns `core`'s transfer start address and advances it by `words`.
+    fn advance_tsa(&mut self, core: usize, words: u32) -> u32 {
+        let base = core_base(core);
+        let address = self.address_pair(base + reg::TSA);
+        let next = (address + words) & ADDRESS_MASK;
+        self.set(base + reg::TSA, (next >> 16) as u16);
+        self.set(base + reg::TSA + 2, next as u16);
+        address
+    }
+
+    /// A sound RAM address held in a high/low register pair.
+    fn address_pair(&self, offset: u16) -> u32 {
+        ((u32::from(self.get(offset)) << 16) | u32::from(self.get(offset + 2))) & ADDRESS_MASK
     }
 
     fn get(&self, offset: u16) -> u16 {
@@ -190,11 +362,140 @@ mod tests {
     }
 
     #[test]
-    fn attr_dma_mode_drives_statx_busy() {
+    fn attr_dma_mode_drives_statx_ready() {
         let mut spu2 = Spu2::new();
         spu2.write(reg::ATTR, 0x0020); // DMA write mode
-        assert_eq!(spu2.read(reg::STATX) & STATX_DMA_BUSY, STATX_DMA_BUSY);
+        assert_eq!(spu2.read(reg::STATX) & statx::DMA_READY, statx::DMA_READY);
         spu2.write(reg::ATTR, 0x0000);
-        assert_eq!(spu2.read(reg::STATX) & STATX_DMA_BUSY, 0);
+        assert_eq!(spu2.read(reg::STATX) & statx::DMA_READY, 0);
+    }
+
+    /// Points `core`'s `TSA` (or `IRQA` at `IRQA`) at `address`.
+    fn set_pair(spu2: &mut Spu2, offset: u16, address: u32) {
+        spu2.write(offset, (address >> 16) as u16);
+        spu2.write(offset + 2, address as u16);
+    }
+
+    #[test]
+    fn dma_write_fills_sound_ram_and_advances_tsa() {
+        let mut spu2 = Spu2::new();
+        spu2.write(reg::CORE1 + reg::ATTR, 0x0020);
+        set_pair(&mut spu2, reg::CORE1 + reg::TSA, 0x5000);
+        let mut data = [1u16, 2, 3, 4].into_iter();
+        let cycles = spu2.dma_write(1, 4, || data.next().unwrap());
+        assert_eq!(cycles, 4 * DMA_CYCLES_PER_WORD);
+        assert_eq!(spu2.sound_ram()[0x5000..0x5004], [1, 2, 3, 4]);
+        assert_eq!(spu2.read(reg::CORE1 + reg::TSA + 2), 0x5004);
+        let status = spu2.read(reg::CORE1 + reg::STATX);
+        assert_eq!(status & (statx::DMA_BUSY | statx::DMA_READY), statx::DMA_BUSY);
+        assert!(spu2.dma_busy(1));
+
+        spu2.dma_complete(1);
+        let status = spu2.read(reg::CORE1 + reg::STATX);
+        assert_eq!(status & (statx::DMA_BUSY | statx::DMA_READY), statx::DMA_READY);
+        assert!(!spu2.dma_busy(1));
+    }
+
+    #[test]
+    fn dma_write_wraps_at_the_end_of_sound_ram() {
+        let mut spu2 = Spu2::new();
+        set_pair(&mut spu2, reg::TSA, ADDRESS_MASK);
+        spu2.dma_write(0, 2, || 0x7777);
+        assert_eq!(
+            (spu2.sound_ram()[ADDRESS_MASK as usize], spu2.sound_ram()[0]),
+            (0x7777, 0x7777)
+        );
+        assert_eq!(spu2.read(reg::TSA + 2), 1);
+    }
+
+    #[test]
+    fn dma_read_copies_from_tsa() {
+        let mut spu2 = Spu2::new();
+        set_pair(&mut spu2, reg::TSA, 0x100);
+        for word in [0xaaaa, 0xbbbb] {
+            spu2.write(reg::DATA, word);
+        }
+        set_pair(&mut spu2, reg::TSA, 0x100);
+        let mut out = Vec::new();
+        spu2.dma_read(0, 2, |word| out.push(word));
+        assert_eq!(out, [0xaaaa, 0xbbbb]);
+    }
+
+    #[test]
+    fn dma_passing_irqa_interrupts_on_completion() {
+        let mut spu2 = Spu2::new();
+        spu2.write(reg::CORE1 + reg::ATTR, attr::IRQ_ENABLE);
+        set_pair(&mut spu2, reg::CORE1 + reg::IRQA, 0x1002);
+        set_pair(&mut spu2, reg::TSA, 0x1000);
+        spu2.dma_write(0, 4, || 0); // core 0's DMA hits core 1's IRQA
+        assert!(!spu2.take_interrupt(), "fires at completion");
+        spu2.dma_complete(0);
+        assert!(spu2.take_interrupt());
+        assert_eq!(spu2.read(reg::IRQINFO), 4 << 1);
+
+        // Flagged IRQs do not fire again until acknowledged via ATTR.
+        set_pair(&mut spu2, reg::TSA, 0x1000);
+        spu2.dma_write(0, 4, || 0);
+        spu2.dma_complete(0);
+        assert!(!spu2.take_interrupt());
+        spu2.write(reg::CORE1 + reg::ATTR, 0);
+        assert_eq!(spu2.read(reg::IRQINFO), 0);
+    }
+
+    #[test]
+    fn dma_starting_or_ending_at_irqa_does_not_interrupt() {
+        let mut spu2 = Spu2::new();
+        spu2.write(reg::ATTR, attr::IRQ_ENABLE);
+        set_pair(&mut spu2, reg::IRQA, 0x1000);
+        for start in [0x1000, 0x0ffc] {
+            set_pair(&mut spu2, reg::TSA, start);
+            spu2.dma_write(0, 4, || 0);
+            spu2.dma_complete(0);
+            assert!(!spu2.take_interrupt(), "start {start:#x}");
+        }
+    }
+
+    #[test]
+    fn data_port_write_at_irqa_interrupts_immediately() {
+        let mut spu2 = Spu2::new();
+        spu2.write(reg::ATTR, attr::IRQ_ENABLE);
+        set_pair(&mut spu2, reg::IRQA, 0x2001);
+        set_pair(&mut spu2, reg::TSA, 0x2000);
+        spu2.write(reg::DATA, 0);
+        assert!(!spu2.take_interrupt());
+        spu2.write(reg::DATA, 0);
+        assert!(spu2.take_interrupt());
+        assert_eq!(spu2.read(reg::IRQINFO), 4);
+    }
+
+    #[test]
+    fn disabled_irq_never_fires() {
+        let mut spu2 = Spu2::new();
+        set_pair(&mut spu2, reg::IRQA, 0x10);
+        set_pair(&mut spu2, reg::TSA, 0);
+        spu2.dma_write(0, 0x20, || 0);
+        spu2.dma_complete(0);
+        assert!(!spu2.take_interrupt());
+        assert_eq!(spu2.read(reg::IRQINFO), 0);
+    }
+
+    #[test]
+    fn auto_dma_fills_input_buffer_halves() {
+        let mut spu2 = Spu2::new();
+        spu2.write(reg::CORE1 + reg::ADMAS, 0b10);
+        set_pair(&mut spu2, reg::CORE1 + reg::TSA, 0x9000);
+        let mut word = 0u16;
+        let cycles = spu2.dma_write(1, 2 * ADMA_BLOCK, || {
+            word += 1;
+            word
+        });
+        assert_eq!(cycles, ADMA_BLOCK as u64 * IOP_CYCLES_PER_SAMPLE);
+        let ram = spu2.sound_ram();
+        // Block 1: left half 0 then right half 0; block 2: the other halves.
+        assert_eq!((ram[0x2400], ram[0x24ff]), (1, 0x100));
+        assert_eq!((ram[0x2600], ram[0x26ff]), (0x101, 0x200));
+        assert_eq!((ram[0x2500], ram[0x2700]), (0x201, 0x301));
+        assert_eq!(ram[0x9000], 0, "TSA untouched");
+        assert_eq!(spu2.read(reg::CORE1 + reg::TSA + 2), 0x9000);
     }
 }

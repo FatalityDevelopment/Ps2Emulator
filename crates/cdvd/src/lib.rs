@@ -10,17 +10,21 @@
 //!
 //! With a [`Disc`] inserted, reads become a job the system pumps into IOP
 //! RAM through CDVD DMA (IOP channel 3, see [`Cdvd::transfer`]); without one,
-//! disc N-commands fail with "no disc". Behaviour follows PCSX2.
+//! disc N-commands fail with "no disc". Reads, seeks, standby and stop take
+//! the time the mechanics need (spin-up, seek, rotation, per-sector read;
+//! see `timing`). Behaviour follows PCSX2.
 
 mod disc;
 mod iso9660;
 mod mechacon;
 mod nvram;
 mod rtc;
+mod timing;
 
 pub use disc::{Disc, DiscType, IsoFile, MemoryImage, SECTOR_SIZE, SectorSource};
 pub use nvram::{NVRAM_SIZE, NvmLayout, Nvram};
 pub use rtc::{DateTime, EE_CLOCK_HZ, Rtc};
+use timing::{Medium, Spindle};
 
 /// Base physical address of the CDVD registers (IOP side).
 pub const CDVD_BASE: u32 = 0x1f40_2000;
@@ -59,8 +63,10 @@ mod ready {
 mod status {
     pub(crate) const STOP: u8 = 0x00;
     pub(crate) const TRAY_OPEN: u8 = 0x01;
+    pub(crate) const SPIN: u8 = 0x02;
     pub(crate) const READ: u8 = 0x06;
     pub(crate) const PAUSE: u8 = 0x0a;
+    pub(crate) const SEEK: u8 = 0x12;
 }
 
 /// `SREADY` bit: the result FIFO is empty.
@@ -103,10 +109,24 @@ const DVD_LSN_OFFSET: u32 = 0x30000;
 /// Work the drive hands to the system's DMA pump.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
-    /// Read `remaining` sectors from `lsn` as `block`-byte blocks.
-    Read { lsn: u32, remaining: u32, block: usize },
+    /// Read `remaining` sectors from `lsn` as `block`-byte blocks; the
+    /// next one is under the head at EE cycle `due`.
+    Read { lsn: u32, remaining: u32, block: usize, due: u64 },
     /// Write the table of contents to the DMA address.
     Toc,
+    /// A seek, standby or stop: at EE cycle `due` the head is at `lsn` and
+    /// the drive enters `status`.
+    Move { lsn: u32, status: u8, due: u64 },
+}
+
+impl Job {
+    /// EE cycle at which the job can next make progress.
+    fn due(self) -> u64 {
+        match self {
+            Self::Read { due, .. } | Self::Move { due, .. } => due,
+            Self::Toc => 0,
+        }
+    }
 }
 
 /// Result of [`Cdvd::transfer`].
@@ -141,6 +161,10 @@ pub struct Cdvd {
     disc: Option<Disc>,
     /// Current head position.
     sector: u32,
+    /// The disc is spinning (no spin-up needed before the next access).
+    spinning: bool,
+    /// Speed and mode chosen by the last read.
+    spindle: Spindle,
     job: Option<Job>,
 }
 
@@ -163,16 +187,20 @@ impl Cdvd {
             rtc: Rtc::new(start),
             disc: None,
             sector: 0,
+            spinning: false,
+            spindle: Spindle::default(),
             job: None,
         }
     }
 
-    /// Inserts `disc` and closes the tray; the drive spins up paused.
+    /// Inserts `disc` and closes the tray; the drive is spinning, paused
+    /// (the disc is detected instantly, like PCSX2's fast boot).
     pub fn insert_disc(&mut self, disc: Disc) {
         self.disc = Some(disc);
         self.status = status::PAUSE;
         self.status_sticky = status::PAUSE;
         self.sector = 0;
+        self.spinning = true;
     }
 
     /// Opens the tray and removes the disc.
@@ -180,6 +208,7 @@ impl Cdvd {
         self.status = status::TRAY_OPEN;
         self.status_sticky |= status::TRAY_OPEN;
         self.job = None;
+        self.spinning = false;
         self.disc.take()
     }
 
@@ -194,17 +223,42 @@ impl Cdvd {
         self.job.is_some()
     }
 
-    /// Whether the pending job writes without a running DMA (`GetToc`).
-    pub fn job_ignores_dma(&self) -> bool {
-        self.job == Some(Job::Toc)
+    /// EE cycle at which the pending job can next make progress
+    /// (`u64::MAX` without a job). Calling [`Cdvd::transfer`] earlier does
+    /// nothing.
+    #[inline]
+    pub fn next_due(&self) -> u64 {
+        self.job.map_or(u64::MAX, Job::due)
     }
 
-    /// Advances the pending job with up to `budget` bytes of DMA space,
-    /// passing each produced block to `sink`. Returns `None` without a job.
-    pub fn transfer(&mut self, budget: usize, mut sink: impl FnMut(&[u8])) -> Option<Transfer> {
+    /// Whether the pending job completes without a running DMA (`GetToc`,
+    /// seeks).
+    pub fn job_ignores_dma(&self) -> bool {
+        matches!(self.job, Some(Job::Toc | Job::Move { .. }))
+    }
+
+    /// Advances the pending job at EE cycle `now` with up to `budget` bytes
+    /// of DMA space, passing each block read by then to `sink`. Returns
+    /// `None` without a job.
+    pub fn transfer(
+        &mut self,
+        now: u64,
+        budget: usize,
+        mut sink: impl FnMut(&[u8]),
+    ) -> Option<Transfer> {
         let job = self.job?;
         let mut result = Transfer { bytes: 0, finished: false, release_dma: false };
         match job {
+            Job::Move { lsn, status, due } => {
+                if now >= due {
+                    self.sector = lsn;
+                    self.spinning = status != status::STOP;
+                    self.job = None;
+                    self.status = status;
+                    self.complete(0);
+                    result.finished = true;
+                }
+            }
             Job::Toc => {
                 let toc = self.toc();
                 sink(&toc);
@@ -212,9 +266,10 @@ impl Cdvd {
                 self.finish(None);
                 (result.finished, result.release_dma) = (true, true);
             }
-            Job::Read { mut lsn, mut remaining, block } => {
+            Job::Read { mut lsn, mut remaining, block, mut due } => {
+                let medium = self.medium();
                 let mut buffer = vec![0u8; block];
-                while remaining > 0 && budget - result.bytes >= block {
+                while remaining > 0 && budget - result.bytes >= block && due <= now {
                     if self.format_block(lsn, &mut buffer).is_err() {
                         self.finish(Some(error::END_OF_DISC));
                         (result.finished, result.release_dma) = (true, true);
@@ -222,14 +277,16 @@ impl Cdvd {
                     }
                     sink(&buffer);
                     result.bytes += block;
+                    self.status = status::READ;
                     (lsn, remaining) = (lsn + 1, remaining - 1);
+                    due += self.spindle.sector_time(medium, self.radial(lsn));
                 }
                 self.sector = lsn;
                 if remaining == 0 {
                     self.finish(None);
                     (result.finished, result.release_dma) = (true, true);
                 } else {
-                    self.job = Some(Job::Read { lsn, remaining, block });
+                    self.job = Some(Job::Read { lsn, remaining, block, due });
                     result.release_dma = budget - result.bytes < block;
                 }
             }
@@ -261,7 +318,7 @@ impl Cdvd {
     pub fn write(&mut self, offset: u8, value: u8, now: u64) -> Option<bool> {
         let mut interrupt = false;
         match offset {
-            reg::NCMD => interrupt = self.n_command(value),
+            reg::NCMD => interrupt = self.n_command(value, now),
             reg::NREADY => {
                 if self.ncmd_params.len() < 16 {
                     self.ncmd_params.push(value);
@@ -289,6 +346,40 @@ impl Cdvd {
         self.disc.as_ref().is_some_and(|d| d.kind().is_dvd())
     }
 
+    fn medium(&self) -> Medium {
+        if self.is_dvd() { Medium::Dvd } else { Medium::Cd }
+    }
+
+    /// Starts a timed job; the drive is busy in `status` until it ends.
+    fn begin(&mut self, job: Job, status: u8) {
+        self.job = Some(job);
+        self.status = status;
+        self.ready = READY_BUSY | ready::MECHA_INIT | ready::DEV9_CONNECTED;
+    }
+
+    /// When a seek (or read, `read`) from the current head position to
+    /// `lsn`, started at `now`, reaches its target. Spins the disc up.
+    fn arrival(&mut self, now: u64, lsn: u32, read: bool) -> u64 {
+        let delta = self.sector.abs_diff(lsn);
+        let to = self.radial(lsn);
+        let time = self.spindle.access_time(self.medium(), delta, to, self.spinning, read);
+        self.spinning = true;
+        now + time
+    }
+
+    /// Layer 1 start of a dual-layer disc.
+    fn layer1_start(&self) -> Option<u32> {
+        self.disc.as_ref().and_then(Disc::layer1_start)
+    }
+
+    /// Radial position of `lsn` (layer 1 restarts from the centre).
+    fn radial(&self, lsn: u32) -> u32 {
+        match self.layer1_start() {
+            Some(start) if lsn >= start => lsn - start,
+            _ => lsn,
+        }
+    }
+
     /// `SPEED`: maximum speed while a disc spins (PCSX2's encoding).
     fn speed(&self) -> u8 {
         match &self.disc {
@@ -313,9 +404,10 @@ impl Cdvd {
         value
     }
 
-    /// Starts an N-command; returns whether to raise the interrupt now.
-    /// Reads and `GetToc` complete later, from [`Cdvd::transfer`].
-    fn n_command(&mut self, command: u8) -> bool {
+    /// Starts an N-command at EE cycle `now`; returns whether to raise the
+    /// interrupt now. Reads, seeks, standby, stop and `GetToc` complete
+    /// later, from [`Cdvd::transfer`].
+    fn n_command(&mut self, command: u8, now: u64) -> bool {
         self.ncmd = command;
         let params = std::mem::take(&mut self.ncmd_params);
         let u32_param = |n: usize| {
@@ -329,24 +421,29 @@ impl Cdvd {
                 self.status = status::STOP;
                 self.scmd_params.clear();
                 self.job = None;
+                self.spinning = false;
                 Ok(None)
             }
             _ if !self.has_disc() => Err(error::NO_DISC),
-            ncmd::STANDBY | ncmd::PAUSE => {
-                if command == ncmd::STANDBY {
-                    self.sector = 0;
-                }
+            ncmd::PAUSE => {
+                // Pausing abandons a read or seek in progress.
+                self.job = None;
                 Ok(Some(status::PAUSE))
+            }
+            ncmd::STANDBY | ncmd::SEEK => {
+                let lsn = if command == ncmd::SEEK { u32_param(0) } else { 0 };
+                let due = self.arrival(now, lsn, false);
+                self.begin(Job::Move { lsn, status: status::PAUSE, due }, status::SEEK);
+                Ok(None)
             }
             ncmd::STOP => {
-                self.sector = 0;
-                Ok(Some(status::STOP))
-            }
-            ncmd::SEEK => {
-                self.sector = u32_param(0);
-                Ok(Some(status::PAUSE))
+                let job = Job::Move { lsn: 0, status: status::STOP, due: now + timing::SPIN_DOWN };
+                self.begin(job, status::SPIN);
+                Ok(None)
             }
             ncmd::READ | ncmd::DVD_READ => {
+                let spindle =
+                    Spindle::from_param(params.get(9).copied().unwrap_or(0), self.medium());
                 let block = if command == ncmd::DVD_READ {
                     if self.is_dvd() { Ok(DVD_BLOCK) } else { Err(error::WRONG_DISC_TYPE) }
                 } else {
@@ -357,12 +454,12 @@ impl Cdvd {
                         _ => Err(error::BAD_PARAMETERS),
                     }
                 };
-                block.map(|block| {
+                block.and_then(|block| {
+                    self.spindle = spindle.ok_or(error::BAD_PARAMETERS)?;
                     let (lsn, remaining) = (u32_param(0), u32_param(4));
-                    self.job = Some(Job::Read { lsn, remaining, block });
-                    self.status = status::READ;
-                    self.ready = READY_BUSY | ready::MECHA_INIT | ready::DEV9_CONNECTED;
-                    None
+                    let due = self.arrival(now, lsn, true);
+                    self.begin(Job::Read { lsn, remaining, block, due }, status::SEEK);
+                    Ok(None)
                 })
             }
             ncmd::GET_TOC => {
@@ -418,9 +515,11 @@ impl Cdvd {
         buffer.fill(0);
         match buffer.len() {
             DVD_BLOCK => {
-                // Header: layer 0, sector number (big-endian), then zeros.
-                let number = (lsn + DVD_LSN_OFFSET).to_be_bytes();
-                buffer[0] = 0x20;
+                // Header: layer, sector number on that layer (big-endian),
+                // then zeros. Both PTP layers number from 0x30000.
+                let radial = self.radial(lsn);
+                let number = (radial + DVD_LSN_OFFSET).to_be_bytes();
+                buffer[0] = 0x20 | u8::from(radial != lsn);
                 buffer[1..4].copy_from_slice(&number[1..]);
                 buffer[12..12 + SECTOR_SIZE].copy_from_slice(&data);
             }
@@ -437,20 +536,42 @@ impl Cdvd {
         Ok(())
     }
 
-    /// `GetToc` result. DVDs return the single-layer DVD structure PCSX2
-    /// reports; CDs a zeroed 1 KiB table (track data is not modelled).
+    /// `GetToc` result, as PCSX2 builds it for ISO images. DVDs return
+    /// the DVD structure (single or dual layer, PTP); CDs one Mode 1 data
+    /// track starting at LSN 0.
     fn toc(&self) -> Vec<u8> {
         let Some(disc) = &self.disc else { return Vec::new() };
         if !disc.kind().is_dvd() {
-            return vec![0; 1024];
+            return cd_toc(disc.sector_count());
         }
         let mut toc = vec![0u8; 2048];
-        toc[..6].copy_from_slice(&[0x04, 0x02, 0xf2, 0x00, 0x86, 0x72]);
-        toc[12..20].copy_from_slice(&[0x01, 0x02, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00]);
-        let max_lsn = disc.sector_count() + DVD_LSN_OFFSET - 1;
-        toc[20..24].copy_from_slice(&max_lsn.to_be_bytes());
+        // Layer 0 ends just before layer 1, or at the end of the disc.
+        let (header, layers, end) = match disc.layer1_start() {
+            Some(start) => ([0x24, 0x02, 0xf2, 0x00, 0x41, 0x95], [0x21, 0x10], start),
+            None => ([0x04, 0x02, 0xf2, 0x00, 0x86, 0x72], [0x01, 0x00], disc.sector_count()),
+        };
+        toc[..6].copy_from_slice(&header);
+        toc[12..20].copy_from_slice(&[0x01, 0x02, layers[0], layers[1], 0x00, 0x03, 0x00, 0x00]);
+        toc[20..24].copy_from_slice(&(end + DVD_LSN_OFFSET - 1).to_be_bytes());
         toc
     }
+}
+
+/// CD table of contents: first (0xA0) and last (0xA1) track, lead-out
+/// (0xA2) at the end of the disc, then 10-byte entries per track (here
+/// one Mode 1 data track at LSN 0).
+fn cd_toc(sectors: u32) -> Vec<u8> {
+    const MODE1_TRACK: u8 = 0x41;
+    const TRACK1: usize = 40;
+    let mut toc = vec![0u8; 1024];
+    toc[0] = MODE1_TRACK;
+    (toc[2], toc[7]) = (0xa0, 0x01);
+    (toc[12], toc[17]) = (0xa1, 0x01);
+    toc[22] = 0xa2;
+    toc[27..30].copy_from_slice(&msf(sectors));
+    (toc[TRACK1], toc[TRACK1 + 2]) = (MODE1_TRACK, 0x01);
+    toc[TRACK1 + 7..TRACK1 + 10].copy_from_slice(&msf(0));
+    toc
 }
 
 /// CD position of `lsn` as BCD minutes/seconds/frames (2-second lead-in).
@@ -518,11 +639,17 @@ mod tests {
         cdvd.write(reg::NCMD, command, 0).unwrap()
     }
 
-    /// Pumps the job with `budget`-byte DMA buffers until it finishes.
+    /// Pumps the job with `budget`-byte DMA buffers, as soon as it can make
+    /// progress, until it finishes.
     fn drain(cdvd: &mut Cdvd, budget: usize) -> (Vec<u8>, usize) {
-        let (mut data, mut buffers) = (Vec::new(), 0);
-        while let Some(transfer) = cdvd.transfer(budget, |block| data.extend_from_slice(block)) {
-            buffers += usize::from(transfer.release_dma);
+        let (mut data, mut buffers, mut left) = (Vec::new(), 0, budget);
+        while let Some(transfer) =
+            cdvd.transfer(cdvd.next_due(), left, |block| data.extend_from_slice(block))
+        {
+            left = left.saturating_sub(transfer.bytes); // GetToc ignores the budget
+            if transfer.release_dma {
+                (buffers, left) = (buffers + 1, budget);
+            }
             if transfer.finished {
                 break;
             }
@@ -547,7 +674,7 @@ mod tests {
         cdvd.insert_disc(cd_disc(64));
         assert!(!start_read(&mut cdvd, ncmd::READ, 40, 3, 0), "completes later");
         assert_eq!(cdvd.read(reg::NREADY).unwrap() & READY_BUSY, READY_BUSY);
-        assert_eq!(cdvd.read(reg::STATUS), Some(status::READ));
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::SEEK));
 
         // Two-sector DMA buffers: the read needs two of them.
         let (data, buffers) = drain(&mut cdvd, 2 * SECTOR_SIZE);
@@ -634,6 +761,143 @@ mod tests {
         assert_eq!(toc[..6], [0x04, 0x02, 0xf2, 0x00, 0x86, 0x72]);
         assert_eq!(toc[20..24], (400_000u32 + 0x30000 - 1).to_be_bytes());
         assert_eq!(cdvd.read(reg::INTR_STAT), Some(IRQ_COMMAND_COMPLETE));
+    }
+
+    /// A dual-layer DVD: layer 0's volume ends at `LAYER1`, where layer
+    /// 1's volume descriptor sits; other sectors are filled with 0x77.
+    struct DualLayer(Vec<u8>);
+
+    const LAYER1: u32 = 300_000;
+
+    impl SectorSource for DualLayer {
+        fn sector_count(&self) -> u32 {
+            500_000
+        }
+
+        fn read_sector(&mut self, lsn: u32, out: &mut [u8; SECTOR_SIZE]) -> std::io::Result<()> {
+            let start = lsn as usize * SECTOR_SIZE;
+            match self.0.get(start..start + SECTOR_SIZE) {
+                Some(sector) => out.copy_from_slice(sector),
+                None => out.fill(0x77),
+            }
+            if lsn == LAYER1 {
+                out[..6].copy_from_slice(b"\x01CD001");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dual_layer_dvd_headers_and_toc_follow_the_layer_break() {
+        let mut cdvd = cdvd();
+        let mut image = disc::tests::iso_with(&[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\X.ELF;1\n")], 64);
+        image[16 * SECTOR_SIZE + 80..16 * SECTOR_SIZE + 84].copy_from_slice(&LAYER1.to_le_bytes());
+        cdvd.insert_disc(Disc::new(Box::new(DualLayer(image))));
+        assert_eq!(cdvd.disc().unwrap().layer1_start(), Some(LAYER1));
+
+        start_read(&mut cdvd, ncmd::DVD_READ, LAYER1 - 1, 2, 0);
+        let (data, _) = drain(&mut cdvd, 2 * DVD_BLOCK);
+        assert_eq!(data[..4], [0x20, 0x07, 0x93, 0xdf], "layer 0, LSN 299999 + 0x30000");
+        assert_eq!(data[DVD_BLOCK..DVD_BLOCK + 4], [0x21, 0x03, 0x00, 0x00], "layer 1 restarts");
+
+        cdvd.write(reg::NCMD, ncmd::GET_TOC, 0);
+        let (toc, _) = drain(&mut cdvd, 0);
+        assert_eq!(toc[..6], [0x24, 0x02, 0xf2, 0x00, 0x41, 0x95]);
+        assert_eq!(toc[14..16], [0x21, 0x10], "PTP");
+        assert_eq!(toc[20..24], (LAYER1 + 0x30000 - 1).to_be_bytes());
+    }
+
+    #[test]
+    fn cd_toc_lists_one_data_track_and_the_lead_out() {
+        let mut cdvd = cdvd();
+        cdvd.insert_disc(cd_disc(64));
+        cdvd.write(reg::NCMD, ncmd::GET_TOC, 0);
+        let (toc, _) = drain(&mut cdvd, 0);
+        assert_eq!(toc.len(), 1024);
+        assert_eq!((toc[0], toc[2], toc[7], toc[12], toc[17]), (0x41, 0xa0, 1, 0xa1, 1));
+        assert_eq!(toc[22..30], [0xa2, 0, 0, 0, 0, 0x00, 0x02, 0x64], "lead-out at 0:02:64");
+        assert_eq!(toc[40..50], [0x41, 0, 1, 0, 0, 0, 0, 0x00, 0x02, 0x00], "track 1 at 0:02:00");
+    }
+
+    #[test]
+    fn reads_wait_for_the_seek_and_each_sector() {
+        let mut cdvd = cdvd();
+        cdvd.insert_disc(cd_disc(64));
+        // From the centre to LSN 40: a fast seek, then 24x CLV (capped 10.3x).
+        start_read(&mut cdvd, ncmd::READ, 40, 2, 0);
+        let spindle = Spindle::from_param(0, Medium::Cd).unwrap();
+        let first = spindle.access_time(Medium::Cd, 40, 40, true, true);
+        assert_eq!(cdvd.next_due(), first);
+        let mut sink = |_: &[u8]| {};
+        let early = cdvd.transfer(first - 1, 8 * SECTOR_SIZE, &mut sink).unwrap();
+        assert_eq!(early.bytes, 0, "still seeking");
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::SEEK));
+
+        let one = cdvd.transfer(first, 8 * SECTOR_SIZE, &mut sink).unwrap();
+        assert_eq!((one.bytes, one.finished, one.release_dma), (SECTOR_SIZE, false, false));
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::READ));
+        let second = first + spindle.sector_time(Medium::Cd, 41);
+        assert_eq!(cdvd.next_due(), second);
+        assert!(cdvd.transfer(second, 8 * SECTOR_SIZE, &mut sink).unwrap().finished);
+
+        // The head is now at 42: reading on (issued at cycle 0) needs only
+        // half a revolution.
+        start_read(&mut cdvd, ncmd::READ, 43, 1, 0);
+        let half_turn = spindle.rotation_time(Medium::Cd, 43) / 2;
+        assert_eq!(cdvd.next_due(), half_turn + spindle.sector_time(Medium::Cd, 43));
+    }
+
+    #[test]
+    fn seek_standby_and_stop_complete_later() {
+        let mut cdvd = cdvd();
+        cdvd.insert_disc(cd_disc(64));
+        cdvd.write(reg::NREADY, 30, 0);
+        for _ in 0..3 {
+            cdvd.write(reg::NREADY, 0, 0);
+        }
+        assert_eq!(cdvd.write(reg::NCMD, ncmd::SEEK, 100), Some(false));
+        assert!(cdvd.job_ignores_dma());
+        assert_eq!(
+            (cdvd.read(reg::STATUS), cdvd.read(reg::NREADY).unwrap() & READY_BUSY),
+            (Some(status::SEEK), READY_BUSY)
+        );
+        let due = cdvd.next_due();
+        assert!(due > 100);
+        assert!(!cdvd.transfer(due - 1, 0, |_| {}).unwrap().finished);
+        assert!(cdvd.transfer(due, 0, |_| {}).unwrap().finished);
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::PAUSE));
+        assert_eq!(cdvd.sector, 30);
+
+        assert_eq!(cdvd.write(reg::NCMD, ncmd::STOP, 0), Some(false));
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::SPIN));
+        assert_eq!(cdvd.next_due(), timing::SPIN_DOWN);
+        drain(&mut cdvd, 0);
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::STOP));
+
+        // A stopped disc spins up again for standby.
+        cdvd.write(reg::NCMD, ncmd::STANDBY, 0);
+        assert_eq!(cdvd.next_due(), timing::SPIN_UP);
+        drain(&mut cdvd, 0);
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::PAUSE));
+        assert!(cdvd.spinning);
+    }
+
+    #[test]
+    fn pause_abandons_a_read_and_bad_speeds_are_rejected() {
+        let mut cdvd = cdvd();
+        cdvd.insert_disc(cd_disc(64));
+        start_read(&mut cdvd, ncmd::READ, 40, 4, 0);
+        assert_eq!(cdvd.write(reg::NCMD, ncmd::PAUSE, 0), Some(true));
+        assert!(!cdvd.has_job());
+        assert_eq!(cdvd.read(reg::STATUS), Some(status::PAUSE));
+
+        // Speed field 6 does not exist.
+        let params = [40u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        for byte in params.into_iter().chain([0, 6, 0]) {
+            cdvd.write(reg::NREADY, byte, 0);
+        }
+        assert_eq!(cdvd.write(reg::NCMD, ncmd::READ, 0), Some(true));
+        assert_eq!(cdvd.read(reg::ERROR), Some(error::BAD_PARAMETERS));
     }
 
     #[test]
