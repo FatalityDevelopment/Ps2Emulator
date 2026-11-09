@@ -1,0 +1,15 @@
+[package]
+name = "ps2"
+description = "Command-line frontend for the PS2 emulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-ee = { path = "../ee" }
+ps2-system = { path = "../system" }
+
+[lints]
+workspace = true
