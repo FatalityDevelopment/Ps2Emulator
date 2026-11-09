@@ -279,7 +279,7 @@ impl Cdvd {
                     result.bytes += block;
                     self.status = status::READ;
                     (lsn, remaining) = (lsn + 1, remaining - 1);
-                    due += self.spindle.sector_time(medium, lsn);
+                    due += self.spindle.sector_time(medium, self.radial(lsn));
                 }
                 self.sector = lsn;
                 if remaining == 0 {
@@ -360,9 +360,24 @@ impl Cdvd {
     /// When a seek (or read, `read`) from the current head position to
     /// `lsn`, started at `now`, reaches its target. Spins the disc up.
     fn arrival(&mut self, now: u64, lsn: u32, read: bool) -> u64 {
-        let time = self.spindle.access_time(self.medium(), self.sector, lsn, self.spinning, read);
+        let delta = self.sector.abs_diff(lsn);
+        let to = self.radial(lsn);
+        let time = self.spindle.access_time(self.medium(), delta, to, self.spinning, read);
         self.spinning = true;
         now + time
+    }
+
+    /// Layer 1 start of a dual-layer disc.
+    fn layer1_start(&self) -> Option<u32> {
+        self.disc.as_ref().and_then(Disc::layer1_start)
+    }
+
+    /// Radial position of `lsn` (layer 1 restarts from the centre).
+    fn radial(&self, lsn: u32) -> u32 {
+        match self.layer1_start() {
+            Some(start) if lsn >= start => lsn - start,
+            _ => lsn,
+        }
     }
 
     /// `SPEED`: maximum speed while a disc spins (PCSX2's encoding).
@@ -500,9 +515,11 @@ impl Cdvd {
         buffer.fill(0);
         match buffer.len() {
             DVD_BLOCK => {
-                // Header: layer 0, sector number (big-endian), then zeros.
-                let number = (lsn + DVD_LSN_OFFSET).to_be_bytes();
-                buffer[0] = 0x20;
+                // Header: layer, sector number on that layer (big-endian),
+                // then zeros. Both PTP layers number from 0x30000.
+                let radial = self.radial(lsn);
+                let number = (radial + DVD_LSN_OFFSET).to_be_bytes();
+                buffer[0] = 0x20 | u8::from(radial != lsn);
                 buffer[1..4].copy_from_slice(&number[1..]);
                 buffer[12..12 + SECTOR_SIZE].copy_from_slice(&data);
             }
@@ -519,20 +536,42 @@ impl Cdvd {
         Ok(())
     }
 
-    /// `GetToc` result. DVDs return the single-layer DVD structure PCSX2
-    /// reports; CDs a zeroed 1 KiB table (track data is not modelled).
+    /// `GetToc` result, as PCSX2 builds it for ISO images. DVDs return
+    /// the DVD structure (single or dual layer, PTP); CDs one Mode 1 data
+    /// track starting at LSN 0.
     fn toc(&self) -> Vec<u8> {
         let Some(disc) = &self.disc else { return Vec::new() };
         if !disc.kind().is_dvd() {
-            return vec![0; 1024];
+            return cd_toc(disc.sector_count());
         }
         let mut toc = vec![0u8; 2048];
-        toc[..6].copy_from_slice(&[0x04, 0x02, 0xf2, 0x00, 0x86, 0x72]);
-        toc[12..20].copy_from_slice(&[0x01, 0x02, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00]);
-        let max_lsn = disc.sector_count() + DVD_LSN_OFFSET - 1;
-        toc[20..24].copy_from_slice(&max_lsn.to_be_bytes());
+        // Layer 0 ends just before layer 1, or at the end of the disc.
+        let (header, layers, end) = match disc.layer1_start() {
+            Some(start) => ([0x24, 0x02, 0xf2, 0x00, 0x41, 0x95], [0x21, 0x10], start),
+            None => ([0x04, 0x02, 0xf2, 0x00, 0x86, 0x72], [0x01, 0x00], disc.sector_count()),
+        };
+        toc[..6].copy_from_slice(&header);
+        toc[12..20].copy_from_slice(&[0x01, 0x02, layers[0], layers[1], 0x00, 0x03, 0x00, 0x00]);
+        toc[20..24].copy_from_slice(&(end + DVD_LSN_OFFSET - 1).to_be_bytes());
         toc
     }
+}
+
+/// CD table of contents: first (0xA0) and last (0xA1) track, lead-out
+/// (0xA2) at the end of the disc, then 10-byte entries per track (here
+/// one Mode 1 data track at LSN 0).
+fn cd_toc(sectors: u32) -> Vec<u8> {
+    const MODE1_TRACK: u8 = 0x41;
+    const TRACK1: usize = 40;
+    let mut toc = vec![0u8; 1024];
+    toc[0] = MODE1_TRACK;
+    (toc[2], toc[7]) = (0xa0, 0x01);
+    (toc[12], toc[17]) = (0xa1, 0x01);
+    toc[22] = 0xa2;
+    toc[27..30].copy_from_slice(&msf(sectors));
+    (toc[TRACK1], toc[TRACK1 + 2]) = (MODE1_TRACK, 0x01);
+    toc[TRACK1 + 7..TRACK1 + 10].copy_from_slice(&msf(0));
+    toc
 }
 
 /// CD position of `lsn` as BCD minutes/seconds/frames (2-second lead-in).
@@ -724,6 +763,62 @@ mod tests {
         assert_eq!(cdvd.read(reg::INTR_STAT), Some(IRQ_COMMAND_COMPLETE));
     }
 
+    /// A dual-layer DVD: layer 0's volume ends at `LAYER1`, where layer
+    /// 1's volume descriptor sits; other sectors are filled with 0x77.
+    struct DualLayer(Vec<u8>);
+
+    const LAYER1: u32 = 300_000;
+
+    impl SectorSource for DualLayer {
+        fn sector_count(&self) -> u32 {
+            500_000
+        }
+
+        fn read_sector(&mut self, lsn: u32, out: &mut [u8; SECTOR_SIZE]) -> std::io::Result<()> {
+            let start = lsn as usize * SECTOR_SIZE;
+            match self.0.get(start..start + SECTOR_SIZE) {
+                Some(sector) => out.copy_from_slice(sector),
+                None => out.fill(0x77),
+            }
+            if lsn == LAYER1 {
+                out[..6].copy_from_slice(b"\x01CD001");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dual_layer_dvd_headers_and_toc_follow_the_layer_break() {
+        let mut cdvd = cdvd();
+        let mut image = disc::tests::iso_with(&[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\X.ELF;1\n")], 64);
+        image[16 * SECTOR_SIZE + 80..16 * SECTOR_SIZE + 84].copy_from_slice(&LAYER1.to_le_bytes());
+        cdvd.insert_disc(Disc::new(Box::new(DualLayer(image))));
+        assert_eq!(cdvd.disc().unwrap().layer1_start(), Some(LAYER1));
+
+        start_read(&mut cdvd, ncmd::DVD_READ, LAYER1 - 1, 2, 0);
+        let (data, _) = drain(&mut cdvd, 2 * DVD_BLOCK);
+        assert_eq!(data[..4], [0x20, 0x07, 0x93, 0xdf], "layer 0, LSN 299999 + 0x30000");
+        assert_eq!(data[DVD_BLOCK..DVD_BLOCK + 4], [0x21, 0x03, 0x00, 0x00], "layer 1 restarts");
+
+        cdvd.write(reg::NCMD, ncmd::GET_TOC, 0);
+        let (toc, _) = drain(&mut cdvd, 0);
+        assert_eq!(toc[..6], [0x24, 0x02, 0xf2, 0x00, 0x41, 0x95]);
+        assert_eq!(toc[14..16], [0x21, 0x10], "PTP");
+        assert_eq!(toc[20..24], (LAYER1 + 0x30000 - 1).to_be_bytes());
+    }
+
+    #[test]
+    fn cd_toc_lists_one_data_track_and_the_lead_out() {
+        let mut cdvd = cdvd();
+        cdvd.insert_disc(cd_disc(64));
+        cdvd.write(reg::NCMD, ncmd::GET_TOC, 0);
+        let (toc, _) = drain(&mut cdvd, 0);
+        assert_eq!(toc.len(), 1024);
+        assert_eq!((toc[0], toc[2], toc[7], toc[12], toc[17]), (0x41, 0xa0, 1, 0xa1, 1));
+        assert_eq!(toc[22..30], [0xa2, 0, 0, 0, 0, 0x00, 0x02, 0x64], "lead-out at 0:02:64");
+        assert_eq!(toc[40..50], [0x41, 0, 1, 0, 0, 0, 0, 0x00, 0x02, 0x00], "track 1 at 0:02:00");
+    }
+
     #[test]
     fn reads_wait_for_the_seek_and_each_sector() {
         let mut cdvd = cdvd();
@@ -731,7 +826,7 @@ mod tests {
         // From the centre to LSN 40: a fast seek, then 24x CLV (capped 10.3x).
         start_read(&mut cdvd, ncmd::READ, 40, 2, 0);
         let spindle = Spindle::from_param(0, Medium::Cd).unwrap();
-        let first = spindle.access_time(Medium::Cd, 0, 40, true, true);
+        let first = spindle.access_time(Medium::Cd, 40, 40, true, true);
         assert_eq!(cdvd.next_due(), first);
         let mut sink = |_: &[u8]| {};
         let early = cdvd.transfer(first - 1, 8 * SECTOR_SIZE, &mut sink).unwrap();

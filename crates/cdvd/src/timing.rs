@@ -6,8 +6,9 @@
 //! constant rate capped at 10.3× (CD) / 1.6× (DVD); CAV discs spin at a
 //! constant rate, so the read rate grows from 40% at the centre to 100% at
 //! the edge. Seeks within a few sectors are absorbed by reading ahead;
-//! longer ones are "fast" or "full" seeks of fixed duration. Dual-layer
-//! discs are timed as if every sector were on layer 0.
+//! longer ones are "fast" or "full" seeks of fixed duration. Positions
+//! passed in are radial: on a dual-layer disc, layer 1 sectors count from
+//! the layer's start (both layers run from the centre outwards).
 
 use crate::rtc::EE_CLOCK_HZ;
 
@@ -144,18 +145,18 @@ impl Spindle {
         cycles(60.0 / rpm)
     }
 
-    /// Time from issuing a command at head position `from` until the head
-    /// is over `to`; a read adds the first sector's read time. Spins the
-    /// disc up first if it is at rest.
+    /// Time from issuing a command until the head is over the target,
+    /// `delta` sectors from its position and at radial position `to`; a
+    /// read adds the first sector's read time. Spins the disc up first if
+    /// it is at rest.
     pub(crate) fn access_time(
         self,
         medium: Medium,
-        from: u32,
+        delta: u32,
         to: u32,
         spinning: bool,
         read: bool,
     ) -> u64 {
-        let delta = from.abs_diff(to);
         let seek = if !spinning {
             Some(SPIN_UP)
         } else if delta >= medium.fast_seek_delta() {
@@ -219,8 +220,9 @@ mod tests {
     fn access_time_picks_spin_up_seek_or_read_ahead() {
         let dvd = Spindle::from_param(0, Medium::Dvd).unwrap();
         let sector = dvd.sector_time(Medium::Dvd, 100_000);
-        let access =
-            |from, spinning, read| dvd.access_time(Medium::Dvd, from, 100_000, spinning, read);
+        let access = |from: u32, spinning, read| {
+            dvd.access_time(Medium::Dvd, from.abs_diff(100_000), 100_000, spinning, read)
+        };
         assert_eq!(access(100_000, false, true), SPIN_UP + sector);
         assert_eq!(access(0, true, true), FULL_SEEK + sector);
         assert_eq!(access(99_000, true, true), FAST_SEEK + sector);
