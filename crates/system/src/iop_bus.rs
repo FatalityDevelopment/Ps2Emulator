@@ -88,6 +88,7 @@ impl IopBus<'_> {
             }
             sif::IOP_BASE..sif::IOP_END => bus.sif.iop_read(addr),
             CACHE_CONTROL => Some(bus.iop_cache_control),
+            _ if is_dma_register(addr) => bus.iop_dma.read(addr),
             _ => None,
         };
         value.unwrap_or_else(|| {
@@ -113,12 +114,21 @@ impl IopBus<'_> {
                 bus.iop_cache_control = value;
                 true
             }
+            _ if is_dma_register(addr) => {
+                bus.iop_lines_dirty = true;
+                bus.iop_dma.write(addr, value, &mut bus.iop_intc)
+            }
             _ => false,
         };
         if !handled {
             bus.iop_unhandled.record(addr, Some(value));
         }
     }
+}
+
+/// IOP DMA register banks (`0x1f80_1080..0x1f80_1100`, `0x1f80_1500..0x1f80_1580`).
+fn is_dma_register(addr: u32) -> bool {
+    matches!(addr, 0x1f80_1080..0x1f80_1100 | 0x1f80_1500..0x1f80_1580)
 }
 
 impl Bus for IopBus<'_> {
@@ -180,8 +190,8 @@ mod tests {
     fn records_unknown_registers_separately() {
         let mut system_bus = bus();
         let mut iop = IopBus { bus: &mut system_bus, now: 0 };
-        assert_eq!(iop.read32(0x1f80_1500), 0);
-        iop.write16(0x1f80_1504, 7);
+        assert_eq!(iop.read32(0x1f40_2004), 0); // CDVD (not emulated yet)
+        iop.write16(0x1f40_2008, 7);
         assert!(system_bus.unhandled().is_empty());
         assert_eq!(system_bus.iop_unhandled().entries().len(), 2);
     }

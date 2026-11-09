@@ -10,12 +10,14 @@ use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
     intc::Intc,
+    iop_dma::IopDma,
     iop_intc::IopIntc,
     iop_timers::IopTimers,
     mch::Mch,
     memory::Memory,
     scheduler::Scheduler,
     sif::{self, Sif},
+    sif_dma::SifDma,
     timers::{TIMERS_BASE, TIMERS_END, Timers},
     unhandled::UnhandledLog,
 };
@@ -68,6 +70,10 @@ pub struct SystemBus {
     pub(crate) iop_lines_dirty: bool,
     /// IOP timers.
     pub iop_timers: IopTimers,
+    /// IOP DMA controller.
+    pub iop_dma: IopDma,
+    /// SIF DMA FIFOs and transfer state.
+    pub sif_dma: SifDma,
     /// IOP scratchpad (1 KiB at `0x1f80_0000`).
     pub iop_scratchpad: Memory<IOP_SCRATCHPAD_SIZE>,
     /// IOP cache control register (`0xfffe_0130`).
@@ -96,6 +102,8 @@ impl SystemBus {
             iop_intc: IopIntc::default(),
             iop_lines_dirty: true,
             iop_timers: IopTimers::default(),
+            iop_dma: IopDma::default(),
+            sif_dma: SifDma::default(),
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
