@@ -19,6 +19,7 @@ pub mod iop_timers;
 mod ipu_dma;
 pub mod mch;
 pub mod memory;
+mod mfifo;
 pub mod scheduler;
 pub mod sif;
 pub mod sif_dma;

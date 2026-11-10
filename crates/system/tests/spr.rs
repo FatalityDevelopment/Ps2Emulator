@@ -105,3 +105,20 @@ fn interleave_skips_memory_between_blocks() {
     start(&mut system, TO_SPR, INTERLEAVE);
     assert_eq!((spr(&system, 0), spr(&system, 16)), (1, 3));
 }
+
+#[test]
+fn from_spr_wraps_inside_the_mfifo_ring() {
+    let mut system = system();
+    system.bus.write32(0x1000_e050, 0x10_0000); // D_RBOR
+    system.bus.write32(0x1000_e040, 0x0ff0); // D_RBSR: 4 KiB ring
+    system.bus.write32(D_CTRL, 1 | (2 << 2)); // MFD = VIF1
+    set_spr(&mut system, 0, 0x1111);
+    set_spr(&mut system, 0x10, 0x2222);
+    system.bus.write32(FROM_SPR + MADR, 0x10_0ff0);
+    system.bus.write32(FROM_SPR + QWC, 2);
+    system.bus.write32(FROM_SPR + SADR, 0);
+    start(&mut system, FROM_SPR, 0);
+    assert_eq!(system.bus.read128(0x10_0ff0), 0x1111);
+    assert_eq!(system.bus.read128(0x10_0000), 0x2222, "wrapped to the ring base");
+    assert_eq!(system.bus.read32(FROM_SPR + MADR), 0x10_0010);
+}

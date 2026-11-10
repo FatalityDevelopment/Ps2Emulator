@@ -91,7 +91,7 @@ pub struct SystemBus {
     /// Scratch buffer for VIF outputs.
     vif_output: Vec<VifOutput>,
     /// VIF DMA progress (channels 0 and 1).
-    pub(crate) vif_dma: [crate::vif_dma::VifDma; 2],
+    pub(crate) vif_dma: [crate::mfifo::ChainState; 2],
     /// Pending timed events.
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
