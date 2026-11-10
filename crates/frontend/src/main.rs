@@ -2,6 +2,7 @@
 
 mod args;
 mod bench;
+mod console;
 mod controller;
 mod input;
 mod window;
