@@ -117,6 +117,8 @@ crates/
              through `input.rs` (atomics; taps latched for one field).
              `--memcard`/`--nvram` load images and save them on exit (BIOS
              settings live in NVRAM, not on the memory card).
+             A console window (`console.rs`, font8x8) shows EE and IOP
+             console text live (scrollable; also printed to stdout).
 ```
 
 New chips get their own crate (`iop`, `gs`, `vu`, `dmac`, ...) with no
