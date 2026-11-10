@@ -16,6 +16,7 @@
 
 mod disc;
 mod iso9660;
+mod key;
 mod mechacon;
 mod nvram;
 mod rtc;
@@ -49,6 +50,14 @@ mod reg {
     /// Read: S-command FIFO status; write: S-command parameter.
     pub(crate) const SREADY: u8 = 0x17;
     pub(crate) const SDATAOUT: u8 = 0x18;
+    /// Disc key bytes 0-4, 5-9 and 10-14 (after `CdReadKey`).
+    pub(crate) const KEY_0: u8 = 0x20;
+    pub(crate) const KEY_5: u8 = 0x28;
+    pub(crate) const KEY_10: u8 = 0x30;
+    /// Which parts of the key are valid (key byte 15).
+    pub(crate) const KEY_VALID: u8 = 0x38;
+    /// XOR applied to the key (always 0).
+    pub(crate) const KEY_XOR: u8 = 0x39;
 }
 
 /// `NREADY` bits.
@@ -166,6 +175,8 @@ pub struct Cdvd {
     /// Speed and mode chosen by the last read.
     spindle: Spindle,
     job: Option<Job>,
+    /// The key from the last `CdReadKey`.
+    key: [u8; 16],
 }
 
 impl Cdvd {
@@ -190,6 +201,7 @@ impl Cdvd {
             spinning: false,
             spindle: Spindle::default(),
             job: None,
+            key: [0; 16],
         }
     }
 
@@ -309,6 +321,11 @@ impl Cdvd {
             reg::SCMD => self.scmd,
             reg::SREADY => self.sready(),
             reg::SDATAOUT => self.pop_result(),
+            reg::KEY_0..=0x24 => self.key[usize::from(offset - reg::KEY_0)],
+            reg::KEY_5..=0x2c => self.key[usize::from(offset - reg::KEY_5) + 5],
+            reg::KEY_10..=0x34 => self.key[usize::from(offset - reg::KEY_10) + 10],
+            reg::KEY_VALID => self.key[15],
+            reg::KEY_XOR => 0,
             _ => return None,
         })
     }
@@ -466,7 +483,13 @@ impl Cdvd {
                 self.job = Some(Job::Toc);
                 Ok(None)
             }
-            ncmd::READ_KEY | ncmd::CHANGE_SPINDLE => Ok(None),
+            ncmd::READ_KEY => {
+                let serial =
+                    self.disc.as_ref().and_then(Disc::boot_path).and_then(key::disc_serial);
+                self.key = key::read_key(serial.as_deref(), u32_param(3));
+                Ok(None)
+            }
+            ncmd::CHANGE_SPINDLE => Ok(None),
             _ => Err(error::BAD_PARAMETERS),
         };
         match result {
@@ -597,7 +620,7 @@ mod tests {
         assert_eq!(cdvd.read(reg::NREADY), Some(0x4c));
         assert_eq!(cdvd.read(reg::DISC_TYPE), Some(0));
         assert_eq!(cdvd.read(reg::SREADY), Some(SREADY_EMPTY));
-        assert_eq!(cdvd.read(0x30), None);
+        assert_eq!(cdvd.read(0x40), None);
     }
 
     #[test]
@@ -655,6 +678,24 @@ mod tests {
             }
         }
         (data, buffers)
+    }
+
+    #[test]
+    fn read_key_fills_the_key_registers_from_the_serial() {
+        let mut cdvd = cdvd();
+        let config = b"BOOT2 = cdrom0:\\SLUS_123.45;1\n";
+        let image = disc::tests::iso_with(&[("SYSTEM.CNF", config)], 64);
+        cdvd.insert_disc(Disc::new(Box::new(MemoryImage(image))));
+        for byte in [0, 0, 0, 75, 0, 0, 0] {
+            cdvd.write(reg::NREADY, byte, 0);
+        }
+        assert_eq!(cdvd.write(reg::NCMD, ncmd::READ_KEY, 0), Some(true));
+        let expected = key::read_key(Some("SLUS-12345"), 75);
+        let head: Vec<u8> = (reg::KEY_0..=0x24).map(|r| cdvd.read(r).unwrap()).collect();
+        assert_eq!(head, expected[..5]);
+        assert_eq!(cdvd.read(reg::KEY_10 + 4), Some(expected[14]));
+        assert_eq!(cdvd.read(reg::KEY_VALID), Some(0x05));
+        assert_eq!(cdvd.read(reg::KEY_XOR), Some(0));
     }
 
     #[test]

@@ -161,3 +161,19 @@ fn iop_signals_the_ee_through_sif() {
     assert!(system.iop.cycles() > 0);
     assert!(system.iop.cycles() <= 2_000 / ps2_system::EE_CYCLES_PER_IOP_CYCLE);
 }
+
+#[test]
+fn ee_reaches_the_cdvd_registers_a_byte_at_a_time() {
+    const CDVD: u32 = 0x1f40_2000;
+    let mut system = system();
+    let bus = &mut system.bus;
+    assert_eq!(bus.read8(CDVD + 0x0f), 0x00, "disc type: no disc");
+    // S-command 0x03/0x00 (MechaCon version) issued from the EE side.
+    bus.write8(CDVD + 0x17, 0x00);
+    bus.write8(CDVD + 0x16, 0x03);
+    let version: Vec<u8> = (0..4).map(|_| bus.read8(CDVD + 0x18)).collect();
+    assert_eq!(version, [0x03, 0x06, 0x02, 0x00]);
+    // An N-command from the EE interrupts the IOP like one from the IOP.
+    bus.write8(CDVD + 0x04, 0x00);
+    assert_ne!(bus.iop_intc.stat() & (1 << 2), 0, "IOP CDVD interrupt");
+}

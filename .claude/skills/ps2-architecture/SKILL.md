@@ -27,6 +27,7 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | `0x1100_0000..0x1101_0000` | VU0/VU1 micro and data memory |
 | `0x1200_0000..0x1200_2000` | GS privileged registers |
 | `0x1a00_0000..0x1a01_0000` | DVE command interface ("BA0", 16-bit only; `system/src/dve.rs`, PCSX2's model) |
+| `0x1f40_2000..0x1f40_2100` | CDVD registers, 8-bit only (the OSD polls the disc type here; same `Cdvd` as the IOP side) |
 | `0x1c00_0000..0x1c20_0000` | IOP RAM (2 MiB) as seen from the EE |
 | `0x1fc0_0000..0x2000_0000` | BIOS ROM (4 MiB) |
 
@@ -76,7 +77,9 @@ crates/
   iop/       ps2-iop: R3000A core (load delay slots, COP0 mode stack/RFE,
              cache isolation). Talks to `ps2_iop::Bus`.
   cdvd/      ps2-cdvd: CDVD drive + MechaCon. Byte registers; N-commands
-             (seek/stop/pause/standby, CD and DVD reads, GetToc) over
+             (seek/stop/pause/standby, CD and DVD reads, GetToc, `0x0c`
+             ReadKey: PCSX2's serial-derived disc key in registers
+             `0x20..=0x39`, which the BIOS checks before booting) over
              `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF,
              dual-layer PTP from layer 1's volume descriptor); S-commands
              (version, RTC, NVRAM, config, IDs, `0x36` region params; a new NVRAM
