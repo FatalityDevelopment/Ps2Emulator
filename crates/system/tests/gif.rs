@@ -123,3 +123,26 @@ fn quadword_stores_to_the_gif_fifo_draw_directly() {
     }
     assert_eq!(pixel(&system, 10, 9), [0, 0xff, 0, 0xff]);
 }
+
+const GIF_MODE: u32 = 0x1000_3010;
+const GIF_STAT: u32 = 0x1000_3020;
+
+#[test]
+fn gif_mode_m3r_holds_path3_and_shows_in_stat() {
+    let mut system = system();
+    let packet = sprite_packet(RED);
+    store(&mut system, 0x10000, &packet);
+    system.bus.write32(D_CTRL, 1);
+    system.bus.write32(GIF_MODE, 1); // M3R
+    system.bus.write32(GIF_MADR, 0x10000);
+    system.bus.write32(GIF_QWC, packet.len() as u32);
+    system.bus.write32(GIF_CHCR, CHCR_STR);
+    system.run(10).unwrap();
+    assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "held by M3R");
+    assert_eq!(system.bus.read32(GIF_STAT) & 0x41, 0x41, "M3R and P3Q");
+
+    system.bus.write32(GIF_MODE, 0);
+    system.run(10).unwrap();
+    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(system.bus.read32(GIF_STAT), 0);
+}

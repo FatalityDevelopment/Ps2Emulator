@@ -15,6 +15,7 @@ use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
     dve::{self, Dve},
+    gif::{GIF_BASE, GIF_END, GifRegisters, GifWrite},
     intc::{Intc, Interrupt},
     iop_dma::IopDma,
     iop_intc::IopIntc,
@@ -44,6 +45,9 @@ pub(crate) const BIOS_END: u32 = 0x2000_0000;
 const GIF_FIFO: u32 = 0x1000_6000;
 /// End of the IPU register window (registers repeat every 0x100).
 const IPU_END: u32 = 0x1000_3000;
+/// GIF DMA channel and `CHCR.STR`, for `GIF_STAT.P3Q`.
+const GIF_CHANNEL: usize = 2;
+const DMA_STR: u32 = 1 << 8;
 /// VIF0/VIF1 register blocks.
 const VIF0_BASE: u32 = 0x1000_3800;
 const VIF1_BASE: u32 = 0x1000_3c00;
@@ -70,6 +74,8 @@ pub struct SystemBus {
     pub intc: Intc,
     /// DMA controller.
     pub dmac: Dmac,
+    /// GIF registers.
+    pub gif: GifRegisters,
     /// EE timers.
     pub timers: Timers,
     /// EE <-> IOP interface.
@@ -138,6 +144,7 @@ impl SystemBus {
             bios: Memory::from_bytes(bios.into_image()).expect("Bios guarantees BIOS_SIZE"),
             intc: Intc::default(),
             dmac: Dmac::default(),
+            gif: GifRegisters::default(),
             timers: Timers::default(),
             sif: Sif::default(),
             gs: Gs::default(),
@@ -431,6 +438,12 @@ impl SystemBus {
                 let value = self.ipu.read(addr & 0xf0);
                 Some(if addr & 4 != 0 { (value >> 32) as u32 } else { value as u32 })
             }
+            GIF_BASE..GIF_END => {
+                let gif_dma = self.dmac.channels[GIF_CHANNEL].chcr & DMA_STR != 0;
+                let m3p = self.vif[1].path3_masked();
+                let held = m3p || self.gif.path3_held();
+                self.gif.read(addr - GIF_BASE, m3p, gif_dma && held)
+            }
             VIF0_BASE..VIF_END => {
                 let unit = usize::from(addr >= VIF1_BASE);
                 Some(self.vif[unit].read(addr & 0x3ff))
@@ -459,6 +472,14 @@ impl SystemBus {
                 self.timers.write(addr, value, self.now, &mut self.scheduler);
                 true
             }
+            GIF_BASE..GIF_END => match self.gif.write(addr - GIF_BASE, value) {
+                GifWrite::Done => true,
+                GifWrite::Reset => {
+                    self.gs.reset_gif();
+                    true
+                }
+                GifWrite::Unhandled => false,
+            },
             VIF0_BASE..VIF_END => {
                 self.vif_register_write(usize::from(addr >= VIF1_BASE), addr & 0x3ff, value);
                 true

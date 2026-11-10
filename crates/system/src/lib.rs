@@ -9,6 +9,7 @@ pub mod dmac;
 pub mod dve;
 mod ee_dma;
 pub mod elf;
+pub mod gif;
 mod gif_dma;
 pub mod intc;
 pub mod iop_bus;
