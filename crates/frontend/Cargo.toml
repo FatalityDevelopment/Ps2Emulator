@@ -13,6 +13,7 @@ ps2-cdvd = { path = "../cdvd" }
 ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }
 minifb = "0.29"
+font8x8 = { version = "0.3", default-features = false }
 
 [lints]
 workspace = true
