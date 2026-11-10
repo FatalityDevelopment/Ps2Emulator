@@ -4,13 +4,19 @@
 //! the upper 64 bits of each tag go to the VIF before its data). Unlike
 //! the other channels a transfer can pause: when the VIF stalls (interrupt
 //! bit, invalid code, `FBRST`), the channel keeps `MADR`/`QWC`/`TADR` and
-//! resumes once `FBRST.STC` wakes the scheduler. Transfers from VIF1 to
-//! memory (`DIR` = 0) are not implemented and complete at once.
+//! resumes once `FBRST.STC` wakes the scheduler. VIF1 can also run the
+//! other way (`DIR` = 0, normal mode): it moves up to `QWC` quadwords of a
+//! GS local→host transfer to `MADR`, as PCSX2's `_VIF1chain` does.
 //!
 //! VIF1 can drain the MFIFO (see [`crate::mfifo`]); it then also pauses
 //! when the ring runs dry.
 
-use crate::{System, dmac::Ring, ee_dma::chcr, ee_dma::is_chain, mfifo::ChainState};
+use crate::{
+    System,
+    dmac::Ring,
+    ee_dma::{chcr, ee_write, is_chain},
+    mfifo::ChainState,
+};
 
 /// `CHCR.DIR`: from memory to the peripheral.
 const DIR_FROM_MEMORY: u32 = 1;
@@ -39,6 +45,9 @@ impl System {
             self.bus.vif_dma[unit] = ChainState::start(last_block);
         }
         if channel.chcr & DIR_FROM_MEMORY == 0 {
+            if unit == 1 {
+                self.vif1_download();
+            }
             self.finish_chain(unit, None);
             return;
         }
@@ -56,6 +65,19 @@ impl System {
             }
         }
         self.finish_chain(unit, ring);
+    }
+
+    /// Copies GS local→host data to memory: `min(QWC, data left)`
+    /// quadwords.
+    fn vif1_download(&mut self) {
+        let count = self.bus.dmac.channels[1].qwc.min(self.bus.gs.download_qwords());
+        for _ in 0..count {
+            let qword = self.bus.gs.read_download();
+            let channel = &mut self.bus.dmac.channels[1];
+            ee_write(&mut self.bus.ram, self.ee.scratchpad_mut(), channel.madr, qword);
+            channel.madr = channel.madr.wrapping_add(16);
+            channel.qwc -= 1;
+        }
     }
 
     /// Sends the current block. Returns `false` if the VIF stalled or the

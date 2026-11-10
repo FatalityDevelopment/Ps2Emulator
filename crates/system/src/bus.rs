@@ -385,6 +385,12 @@ impl SystemBus {
     /// IPU output FIFO take one quadword.
     fn io_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let mut out = [0u8; N];
+        // With its FIFO reversed, VIF1 hands out GS local→host data.
+        if N == 16 && addr & !0xf == VIF1_FIFO {
+            let qword = if self.vif[1].fifo_reversed() { self.gs.read_download() } else { 0 };
+            out.copy_from_slice(&qword.to_le_bytes()[..N]);
+            return out;
+        }
         if N == 16 && addr & !0xf == OUT_FIFO {
             let qword = self.ipu.pop_output().unwrap_or(0);
             out.copy_from_slice(&qword.to_le_bytes()[..N]);
@@ -457,7 +463,13 @@ impl SystemBus {
             }
             VIF0_BASE..VIF_END => {
                 let unit = usize::from(addr >= VIF1_BASE);
-                Some(self.vif[unit].read(addr & 0x3ff))
+                let mut value = self.vif[unit].read(addr & 0x3ff);
+                if unit == 1 && addr & 0x3ff == 0 && self.vif[1].fifo_reversed() {
+                    // STAT.FQC counts GS data waiting to be read.
+                    let fqc = self.gs.download_qwords().min(16);
+                    value = (value & !(0x1f << 24)) | (fqc << 24);
+                }
+                Some(value)
             }
             _ => self
                 .intc

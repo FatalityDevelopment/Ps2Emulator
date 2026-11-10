@@ -310,3 +310,57 @@ fn vu1_microprogram_transforms_a_vertex_and_xgkicks_it() {
     assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff], "drawn from the transformed vertex");
     assert_eq!(pixel(&system, 5, 5), [0, 0, 0, 0xff]);
 }
+
+/// GIF A+D packet writing `(register, value)` pairs.
+fn ad_packet(writes: &[(u64, u64)]) -> Vec<u128> {
+    let tag = (writes.len() as u128) | (1 << 15) | (1 << 60) | (0xe << 64);
+    let mut packet = vec![tag];
+    packet.extend(writes.iter().map(|&(r, v)| u128::from(v) | (u128::from(r) << 64)));
+    packet
+}
+
+const BITBLTBUF: u64 = 0x50;
+const TRXREG: u64 = 0x52;
+const TRXDIR: u64 = 0x53;
+const GIF_FIFO: u32 = 0x1000_6000;
+const STAT_FDR: u32 = 1 << 23;
+
+/// Uploads `pixels` as an 8×1 CT32 rectangle at block 64, then starts
+/// reading it back (`TRXDIR` = 1).
+fn start_download(system: &mut System, pixels: &[u32; 8]) {
+    let buffer = (64u64 << 32) | (1 << 48); // destination: block 64, width 64
+    let mut packet = ad_packet(&[(BITBLTBUF, buffer), (TRXREG, 8 | (1 << 32)), (TRXDIR, 0)]);
+    packet.push((2 << 58) | 2 | (1 << 15)); // IMAGE, 2 quadwords
+    packet.extend(pixels.chunks(4).map(|c| qword(c.try_into().unwrap())));
+    let source = 64 | (1 << 16); // source: block 64, width 64
+    packet.extend(ad_packet(&[(BITBLTBUF, source), (TRXDIR, 1)]));
+    for q in packet {
+        system.bus.write128(GIF_FIFO, q);
+    }
+    system.bus.write32(VIF1_STAT, STAT_FDR);
+}
+
+#[test]
+fn reversed_vif1_fifo_reads_gs_local_memory() {
+    let mut system = system();
+    let pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+    start_download(&mut system, &pixels);
+    assert_eq!(system.bus.read32(VIF1_STAT) >> 24 & 0x1f, 2, "FQC");
+    assert_eq!(system.bus.read128(VIF1_FIFO), qword([1, 2, 3, 4]));
+    assert_eq!(system.bus.read128(VIF1_FIFO), qword([5, 6, 7, 8]));
+    assert_eq!(system.bus.read32(VIF1_STAT) >> 24 & 0x1f, 0, "drained");
+}
+
+#[test]
+fn vif1_dma_to_memory_downloads_from_the_gs() {
+    let mut system = system();
+    let pixels = [9, 10, 11, 12, 13, 14, 15, 16];
+    start_download(&mut system, &pixels);
+    system.bus.write32(VIF1_MADR, 0x70000);
+    system.bus.write32(VIF1_QWC, 2);
+    system.bus.write32(VIF1_CHCR, CHCR_STR); // DIR = 0
+    system.run(10).unwrap();
+    assert_eq!(system.bus.read128(0x70000), qword([9, 10, 11, 12]));
+    assert_eq!(system.bus.read128(0x70010), qword([13, 14, 15, 16]));
+    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
+}
