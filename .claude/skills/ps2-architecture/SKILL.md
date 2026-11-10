@@ -80,7 +80,9 @@ crates/
              `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF,
              dual-layer PTP from layer 1's volume descriptor); S-commands
              (version, RTC, NVRAM, config, IDs, `0x36` region params; a new NVRAM
-             gets PCSX2's PStwo region defaults for the BIOS region); 1 KiB NVRAM; RTC in
+             gets PCSX2's PStwo region defaults for the BIOS region;
+             `0x80..=0x88`/`0x8f` memory card auth always succeeds, as in
+             PCSX2, otherwise MCMAN sees no PS2 card); 1 KiB NVRAM; RTC in
              emulated time. Reads/seeks/stop are timed jobs (`timing.rs`:
              PCSX2's spin-up, seek, rotation and CLV/CAV sector model, in
              EE cycles) pumped by `system/src/cdvd_dma.rs` (IOP DMA channel
