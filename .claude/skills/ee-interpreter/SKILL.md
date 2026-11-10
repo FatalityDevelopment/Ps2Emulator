@@ -82,7 +82,8 @@ description: How to add, fix or review Emotion Engine (R5900) instructions in cr
 cargo run --release -p ps2 -- bios path/to/bios.bin --steps 5000000 --trace 40
 ```
 
-Prints console output (KPUTCHAR), the last 40 instructions disassembled,
+Prints console output (KPUTCHAR), the IOP console (module `Kprintf` and
+stdout output), the last 40 instructions disassembled,
 the most-hit unhandled MMIO addresses and where execution stopped.
 
 ## Known gaps (good next tasks)
