@@ -75,6 +75,11 @@ impl System {
         self.ee.step(&mut self.bus)
     }
 
+    /// Display timing: field and vertical blank lengths in EE cycles.
+    pub fn timing(&self) -> VideoTiming {
+        self.timing
+    }
+
     /// Executes up to `count` EE instructions, stopping at the first error.
     pub fn run(&mut self, count: u64) -> Result<(), EeError> {
         for _ in 0..count {

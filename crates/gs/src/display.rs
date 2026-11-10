@@ -15,7 +15,17 @@ pub struct Frame {
 
 /// Reads read circuit `DISPFB`/`DISPLAY` values as a frame, or `None` if the
 /// format is unsupported or the size is degenerate.
-pub(crate) fn capture(memory: &LocalMemory, dispfb: u64, display: u64) -> Option<Frame> {
+///
+/// In interlaced field mode (`SMODE2.INT` and `FFMD`, `field_mode`) the
+/// CRTC reads one line of memory per field line: half the display height
+/// (rounded up, as PCSX2 does). Each line read is shown on both fields, so
+/// it is doubled here and the frame keeps the display's size and aspect.
+pub(crate) fn capture(
+    memory: &LocalMemory,
+    dispfb: u64,
+    display: u64,
+    field_mode: bool,
+) -> Option<Frame> {
     let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
     let (base, width_64, format) =
         (field(dispfb, 0, 0x1ff) * 32, field(dispfb, 9, 0x3f), field(dispfb, 15, 0x1f) as u8);
@@ -30,9 +40,16 @@ pub(crate) fn capture(memory: &LocalMemory, dispfb: u64, display: u64) -> Option
     let buffer = Buffer { base, width: width_64, psm: format };
     let sixteen = psm::bits_per_pixel(format) == 16;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let row_bytes = (width * 4) as usize;
     for y in 0..height {
+        if field_mode && y % 2 == 1 {
+            // The second field shows the line the first field just read.
+            rgba.extend_from_within(rgba.len() - row_bytes..);
+            continue;
+        }
+        let line = if field_mode { y / 2 } else { y };
         for x in 0..width {
-            let value = memory.read(buffer, x0 + x, y0 + y);
+            let value = memory.read(buffer, x0 + x, y0 + line);
             let [r, g, b] = if sixteen { rgb_from_16(value) } else { rgb_from_32(value) };
             rgba.extend_from_slice(&[r, g, b, 0xff]);
         }
@@ -62,7 +79,26 @@ mod tests {
         memory.write(buffer, 1, 0, 0x7c00 | (0x10 << 5) | 0x1f, 0);
         let dispfb = (1 << 9) | (u64::from(psm::CT16) << 15);
         let display = (3u64 << 32) | (1u64 << 44); // 4×2
-        let frame = capture(&memory, dispfb, display).unwrap();
+        let frame = capture(&memory, dispfb, display, false).unwrap();
         assert_eq!(&frame.rgba[4..8], &[0xf8, 0x80, 0xf8, 0xff]);
+    }
+
+    #[test]
+    fn field_mode_reads_half_the_lines_and_shows_each_twice() {
+        let mut memory = LocalMemory::default();
+        let buffer = Buffer { base: 0, width: 1, psm: psm::CT32 };
+        for y in 0..4 {
+            memory.write(buffer, 0, y, 0x10 * (y + 1), 0);
+        }
+        let dispfb = (1 << 9) | (u64::from(psm::CT32) << 15);
+        let display = 3u64 << 44; // 1×4
+        let red = |frame: &Frame| frame.rgba.chunks(4).map(|p| p[0]).collect::<Vec<_>>();
+        let frame = capture(&memory, dispfb, display, true).unwrap();
+        assert_eq!((frame.width, frame.height), (1, 4));
+        assert_eq!(red(&frame), [0x10, 0x10, 0x20, 0x20], "lines 0 and 1, doubled");
+        assert_eq!(
+            red(&capture(&memory, dispfb, display, false).unwrap()),
+            [0x10, 0x20, 0x30, 0x40]
+        );
     }
 }
