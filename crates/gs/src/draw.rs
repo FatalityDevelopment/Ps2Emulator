@@ -11,7 +11,7 @@
 
 use crate::memory::{Buffer, LocalMemory, psm};
 use crate::pixel::{self, AlphaFail};
-use crate::texture::{Clut, Tex0, Texture, TextureState};
+use crate::texture::{Clut, Sampler, Tex0, Texture, TextureState};
 
 /// General-purpose register addresses (A+D / REGLIST).
 pub mod reg {
@@ -334,23 +334,20 @@ impl DrawState {
             return;
         }
         let attributes = self.attributes();
-        let texture = (attributes & attr::TME != 0).then_some(TextureState {
-            tex0: Tex0(context.tex0),
-            tex1: context.tex1,
-            clamp: context.clamp,
-            texa: self.texa,
+        let texture = (attributes & attr::TME != 0).then(|| {
+            Sampler::new(TextureState {
+                tex0: Tex0(context.tex0),
+                tex1: context.tex1,
+                clamp: context.clamp,
+                texa: self.texa,
+            })
         });
-        let mut target = Target {
-            memory,
-            clut: &self.clut,
-            context,
-            texture,
-            fst: attributes & attr::FST != 0,
-            fogcol: (attributes & attr::FGE != 0).then_some(self.fogcol),
-            blend: attributes & attr::ABE != 0,
-            pabe: self.pabe,
-            colclamp: self.colclamp,
-        };
+        let mut target = Target::new(memory, &self.clut, context, texture);
+        target.fst = attributes & attr::FST != 0;
+        target.fogcol = (attributes & attr::FGE != 0).then_some(self.fogcol);
+        target.blend = attributes & attr::ABE != 0;
+        target.pabe = self.pabe;
+        target.colclamp = self.colclamp;
         // Flat shading takes the colour of the last vertex.
         let last = vertices[vertices.len() - 1];
         let flat = |v: Vertex| {
@@ -366,13 +363,50 @@ impl DrawState {
     }
 }
 
-/// A frame buffer being drawn into.
+/// The depth buffer of a primitive with depth testing enabled.
+#[derive(Debug, Clone, Copy)]
+struct Depth {
+    buffer: Buffer,
+    /// Largest storable depth; interpolated Z is clamped to it.
+    max: f64,
+    /// `TEST.ZTST`.
+    method: u64,
+    /// Depth writes enabled (`ZBUF.ZMSK` clear).
+    write: bool,
+}
+
+/// The alpha test of a primitive with `TEST.ATE` set.
+#[derive(Debug, Clone, Copy)]
+struct AlphaTest {
+    method: u64,
+    reference: u8,
+    fail: AlphaFail,
+}
+
+/// A frame buffer being drawn into, with every register a pixel needs
+/// decoded once per primitive.
 struct Target<'a> {
     memory: &'a mut LocalMemory,
     clut: &'a Clut,
-    context: Context,
-    /// Texture registers when `TME` is set.
-    texture: Option<TextureState>,
+    /// Inclusive scissor rectangle in pixels: (x0, x1, y0, y1).
+    scissor: (i32, i32, i32, i32),
+    frame: Buffer,
+    /// The frame holds 16-bit colours.
+    sixteen: bool,
+    /// `FBMSK`: frame bits left unchanged.
+    frame_mask: u32,
+    alpha_test: Option<AlphaTest>,
+    /// `DATE`: the stored alpha bit pixels must match (`DATM`).
+    destination_alpha: Option<bool>,
+    /// Depth test and write, when `ZTE` is set. `ZTE` = 0 is prohibited;
+    /// like PCSX2, it disables both.
+    depth: Option<Depth>,
+    /// `ALPHA`: the blend equation.
+    alpha: u64,
+    /// `FBA`: force bit 7 of the written alpha.
+    fba: bool,
+    /// The texture when `TME` is set.
+    texture: Option<Sampler>,
     /// Texture coordinates are `UV` texels rather than `STQ`.
     fst: bool,
     /// `FOGCOL` when fogging (`FGE`).
@@ -385,38 +419,85 @@ struct Target<'a> {
     colclamp: bool,
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    fn new(
+        memory: &'a mut LocalMemory,
+        clut: &'a Clut,
+        context: Context,
+        texture: Option<Sampler>,
+    ) -> Self {
+        let test = context.test;
+        let frame = context.frame_buffer();
+        let depth = (test & (1 << 16) != 0).then(|| {
+            let buffer = context.depth_buffer();
+            let max = match psm::bits_per_pixel(buffer.psm) {
+                32 => f64::from(u32::MAX),
+                24 => f64::from(0xff_ffffu32),
+                _ => f64::from(0xffffu32),
+            };
+            Depth { buffer, max, method: test >> 17, write: !context.depth_masked() }
+        });
+        Self {
+            memory,
+            clut,
+            scissor: context.scissor(),
+            frame,
+            sixteen: psm::bits_per_pixel(frame.psm) == 16,
+            frame_mask: context.frame_mask(),
+            alpha_test: (test & 1 != 0).then(|| AlphaTest {
+                method: test >> 1,
+                reference: (test >> 4) as u8,
+                fail: AlphaFail::from_test(test),
+            }),
+            // CT24 frames have no alpha bit to test.
+            destination_alpha: (test & (1 << 14) != 0 && frame.psm != psm::CT24)
+                .then_some(test & (1 << 15) != 0),
+            depth,
+            alpha: context.alpha,
+            fba: context.fba,
+            texture,
+            fst: false,
+            fogcol: None,
+            blend: false,
+            pabe: false,
+            colclamp: false,
+        }
+    }
+
     /// Shades and writes one pixel with interpolated `values`.
+    #[inline]
     fn plot(&mut self, x: i32, y: i32, values: &[f64; value::COUNT]) {
-        let (x0, x1, y0, y1) = self.context.scissor();
-        if x < x0 || x > x1 || y < y0 || y > y1 || x < 0 || y < 0 {
+        // The scissor's minimum is never negative, so this also rejects
+        // pixels left of or above the frame.
+        let (x0, x1, y0, y1) = self.scissor;
+        if x < x0 || x > x1 || y < y0 || y > y1 {
             return;
         }
         let vertex = Vertex { x, y, values: *values }.rgba();
         let rgba = match self.texture {
-            Some(state) => {
+            Some(sampler) => {
                 let (s, t, q) = (values[value::S], values[value::T], values[value::Q]);
                 let (u, v) = if self.fst {
                     (s, t)
                 } else {
-                    let (width, height) = state.tex0.size();
-                    (s / q * f64::from(width), t / q * f64::from(height))
+                    let (width, height) = sampler.size();
+                    (s / q * width, t / q * height)
                 };
-                let texture = Texture { memory: self.memory, clut: self.clut, state };
+                let texture = Texture { memory: self.memory, clut: self.clut, sampler };
                 texture.shade(u, v, q, vertex)
             }
             None => vertex,
         };
-        let rgba = match self.fogcol {
+        let mut rgba = match self.fogcol {
             Some(fogcol) => pixel::fog(rgba, values[value::F] as u8, fogcol),
             None => rgba,
         };
-        let context = self.context;
-        let test = context.test;
-        let (mut write_frame, mut write_depth) = (true, test & (1 << 16) != 0);
-        let mut keep = context.frame_mask();
-        if test & 1 != 0 && !pixel::alpha_test(test >> 1, rgba[3], (test >> 4) as u8) {
-            match AlphaFail::from_test(test) {
+        let (mut write_frame, mut write_depth) = (true, true);
+        let mut keep = self.frame_mask;
+        if let Some(test) = self.alpha_test
+            && !pixel::alpha_test(test.method, rgba[3], test.reference)
+        {
+            match test.fail {
                 AlphaFail::Keep => return,
                 AlphaFail::FrameOnly => write_depth = false,
                 AlphaFail::DepthOnly => write_frame = false,
@@ -428,45 +509,42 @@ impl Target<'_> {
         }
 
         let (x, y) = (x as u32, y as u32);
-        let frame = context.frame_buffer();
-        let sixteen = psm::bits_per_pixel(frame.psm) == 16;
-        let stored = self.memory.read(frame, x, y);
+        let frame = self.frame;
+        let blend = self.blend && !(self.pabe && rgba[3] < 0x80);
+        // The stored pixel is only needed for DATE and blending.
+        let stored = if self.destination_alpha.is_some() || (write_frame && blend) {
+            self.memory.read(frame, x, y)
+        } else {
+            0
+        };
         // Destination alpha test (DATE/DATM) on the stored alpha bit.
-        if test & (1 << 14) != 0 && frame.psm != psm::CT24 {
-            let bit = if sixteen { stored & 0x8000 != 0 } else { stored & 0x8000_0000 != 0 };
-            if bit != (test & (1 << 15) != 0) {
+        if let Some(datm) = self.destination_alpha {
+            let bit = if self.sixteen { stored & 0x8000 != 0 } else { stored & 0x8000_0000 != 0 };
+            if bit != datm {
                 return;
             }
         }
-        // ZTE = 0 is prohibited; like PCSX2, it disables test and write.
-        if test & (1 << 16) != 0 {
-            let depth = context.depth_buffer();
-            let max = match psm::bits_per_pixel(depth.psm) {
-                32 => f64::from(u32::MAX),
-                24 => f64::from(0xff_ffffu32),
-                _ => f64::from(0xffffu32),
-            };
-            let z = values[value::Z].clamp(0.0, max) as u32;
-            if !pixel::depth_test(test >> 17, z, self.memory.read(depth, x, y)) {
+        if let Some(depth) = self.depth {
+            let z = values[value::Z].clamp(0.0, depth.max) as u32;
+            if !pixel::depth_test(depth.method, z, self.memory.read(depth.buffer, x, y)) {
                 return;
             }
-            if write_depth && !context.depth_masked() {
-                self.memory.write(depth, x, y, z, 0);
+            if write_depth && depth.write {
+                self.memory.write(depth.buffer, x, y, z, 0);
             }
         }
         if !write_frame {
             return;
         }
 
-        let mut rgba = rgba;
-        if self.blend && !(self.pabe && rgba[3] < 0x80) {
+        if blend {
             let destination = expand_frame(stored, frame.psm);
-            rgba = pixel::blend(rgba, destination, context.alpha, self.colclamp);
+            rgba = pixel::blend(rgba, destination, self.alpha, self.colclamp);
         }
-        if context.fba {
+        if self.fba {
             rgba[3] |= 0x80;
         }
-        let (colour, keep) = if sixteen {
+        let (colour, keep) = if self.sixteen {
             (to_16(u32::from_le_bytes(rgba)), to_16(keep))
         } else {
             (u32::from_le_bytes(rgba), keep)
@@ -480,14 +558,18 @@ impl Target<'_> {
 
     /// Sprites cover `[x0, x1) × [y0, y1)` in pixel centres with the colour
     /// and Z of the second vertex; texture coordinates are interpolated.
+    /// Only pixels inside the scissor are visited.
     fn sprite(&mut self, a: Vertex, b: Vertex) {
         let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
         let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        let (sx0, sx1, sy0, sy1) = self.scissor;
+        let columns = ceil(x0).max(sx0)..ceil(x1).min(sx1 + 1);
+        let rows = ceil(y0).max(sy0)..ceil(y1).min(sy1 + 1);
         let mut values = b.values;
-        for y in ceil(y0)..ceil(y1) {
+        for y in rows {
             let ty = f64::from(y * 16 - a.y) / f64::from(b.y - a.y);
             values[value::T] = a.values[value::T] + (b.values[value::T] - a.values[value::T]) * ty;
-            for x in ceil(x0)..ceil(x1) {
+            for x in columns.clone() {
                 let tx = f64::from(x * 16 - a.x) / f64::from(b.x - a.x);
                 for k in [value::S, value::Q] {
                     values[k] = a.values[k] + (b.values[k] - a.values[k]) * tx;
@@ -521,27 +603,34 @@ impl Target<'_> {
         let (b, c, area) = if area < 0 { (c, b, -area) } else { (b, c, area) };
         let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
         let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
-        let (sx0, sx1, sy0, sy1) = self.context.scissor();
-        let x_range = ceil(x0).max(sx0)..=(ceil(x1) - 1).min(sx1);
-        let y_range = ceil(y0).max(sy0)..=(ceil(y1) - 1).min(sy1);
+        let (sx0, sx1, sy0, sy1) = self.scissor;
+        let (left, right) = (ceil(x0).max(sx0), (ceil(x1) - 1).min(sx1));
+        let (top, bottom) = (ceil(y0).max(sy0), (ceil(y1) - 1).min(sy1));
+        if left > right || top > bottom {
+            return;
+        }
+        let edges = [Edge::new(b, c), Edge::new(c, a), Edge::new(a, b)];
         let area = area as f64;
-        for y in y_range {
-            for x in x_range.clone() {
-                let (px, py) = (x * 16, y * 16);
-                let w0 = edge(b, c, px, py);
-                let w1 = edge(c, a, px, py);
-                let w2 = edge(a, b, px, py);
-                let inside = covers(w0, b, c) && covers(w1, c, a) && covers(w2, a, b);
-                if !inside {
-                    continue;
+        // Edge values at the first pixel of the row, stepped exactly.
+        let mut row = edges.map(|e| e.at(left * 16, top * 16));
+        for y in top..=bottom {
+            let mut w = row;
+            for x in left..=right {
+                if edges[0].covers(w[0]) && edges[1].covers(w[1]) && edges[2].covers(w[2]) {
+                    // Offsets from `a` keep flat values exact.
+                    let (l1, l2) = (w[1] as f64 / area, w[2] as f64 / area);
+                    let values = std::array::from_fn(|k| {
+                        let base = a.values[k];
+                        base + (b.values[k] - base) * l1 + (c.values[k] - base) * l2
+                    });
+                    self.plot(x, y, &values);
                 }
-                // Offsets from `a` keep flat values exact.
-                let (l1, l2) = (w1 as f64 / area, w2 as f64 / area);
-                let values = std::array::from_fn(|k| {
-                    let base = a.values[k];
-                    base + (b.values[k] - base) * l1 + (c.values[k] - base) * l2
-                });
-                self.plot(x, y, &values);
+                for (w, e) in w.iter_mut().zip(&edges) {
+                    *w += e.step_x;
+                }
+            }
+            for (w, e) in row.iter_mut().zip(&edges) {
+                *w += e.step_y;
             }
         }
     }
@@ -577,13 +666,44 @@ fn edge(a: Vertex, b: Vertex, px: i32, py: i32) -> i64 {
     i64::from(b.x - a.x) * i64::from(py - a.y) - i64::from(b.y - a.y) * i64::from(px - a.x)
 }
 
-/// Top-left fill rule: pixels exactly on an edge belong to top/left edges.
-///
-/// With the orientation chosen in `triangle` (interior positive, y down), a
-/// top edge is horizontal running right and a left edge runs upwards.
-fn covers(w: i64, a: Vertex, b: Vertex) -> bool {
-    let top_left = (a.y == b.y && b.x > a.x) || b.y < a.y;
-    w > 0 || (w == 0 && top_left)
+/// A triangle edge from `a` to `b`, evaluated incrementally: [`edge`] is
+/// linear in the pixel position, so stepping one pixel adds a constant.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    a: Vertex,
+    b: Vertex,
+    /// Change of the edge value one pixel to the right.
+    step_x: i64,
+    /// Change of the edge value one pixel down.
+    step_y: i64,
+    /// Top-left fill rule: pixels exactly on an edge belong to top/left
+    /// edges. With the orientation chosen in `triangle` (interior positive,
+    /// y down), a top edge is horizontal running right and a left edge
+    /// runs upwards.
+    top_left: bool,
+}
+
+impl Edge {
+    fn new(a: Vertex, b: Vertex) -> Self {
+        Self {
+            a,
+            b,
+            step_x: -16 * i64::from(b.y - a.y),
+            step_y: 16 * i64::from(b.x - a.x),
+            top_left: (a.y == b.y && b.x > a.x) || b.y < a.y,
+        }
+    }
+
+    /// The edge value at (`px`, `py`) in 12.4 fixed point.
+    fn at(&self, px: i32, py: i32) -> i64 {
+        edge(self.a, self.b, px, py)
+    }
+
+    /// Whether a pixel with edge value `w` is on the inner side.
+    #[inline]
+    fn covers(&self, w: i64) -> bool {
+        w > 0 || (w == 0 && self.top_left)
+    }
 }
 
 fn ceil(fixed: i32) -> i32 {
@@ -873,5 +993,112 @@ mod tests {
         state.write(reg::XYZ2, xyz(1, 0), &mut memory); // F = 255: no fog
         assert_eq!(pixel(&memory, 0, 0), 0x00ff_0000);
         assert_eq!(pixel(&memory, 1, 0), 0x0000_00fe);
+    }
+
+    /// FNV-1a over local memory.
+    fn checksum(memory: &LocalMemory) -> u64 {
+        memory.words().iter().fold(0xcbf2_9ce4_8422_2325, |hash, &word| {
+            (hash ^ u64::from(word)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    fn st(s: f32, t: f32) -> u64 {
+        u64::from(s.to_bits()) | (u64::from(t.to_bits()) << 32)
+    }
+
+    /// Draws a scene through every rasterizer path: primitives crossing
+    /// the scissor and the negative half plane, flat and Gouraud shading,
+    /// UV and STQ texturing with LOD-selected filters, blending, depth,
+    /// fog, lines, points, strips, fans and a 16-bit frame.
+    fn scene() -> LocalMemory {
+        let (mut state, mut memory) = state();
+        let texture = Buffer { base: 0x1000, width: 1, psm: psm::CT32 };
+        for y in 0..16 {
+            for x in 0..16 {
+                let texel = 0x8000_0000 | ((x ^ y) << 16) | ((y * 17) << 8) | (x * 13);
+                memory.write(texture, x, y, texel, 0);
+            }
+        }
+        // TBP0 0x1000, TBW 1, CT32, 16×16, TCC, modulate.
+        let tex0 = 0x1000 | (1 << 14) | (4 << 26) | (4 << 30) | (1 << 34);
+        state.write(reg::TEX0_1, tex0, &mut memory);
+        state.write(reg::ZBUF_1, 0x100, &mut memory);
+        state.write(reg::SCISSOR_1, 20 | (600 << 16) | (10 << 32) | (400 << 48), &mut memory);
+        state.write(reg::XYOFFSET_1, (40 * 16) | ((30 * 16) << 32), &mut memory);
+
+        // Sprites and triangles over the scissor edges.
+        state.write(reg::PRIM, u64::from(prim::SPRITE), &mut memory);
+        square(&mut state, &mut memory, 0, 0, 0x8020_4060, 0);
+        state.write(reg::RGBAQ, 0x8011_2233, &mut memory);
+        state.write(reg::XYZ2, xyz(-30, -20) | (5 << 32), &mut memory);
+        state.write(reg::XYZ2, xyz(700, 500) | (5 << 32), &mut memory);
+        state.write(reg::TEST_1, (1 << 16) | (2 << 17), &mut memory); // ZTE, GEQUAL
+        state.write(reg::PRIM, u64::from(prim::TRIANGLE) | attr::IIP, &mut memory);
+        let corners = [(0x80ff_0000, (-50, 0), 10), (0x4000_ff00, (500, 50), 900)];
+        for (rgba, (x, y), z) in corners.into_iter().chain([(0xff00_00ff, (100, 480), 300)]) {
+            state.write(reg::RGBAQ, rgba, &mut memory);
+            state.write(reg::XYZ2, xyz(x, y) | (z << 32), &mut memory);
+        }
+        state.write(reg::PRIM, u64::from(prim::TRIANGLE_STRIP), &mut memory);
+        for (x, y) in [(300, 100), (300, 150), (380, 90), (390, 170), (470, 120)] {
+            state.write(reg::RGBAQ, ((x as u64) << 8) | 0x8000_0000, &mut memory);
+            state.write(reg::XYZ2, xyz(x, y) | (950 << 32), &mut memory);
+        }
+        state.write(reg::PRIM, u64::from(prim::TRIANGLE_FAN) | attr::IIP | attr::FGE, &mut memory);
+        state.write(reg::FOGCOL, 0x0030_6090, &mut memory);
+        let fan = [(150, 300), (200, 260), (230, 320), (180, 380), (120, 350)];
+        for (n, (x, y)) in (0u64..).zip(fan) {
+            state.write(reg::RGBAQ, 0x8000_00ff | ((n * 40) << 8), &mut memory);
+            state.write(reg::XYZF2, xyz(x, y) | (960 << 32) | ((n * 60) << 56), &mut memory);
+        }
+
+        // Textured, blended triangles: UV, then STQ with bilinear
+        // magnification and nearest minification chosen by the LOD.
+        state.write(reg::ALPHA_1, 0b01_00_01_00, &mut memory);
+        let uv_prim = u64::from(prim::TRIANGLE) | attr::TME | attr::FST | attr::ABE | attr::IIP;
+        state.write(reg::PRIM, uv_prim, &mut memory);
+        for ((u, v), (x, y)) in [((0, 0), (10, 10)), ((16, 0), (200, 20)), ((0, 16), (30, 220))] {
+            state.write(reg::RGBAQ, 0x6080_80c0, &mut memory);
+            state.write(reg::UV, (u * 16) | ((v * 16) << 16), &mut memory);
+            state.write(reg::XYZ2, xyz(x, y) | (970 << 32), &mut memory);
+        }
+        state.write(reg::TEX1_1, 1 << 5, &mut memory);
+        state.write(reg::CLAMP_1, 1 | (1 << 2), &mut memory);
+        state.write(reg::PRIM, u64::from(prim::TRIANGLE) | attr::TME | attr::IIP, &mut memory);
+        let stq = [((0.0, 0.0, 1.0), (250, 200)), ((4.0, 0.0, 4.0), (560, 230))];
+        for ((s, t, q), (x, y)) in stq.into_iter().chain([((0.0, 0.5, 0.5), (300, 390))]) {
+            state.write(reg::ST, st(s, t), &mut memory);
+            state.write(reg::RGBAQ, 0x8080_8080 | (u64::from(f32::to_bits(q)) << 32), &mut memory);
+            state.write(reg::XYZ2, xyz(x, y) | (980 << 32), &mut memory);
+        }
+        state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::TME | attr::FST, &mut memory);
+        state.write(reg::UV, 0, &mut memory);
+        state.write(reg::XYZ2, xyz(-10, 380) | (990 << 32), &mut memory);
+        state.write(reg::UV, (16 * 16) | ((16 * 16) << 16), &mut memory);
+        state.write(reg::XYZ2, xyz(90, 440) | (990 << 32), &mut memory);
+
+        // Lines and points, then a blended sprite into a 16-bit frame.
+        state.write(reg::TEST_1, 0, &mut memory);
+        state.write(reg::PRIM, u64::from(prim::LINE_STRIP) | attr::IIP, &mut memory);
+        for (x, y) in [(5, 5), (620, 40), (330, 470)] {
+            state.write(reg::RGBAQ, 0x80ff_ffff ^ (x as u64), &mut memory);
+            state.write(reg::XYZ2, xyz(x, y), &mut memory);
+        }
+        state.write(reg::PRIM, u64::from(prim::POINT), &mut memory);
+        state.write(reg::XYZ2, xyz(41, 77), &mut memory);
+        state.write(reg::FRAME_1, 0x80 | (10 << 16) | (0x02 << 24), &mut memory);
+        state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::ABE, &mut memory);
+        square(&mut state, &mut memory, 30, 30, 0x40ff_8040, 0);
+        memory
+    }
+
+    /// Pins the rasterizer's exact output, so speedups can be checked to
+    /// leave every pixel unchanged.
+    #[test]
+    fn rasterizer_output_is_unchanged() {
+        let memory = scene();
+        let written = memory.words().iter().filter(|&&word| word != 0).count();
+        assert!(written > 200_000, "the scene covers most of the frame ({written} words)");
+        assert_eq!(checksum(&memory), 6_587_464_666_638_115_407);
     }
 }

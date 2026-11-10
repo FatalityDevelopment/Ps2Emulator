@@ -175,34 +175,108 @@ pub(crate) struct TextureState {
     pub(crate) texa: u64,
 }
 
+/// How a primitive picks between nearest and bilinear filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    /// The same filter for every pixel (`true` = bilinear).
+    Fixed(bool),
+    /// Chosen per pixel from the LOD, which depends on `Q`.
+    ByLod,
+}
+
+/// Texture registers decoded once per primitive, so that sampling a
+/// texel does no register decoding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sampler {
+    tex0: Tex0,
+    tex1: u64,
+    texa: u64,
+    buffer: Buffer,
+    /// Texture size in texels.
+    size: (i32, i32),
+    /// `CLAMP` wrap mode, minimum and maximum, for U then V.
+    wrap: [(u64, i32, i32); 2],
+    /// Format of the colours texels expand from (the CLUT's when indexed).
+    colour_format: u8,
+    indexed: bool,
+    filter: Filter,
+}
+
+impl Sampler {
+    pub(crate) fn new(state: TextureState) -> Self {
+        let TextureState { tex0, tex1, clamp, texa } = state;
+        let (width, height) = tex0.size();
+        let field = |shift: u32| ((clamp >> shift) & 0x3ff) as i32;
+        let magnify = tex1 & (1 << 5) != 0;
+        let minify = matches!((tex1 >> 6) & 7, 1 | 4 | 5);
+        // With LCM the LOD is the constant K; otherwise it only matters
+        // when magnification and minification filter differently.
+        let filter = if tex1 & 1 != 0 {
+            Filter::Fixed(if lod_k(tex1) <= 0.0 { magnify } else { minify })
+        } else if magnify == minify {
+            Filter::Fixed(magnify)
+        } else {
+            Filter::ByLod
+        };
+        let indexed = tex0.indexed();
+        let colour_format = match (indexed, tex0.clut_32()) {
+            (false, _) => tex0.buffer().psm,
+            (true, true) => tex0.cpsm(),
+            (true, false) => psm::CT16,
+        };
+        Self {
+            tex0,
+            tex1,
+            texa,
+            buffer: tex0.buffer(),
+            size: (width as i32, height as i32),
+            wrap: [(clamp & 3, field(4), field(14)), ((clamp >> 2) & 3, field(24), field(34))],
+            colour_format,
+            indexed,
+            filter,
+        }
+    }
+
+    /// Texture size in texels, for scaling normalised `S`/`T`.
+    pub(crate) fn size(&self) -> (f64, f64) {
+        (f64::from(self.size.0), f64::from(self.size.1))
+    }
+
+    /// Whether the LOD selects a linear filter (`TEX1.MMAG`/`MMIN`).
+    fn linear(&self, q: f64) -> bool {
+        match self.filter {
+            Filter::Fixed(linear) => linear,
+            Filter::ByLod => {
+                let tex1 = self.tex1;
+                let l = ((tex1 >> 19) & 3) as i32;
+                let lod = (1.0 / q.abs()).log2() * f64::from(1 << l) + lod_k(tex1);
+                if lod <= 0.0 { tex1 & (1 << 5) != 0 } else { matches!((tex1 >> 6) & 7, 1 | 4 | 5) }
+            }
+        }
+    }
+}
+
+/// `TEX1.K`, the LOD bias (signed 7.4 fixed point).
+fn lod_k(tex1: u64) -> f64 {
+    f64::from((((tex1 >> 32) & 0xfff) as i32) << 20 >> 20) / 16.0
+}
+
 /// A texture ready to be sampled.
 pub(crate) struct Texture<'a> {
     pub(crate) memory: &'a LocalMemory,
     pub(crate) clut: &'a Clut,
-    pub(crate) state: TextureState,
+    pub(crate) sampler: Sampler,
 }
 
 impl Texture<'_> {
     /// Samples at texel coordinates (`u`, `v`), `q` being the perspective
     /// divisor used for the LOD (1 for `UV` coordinates), and applies the
     /// texture function to the vertex colour.
+    #[inline]
     pub(crate) fn shade(&self, u: f64, v: f64, q: f64, vertex: [u8; 4]) -> [u8; 4] {
-        let texel = if self.linear(q) { self.bilinear(u, v) } else { self.nearest(u, v) };
-        function(texel, vertex, self.state.tex0)
-    }
-
-    /// Whether the LOD selects a linear filter (`TEX1.MMAG`/`MMIN`).
-    fn linear(&self, q: f64) -> bool {
-        let tex1 = self.state.tex1;
-        // K is signed 7.4 fixed point.
-        let k = f64::from((((tex1 >> 32) & 0xfff) as i32) << 20 >> 20) / 16.0;
-        let lod = if tex1 & 1 != 0 {
-            k
-        } else {
-            let l = ((tex1 >> 19) & 3) as i32;
-            (1.0 / q.abs()).log2() * f64::from(1 << l) + k
-        };
-        if lod <= 0.0 { tex1 & (1 << 5) != 0 } else { matches!((tex1 >> 6) & 7, 1 | 4 | 5) }
+        let linear = self.sampler.linear(q);
+        let texel = if linear { self.bilinear(u, v) } else { self.nearest(u, v) };
+        function(texel, vertex, self.sampler.tex0)
     }
 
     fn nearest(&self, u: f64, v: f64) -> [u8; 4] {
@@ -224,23 +298,15 @@ impl Texture<'_> {
     }
 
     /// The texel at integer coordinates after the `CLAMP` wrap modes.
+    #[inline]
     fn texel(&self, u: i32, v: i32) -> [u8; 4] {
-        let clamp = self.state.clamp;
-        let tex0 = self.state.tex0;
-        let (width, height) = tex0.size();
-        let field = |shift: u32| ((clamp >> shift) & 0x3ff) as i32;
-        let u = wrap(u, width as i32, clamp & 3, field(4), field(14));
-        let v = wrap(v, height as i32, (clamp >> 2) & 3, field(24), field(34));
-        let buffer = tex0.buffer();
-        let raw = self.memory.read(buffer, u as u32, v as u32);
-        let texa = self.state.texa;
-        if tex0.indexed() {
-            let colour = self.clut.lookup(tex0, raw);
-            let format = if tex0.clut_32() { tex0.cpsm() } else { psm::CT16 };
-            expand(colour, format, texa)
-        } else {
-            expand(raw, buffer.psm, texa)
-        }
+        let sampler = &self.sampler;
+        let [(mode_u, min_u, max_u), (mode_v, min_v, max_v)] = sampler.wrap;
+        let u = wrap(u, sampler.size.0, mode_u, min_u, max_u);
+        let v = wrap(v, sampler.size.1, mode_v, min_v, max_v);
+        let raw = self.memory.read(sampler.buffer, u as u32, v as u32);
+        let colour = if sampler.indexed { self.clut.lookup(sampler.tex0, raw) } else { raw };
+        expand(colour, sampler.colour_format, sampler.texa)
     }
 }
 
@@ -397,13 +463,13 @@ mod tests {
             tex0: Tex0(tex0(psm::CT32, 1, 1) | (1 << 34) | (1 << 35)),
             ..TextureState::default()
         };
-        let texture = Texture { memory: &memory, clut: &clut, state };
+        let texture = Texture { memory: &memory, clut: &clut, sampler: Sampler::new(state) };
         let white = [0x80; 4];
         assert_eq!(texture.shade(1.5, 0.5, 1.0, white), [0xff, 0, 0, 0xff], "nearest");
         assert_eq!(texture.shade(3.5, 0.5, 1.0, white)[0], 0xff, "repeat across 2 texels");
 
         let linear = TextureState { tex1: 1 << 5, ..state };
-        let texture = Texture { memory: &memory, clut: &clut, state: linear };
+        let texture = Texture { memory: &memory, clut: &clut, sampler: Sampler::new(linear) };
         let red = texture.shade(1.0, 0.5, 1.0, white)[0];
         assert!((0x7e..=0x80).contains(&red), "halfway between texels: {red:#x}");
 
@@ -414,7 +480,7 @@ mod tests {
         let indexed = Tex0(tex0(psm::T4, 2, 2) | (1 << 34) | (1 << 35) | (64 << 37) | (1 << 61));
         clut.write_tex0(indexed, 0, &memory);
         let state = TextureState { tex0: indexed, ..TextureState::default() };
-        let texture = Texture { memory: &memory, clut: &clut, state };
+        let texture = Texture { memory: &memory, clut: &clut, sampler: Sampler::new(state) };
         assert_eq!(texture.shade(0.0, 0.0, 1.0, white), [0x56, 0x34, 0x12, 0x80]);
     }
 }

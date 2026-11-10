@@ -9,9 +9,11 @@ usage:
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
   ps2 bench [--steps N]
+  ps2 bench-gs [--steps N]
 
 options:
-  --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000)
+  --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
+                     frames to draw for bench-gs (default: 100)
   --trace N          print the last N executed instructions when execution stops
   --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
   --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
@@ -22,9 +24,16 @@ options:
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    Bios { path: PathBuf },
-    Elf { path: PathBuf, bios: Option<PathBuf> },
+    Bios {
+        path: PathBuf,
+    },
+    Elf {
+        path: PathBuf,
+        bios: Option<PathBuf>,
+    },
     Bench,
+    /// GS rasterizer throughput; `steps` counts frames.
+    BenchGs,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,9 +78,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         "bios" => (Command::Bios { path: path()? }, 100_000_000),
         "elf" => (Command::Elf { path: path()?, bios }, 100_000_000),
         "bench" => (Command::Bench, 200_000_000),
+        "bench-gs" => (Command::BenchGs, 100),
         other => return Err(format!("unknown command `{other}`")),
     };
-    if window && (trace > 0 || command == Command::Bench) {
+    if window && (trace > 0 || matches!(command, Command::Bench | Command::BenchGs)) {
         return Err("--window works with `bios` and `elf`, without --trace".into());
     }
     // A window runs until it is closed unless a step count is given.
@@ -108,6 +118,8 @@ mod tests {
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
+        assert_eq!(parse_str("bench-gs").unwrap().command, Command::BenchGs);
+        assert_eq!(parse_str("bench-gs").unwrap().steps, 100);
         let args = parse_str("bios b.bin --memcard card.ps2").unwrap();
         assert_eq!(args.memcard, Some("card.ps2".into()));
         assert_eq!(parse_str("bios b.bin --nvram b.nvm").unwrap().nvram, Some("b.nvm".into()));
