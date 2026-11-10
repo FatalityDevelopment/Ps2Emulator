@@ -11,6 +11,9 @@
 //! NTSC console and the EE program counter. Escape or closing the window
 //! stops emulation; the caller then prints the usual report.
 //!
+//! Console text also goes to a console window ([`crate::console`]), over
+//! a channel that never drops text.
+//!
 //! Controller port 1 is driven from the keyboard (in either window) and
 //! from a virtual controller window ([`crate::controller`]); the input
 //! reaches the emulator through [`SharedPad`], once per field.
@@ -20,7 +23,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -31,6 +34,7 @@ use ps2_ee::EeError;
 use ps2_system::System;
 
 use crate::{
+    console::{ConsoleWindow, Source},
     controller::{self, Controller},
     input::{STICKS_CENTERED, SharedPad},
 };
@@ -82,50 +86,81 @@ pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, Str
         .map_err(|e| format!("cannot open a window: {e}"))?;
     window.set_target_fps(60);
 
+    let mut console = ConsoleWindow::open()?;
     let mut controller = Controller::open()?;
     println!("controller port 1 keys: {}", controller::KEY_HELP);
 
     let stop = Arc::new(AtomicBool::new(false));
     let pad = Arc::new(SharedPad::default());
     let (sender, receiver) = sync_channel(1);
+    let (console_sender, console_receiver) = channel();
     let worker = {
         let (stop, pad) = (Arc::clone(&stop), Arc::clone(&pad));
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulate(system, steps, &stop, &pad, &sender))
+            .spawn(move || emulate(system, steps, &stop, &pad, &sender, &console_sender))
             .map_err(|e| format!("cannot start the emulator thread: {e}"))?
     };
 
-    let shown = show(&mut window, &mut controller, &pad, &receiver, name, &worker);
+    let windows = Windows {
+        display: &mut window,
+        console: Some(&mut console),
+        controller: Some(&mut controller),
+    };
+    let shown = show(windows, &pad, &receiver, &console_receiver, name, &worker);
     stop.store(true, Ordering::Relaxed);
     let outcome = worker.join().map_err(|_| "the emulator thread panicked".to_string())?;
     shown.map(|()| outcome)
 }
 
-/// Presents frames until the window closes, Escape is pressed or the
-/// worker finishes.
+/// The windows the UI thread drives. The console and controller windows
+/// are optional: closing either keeps emulation running.
+struct Windows<'a> {
+    display: &'a mut Window,
+    console: Option<&'a mut ConsoleWindow>,
+    controller: Option<&'a mut Controller>,
+}
+
+/// Presents frames and console text until the display window closes,
+/// Escape is pressed or the worker finishes.
 fn show(
-    window: &mut Window,
-    controller: &mut Controller,
+    mut windows: Windows<'_>,
     pad: &SharedPad,
     receiver: &Receiver<Update>,
+    console_receiver: &Receiver<(Source, Vec<u8>)>,
     name: &str,
     worker: &thread::JoinHandle<Outcome>,
 ) -> Result<(), String> {
     let mut image = Image { width: WIDTH, height: HEIGHT, pixels: vec![0; WIDTH * HEIGHT] };
     let mut last_title = Instant::now();
     let (mut last_fields, mut last_executed) = (0, 0);
-    let mut controller = Some(controller);
-    while window.is_open() && !window.is_key_down(Key::Escape) && !worker.is_finished() {
-        // Closing the controller window keeps the keyboard on the display.
-        if controller.as_ref().is_some_and(|c| !c.is_open()) {
-            controller = None;
+    loop {
+        let window = &mut *windows.display;
+        if !window.is_open() || window.is_key_down(Key::Escape) || worker.is_finished() {
+            break;
         }
-        let (mut held, sticks) = controller.as_mut().map_or((0, STICKS_CENTERED), |c| c.poll());
+        if windows.controller.as_ref().is_some_and(|c| !c.is_open()) {
+            windows.controller = None;
+        }
+        if windows.console.as_ref().is_some_and(|c| !c.is_open()) {
+            windows.console = None;
+        }
+
+        let (mut held, sticks) =
+            windows.controller.as_mut().map_or((0, STICKS_CENTERED), |c| c.poll());
         held |= controller::keyboard_buttons(window);
         pad.publish(held, sticks);
-        if let Some(controller) = controller.as_mut() {
+        if let Some(controller) = windows.controller.as_mut() {
             controller.show(held)?;
+        }
+
+        for (source, text) in console_receiver.try_iter() {
+            if let Some(console) = windows.console.as_mut() {
+                console.push(source, &text);
+            }
+        }
+        if let Some(console) = windows.console.as_mut() {
+            console.update()?;
         }
 
         if let Some(update) = receiver.try_iter().last() {
@@ -160,6 +195,7 @@ fn emulate(
     stop: &AtomicBool,
     pad: &SharedPad,
     sender: &SyncSender<Update>,
+    console: &Sender<(Source, Vec<u8>)>,
 ) -> Outcome {
     let field = system.timing().field_cycles;
     let start = system.ee.cycles();
@@ -175,7 +211,7 @@ fn emulate(
         result = system.run(chunk);
         remaining -= chunk;
         fields += 1;
-        stream_console(&mut system);
+        stream_console(&mut system, console);
         let update = Update {
             frame: system.bus.gs.frame().map(|frame| Image {
                 width: frame.width as usize,
@@ -202,14 +238,23 @@ fn emulate(
     }
 }
 
-/// Prints console text produced since the last call.
-fn stream_console(system: &mut System) {
+/// Prints console text produced since the last call and sends it to the
+/// console window.
+fn stream_console(system: &mut System, console: &Sender<(Source, Vec<u8>)>) {
     let ee = system.bus.take_console_output();
     let iop = system.bus.iop_console.take();
     if ee.is_empty() && iop.is_empty() {
         return;
     }
-    let mut out = std::io::stdout().lock();
-    // Console output is best effort: a closed stdout must not stop emulation.
-    let _ = out.write_all(&ee).and_then(|()| out.write_all(&iop)).and_then(|()| out.flush());
+    {
+        let mut out = std::io::stdout().lock();
+        // Console output is best effort: a closed stdout must not stop emulation.
+        let _ = out.write_all(&ee).and_then(|()| out.write_all(&iop)).and_then(|()| out.flush());
+    }
+    // A closed console window has dropped its receiver; that is fine.
+    for (source, text) in [(Source::Ee, ee), (Source::Iop, iop)] {
+        if !text.is_empty() {
+            let _ = console.send((source, text));
+        }
+    }
 }
