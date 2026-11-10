@@ -63,6 +63,7 @@ impl System {
         self.bus.dmac.complete(n);
         self.bus.mark_lines_dirty();
     }
+
     /// Reads the next chain tag and moves its data. Returns whether the
     /// chain has ended.
     fn spr_next_tag(&mut self, n: usize) -> bool {
@@ -99,6 +100,7 @@ impl System {
         let qwc = self.bus.dmac.channels[n].qwc;
         self.spr_copy(n, qwc);
         self.bus.dmac.channels[n].qwc = 0;
+        self.bus.dmac.update_stall_address(n);
     }
 
     /// Interleave mode: blocks of `TQWC` with `SQWC` skipped in memory.
@@ -119,6 +121,7 @@ impl System {
             }
         }
         self.bus.dmac.channels[n].qwc = 0;
+        self.bus.dmac.update_stall_address(n);
     }
 
     /// Copies `count` quadwords in the channel's direction, advancing

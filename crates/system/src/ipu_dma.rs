@@ -93,6 +93,9 @@ impl System {
             channel.qwc -= 1;
             progress = true;
         }
+        if progress {
+            self.bus.dmac.update_stall_address(IPU_FROM);
+        }
         if self.bus.dmac.channels[IPU_FROM].qwc == 0 {
             self.bus.dmac.complete(IPU_FROM);
             progress = true;

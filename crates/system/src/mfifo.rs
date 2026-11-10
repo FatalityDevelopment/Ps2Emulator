@@ -8,6 +8,10 @@
 //! reads past `SPR_FROM.MADR`. Catching up raises `D_STAT.MEIS` once and
 //! pauses the channel; it is retried at every event batch (after the
 //! scratchpad DMA), so new data resumes it.
+//!
+//! Under stall control (`D_CTRL.STD`), a `REFS` tag whose data runs past
+//! `D_STADR` is not taken: the channel raises `D_STAT.SIS` once and reads
+//! the tag again at the next batch, as PCSX2's `Gif.cpp` does.
 
 use crate::{
     System,
@@ -30,6 +34,8 @@ pub(crate) struct ChainState {
     end_tag: bool,
     /// Paused on an empty MFIFO; `D_STAT.MEIS` has been raised for it.
     mfifo_empty: bool,
+    /// Paused by stall control; `D_STAT.SIS` has been raised for it.
+    stalled: bool,
 }
 
 impl ChainState {
@@ -51,7 +57,8 @@ impl System {
 
     /// Reads channel `n`'s next source-chain tag and applies it (`QWC`,
     /// `MADR`, `TADR`, end of chain). Returns the tag quadword, or `None`
-    /// if the channel drains the MFIFO and the ring holds no tag yet.
+    /// if the channel drains the MFIFO and the ring holds no tag yet, or
+    /// stall control holds the tag's data back.
     pub(crate) fn next_chain_tag(&mut self, n: usize, ring: Option<Ring>) -> Option<u128> {
         let fill = self.bus.dmac.channels[SPR_FROM].madr;
         let channel = &mut self.bus.dmac.channels[n];
@@ -62,6 +69,7 @@ impl System {
                 return None;
             }
         }
+        let before = *channel;
         let qword = ee_read(&self.bus.ram, self.ee.scratchpad(), channel.tadr);
         let decoded = EeTag::decode(qword as u64);
         set_tag(channel, decoded);
@@ -75,7 +83,17 @@ impl System {
             }
             channel.tadr = ring.wrap(channel.tadr);
         }
+        let qwc = self.bus.dmac.channels[n].qwc;
+        if self.bus.dmac.stall_allowance(n, qwc) < qwc {
+            self.bus.dmac.channels[n] = before;
+            if !std::mem::replace(&mut self.chain_state(n).stalled, true) {
+                self.bus.dmac.stall_interrupt();
+                self.bus.mark_lines_dirty();
+            }
+            return None;
+        }
         let state = self.chain_state(n);
+        state.stalled = false;
         state.last_block = end;
         state.end_tag = decoded.id == tag::END;
         state.mfifo_empty = false;
