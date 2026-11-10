@@ -190,3 +190,58 @@ fn misaligned_load_raises_address_error() {
     assert_eq!(exc_code(&iop), Exception::AddressLoad.code());
     assert_eq!(iop.cop0().read(cop0_reg::BAD_VADDR), DATA + 2);
 }
+
+/// RAM that records [`Bus::import_call`] reports.
+struct Recorder {
+    ram: Ram,
+    calls: Vec<(u32, u16, u32)>,
+}
+
+impl Bus for Recorder {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.ram.read8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.ram.read16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.ram.read32(addr)
+    }
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.ram.write8(addr, value);
+    }
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.ram.write16(addr, value);
+    }
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.ram.write32(addr, value);
+    }
+    fn import_call(&mut self, stub: u32, index: u16, gpr: &[u32; 32]) {
+        self.calls.push((stub, index, gpr[A1 as usize]));
+    }
+}
+
+const A1: u32 = 5;
+const fn j(target: u32) -> u32 {
+    (0x02 << 26) | ((target >> 2) & 0x03ff_ffff)
+}
+
+#[test]
+fn jump_through_an_import_stub_is_reported_with_in_flight_load() {
+    let target = CODE + 0x100;
+    // lw a1 is still in flight when the stub's J executes.
+    let (mut iop, ram) = setup(&[lw(A1, A0, 0), j(target), addiu(0, 0, 14), NOP]);
+    let mut bus = Recorder { ram, calls: Vec::new() };
+    bus.write32(DATA & 0x1fff_ffff, 0x1234);
+    iop.run(&mut bus, 3);
+    assert_eq!(bus.calls, [((CODE & 0x1fff_ffff) + 4, 14, 0x1234)]);
+    assert_eq!(iop.pc(), target);
+}
+
+#[test]
+fn plain_jump_is_not_an_import_call() {
+    let (mut iop, ram) = setup(&[j(CODE + 0x100), NOP]);
+    let mut bus = Recorder { ram, calls: Vec::new() };
+    iop.run(&mut bus, 2);
+    assert!(bus.calls.is_empty());
+}

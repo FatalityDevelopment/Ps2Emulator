@@ -237,6 +237,12 @@ impl Bus for IopBus<'_> {
     fn write32(&mut self, addr: u32, value: u32) {
         self.write(addr, value.to_le_bytes());
     }
+
+    #[cold]
+    fn import_call(&mut self, stub: u32, index: u16, gpr: &[u32; 32]) {
+        let bus = &mut *self.bus;
+        bus.iop_console.import_call(&bus.iop_ram, stub, index, gpr);
+    }
 }
 
 #[cfg(test)]

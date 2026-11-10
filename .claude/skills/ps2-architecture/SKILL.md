@@ -26,6 +26,7 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | `0x1000_0000..0x1001_0000` | EE hardware registers (timers `0x1000_0000`, IPU `0x1000_2000`, GIF `0x1000_3000`, VIF0/1 `0x1000_3800`/`0x1000_3c00`, DMAC `0x1000_8000`, INTC `0x1000_f000`, SIF `0x1000_f200`) |
 | `0x1100_0000..0x1101_0000` | VU0/VU1 micro and data memory |
 | `0x1200_0000..0x1200_2000` | GS privileged registers |
+| `0x1a00_0000..0x1a01_0000` | DVE command interface ("BA0", 16-bit only; `system/src/dve.rs`, PCSX2's model) |
 | `0x1c00_0000..0x1c20_0000` | IOP RAM (2 MiB) as seen from the EE |
 | `0x1fc0_0000..0x2000_0000` | BIOS ROM (4 MiB) |
 
@@ -49,8 +50,9 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 
 Virtual: KSEG0 `0x8000_0000` (cached) and KSEG1 `0xa000_0000` (uncached) map
 the low 512 MiB; `0x7000_0000` is the scratchpad. The core currently uses a
-fixed translation (see `crates/ee/src/memory.rs`); the TLB is stored but not
-yet consulted.
+fixed translation (see `crates/ee/src/memory.rs`) matching the TLB the BIOS
+programs, including the kernel's KSEG3 window `0xffff_8000` → RAM
+`0x7_8000`; the TLB is stored but not yet consulted.
 
 ## Crate layout
 
@@ -77,7 +79,8 @@ crates/
              (seek/stop/pause/standby, CD and DVD reads, GetToc) over
              `Disc` images (ISO, streamed per sector, type from SYSTEM.CNF,
              dual-layer PTP from layer 1's volume descriptor); S-commands
-             (version, RTC, NVRAM, config, IDs); 1 KiB NVRAM; RTC in
+             (version, RTC, NVRAM, config, IDs, `0x36` region params; a new NVRAM
+             gets PCSX2's PStwo region defaults for the BIOS region); 1 KiB NVRAM; RTC in
              emulated time. Reads/seeks/stop are timed jobs (`timing.rs`:
              PCSX2's spin-up, seek, rotation and CLV/CAV sector model, in
              EE cycles) pumped by `system/src/cdvd_dma.rs` (IOP DMA channel
@@ -112,7 +115,9 @@ crates/
 New chips get their own crate (`iop`, `gs`, `vu`, `dmac`, ...) with no
 cross-crate globals; `ps2-system` wires them together. Unknown MMIO is not an
 error: `SystemBus` returns 0, records it, and `ps2` prints the top offenders,
-which is the to-do list for boot progress.
+which is the to-do list for boot progress. IOP modules' `Kprintf` and stdout
+`write` calls are captured through IRX import stubs (`Bus::import_call`,
+`system/src/iop_console.rs`) and printed by `ps2` as the IOP console.
 
 Time is EE cycles (1 per instruction for now). The IOP runs at 1/8 of that
 in slices: an `Event::IopSync` every 256 EE cycles runs `Iop::step` until it
@@ -131,6 +136,10 @@ may have changed them. New timed behaviour = a new `Event` variant, never
 per-step work.
 
 ## Boot roadmap (next blockers, in order)
+
+Status: the SCPH-70012 (v2.00 USA) BIOS boots the OSD to the "PS2" logo
+(~3 billion EE instructions); the IOP console shows each module it loads.
+
 
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
