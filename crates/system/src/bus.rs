@@ -14,6 +14,7 @@ use ps2_vu::{MICRO_BUDGET, Vif, VifOutput, Vu, Vu1Request, VuMemory, VuOutput, v
 use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
+    dve::{self, Dve},
     intc::{Intc, Interrupt},
     iop_dma::IopDma,
     iop_intc::IopIntc,
@@ -97,6 +98,8 @@ pub struct SystemBus {
     pub(crate) now: u64,
     mch: Mch,
     pub(crate) console: Vec<u8>,
+    /// DVE command interface (the "BA0" window).
+    pub dve: Dve,
     unhandled: UnhandledLog,
     /// IOP interrupt controller.
     pub iop_intc: IopIntc,
@@ -147,6 +150,7 @@ impl SystemBus {
             now: 0,
             mch: Mch::default(),
             console: Vec::new(),
+            dve: Dve::default(),
             unhandled: UnhandledLog::default(),
             iop_intc: IopIntc::default(),
             iop_lines_dirty: true,
@@ -206,6 +210,11 @@ impl SystemBus {
             BIOS_BASE..BIOS_END => self.bios.read(addr - BIOS_BASE),
             IO_BASE..IO_END => self.io_read(addr),
             GS_BASE..GS_END => self.gs_read(addr),
+            // The DVE interface only takes 16-bit accesses (as in PCSX2).
+            dve::BASE..dve::END if N == 2 => {
+                let value = self.dve.read16(addr).to_le_bytes();
+                std::array::from_fn(|k| value[k])
+            }
             VU_BASE..VU_END => {
                 let (memory, offset) = self.vu_memory(addr);
                 std::array::from_fn(|k| memory[(offset + k) & (memory.len() - 1)])
@@ -225,6 +234,9 @@ impl SystemBus {
         match addr {
             IO_BASE..IO_END => self.io_write(addr, bytes),
             GS_BASE..GS_END => self.gs_write(addr, bytes),
+            dve::BASE..dve::END if N == 2 => {
+                self.dve.write16(addr, u16::from_le_bytes(std::array::from_fn(|k| bytes[k])));
+            }
             VU_BASE..VU_END => {
                 let (memory, offset) = self.vu_memory(addr);
                 let mask = memory.len() - 1;
