@@ -10,6 +10,10 @@
 //! The title shows emulated fields per second, speed relative to a real
 //! NTSC console and the EE program counter. Escape or closing the window
 //! stops emulation; the caller then prints the usual report.
+//!
+//! Controller port 1 is driven from the keyboard (in either window) and
+//! from a virtual controller window ([`crate::controller`]); the input
+//! reaches the emulator through [`SharedPad`], once per field.
 
 use std::{
     io::Write,
@@ -25,6 +29,11 @@ use std::{
 use minifb::{Key, ScaleMode, Window, WindowOptions};
 use ps2_ee::EeError;
 use ps2_system::System;
+
+use crate::{
+    controller::{self, Controller},
+    input::{STICKS_CENTERED, SharedPad},
+};
 
 /// Initial window size (the OSD's display size).
 const WIDTH: usize = 640;
@@ -73,17 +82,21 @@ pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, Str
         .map_err(|e| format!("cannot open a window: {e}"))?;
     window.set_target_fps(60);
 
+    let mut controller = Controller::open()?;
+    println!("controller port 1 keys: {}", controller::KEY_HELP);
+
     let stop = Arc::new(AtomicBool::new(false));
+    let pad = Arc::new(SharedPad::default());
     let (sender, receiver) = sync_channel(1);
     let worker = {
-        let stop = Arc::clone(&stop);
+        let (stop, pad) = (Arc::clone(&stop), Arc::clone(&pad));
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulate(system, steps, &stop, &sender))
+            .spawn(move || emulate(system, steps, &stop, &pad, &sender))
             .map_err(|e| format!("cannot start the emulator thread: {e}"))?
     };
 
-    let shown = show(&mut window, &receiver, name, &worker);
+    let shown = show(&mut window, &mut controller, &pad, &receiver, name, &worker);
     stop.store(true, Ordering::Relaxed);
     let outcome = worker.join().map_err(|_| "the emulator thread panicked".to_string())?;
     shown.map(|()| outcome)
@@ -93,6 +106,8 @@ pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, Str
 /// worker finishes.
 fn show(
     window: &mut Window,
+    controller: &mut Controller,
+    pad: &SharedPad,
     receiver: &Receiver<Update>,
     name: &str,
     worker: &thread::JoinHandle<Outcome>,
@@ -100,7 +115,19 @@ fn show(
     let mut image = Image { width: WIDTH, height: HEIGHT, pixels: vec![0; WIDTH * HEIGHT] };
     let mut last_title = Instant::now();
     let (mut last_fields, mut last_executed) = (0, 0);
+    let mut controller = Some(controller);
     while window.is_open() && !window.is_key_down(Key::Escape) && !worker.is_finished() {
+        // Closing the controller window keeps the keyboard on the display.
+        if controller.as_ref().is_some_and(|c| !c.is_open()) {
+            controller = None;
+        }
+        let (mut held, sticks) = controller.as_mut().map_or((0, STICKS_CENTERED), |c| c.poll());
+        held |= controller::keyboard_buttons(window);
+        pad.publish(held, sticks);
+        if let Some(controller) = controller.as_mut() {
+            controller.show(held)?;
+        }
+
         if let Some(update) = receiver.try_iter().last() {
             if let Some(frame) = update.frame {
                 image = frame;
@@ -131,6 +158,7 @@ fn emulate(
     mut system: System,
     steps: u64,
     stop: &AtomicBool,
+    pad: &SharedPad,
     sender: &SyncSender<Update>,
 ) -> Outcome {
     let field = system.timing().field_cycles;
@@ -141,6 +169,9 @@ fn emulate(
     let mut result = Ok(());
     while remaining > 0 && result.is_ok() && !stop.load(Ordering::Relaxed) {
         let chunk = field.min(remaining);
+        if let Some(port) = system.bus.sio2.pad_mut(0) {
+            port.input = pad.take();
+        }
         result = system.run(chunk);
         remaining -= chunk;
         fields += 1;

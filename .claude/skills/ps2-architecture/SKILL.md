@@ -112,6 +112,11 @@ crates/
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing;
              `--window` shows the display live (`window.rs`, minifb):
              emulation on a worker thread, one field per frame offer.
+             Port 1 is driven by the keyboard and a virtual controller
+             window (`controller.rs`, CodeDesigner's joker-page layout)
+             through `input.rs` (atomics; taps latched for one field).
+             `--memcard`/`--nvram` load images and save them on exit (BIOS
+             settings live in NVRAM, not on the memory card).
 ```
 
 New chips get their own crate (`iop`, `gs`, `vu`, `dmac`, ...) with no

@@ -2,6 +2,8 @@
 
 mod args;
 mod bench;
+mod controller;
+mod input;
 mod window;
 
 use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
