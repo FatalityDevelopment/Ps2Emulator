@@ -8,6 +8,9 @@ use crate::{
 const RESET_VECTOR: u32 = 0xbfc0_0000;
 const VECTOR: u32 = 0x8000_0080;
 const BOOTSTRAP_VECTOR: u32 = 0xbfc0_0180;
+/// Upper half of `addiu $zero, $zero, index`, the delay slot of an IRX
+/// import stub.
+const IMPORT_STUB_SLOT: u32 = 0x2400;
 /// Start of KSEG2, which is not mirrored onto physical memory.
 const KSEG2: u32 = 0xc000_0000;
 
@@ -180,6 +183,21 @@ impl Iop {
         }
     }
 
+    /// `J`. A jump whose delay slot is `addiu $zero, $zero, index` is a
+    /// call through an IRX import stub and is reported to
+    /// [`Bus::import_call`] first (the check PCSX2 also uses).
+    pub(crate) fn op_j<B: Bus>(&mut self, bus: &mut B, target: u32) {
+        let delay_slot = bus.read32(Self::translate(self.pc));
+        if delay_slot >> 16 == IMPORT_STUB_SLOT {
+            // The callee also sees a load still in flight from before the J.
+            let mut gpr = self.gpr;
+            gpr[self.in_flight.reg] = self.in_flight.value;
+            gpr[0] = 0;
+            bus.import_call(Self::translate(self.current_pc), delay_slot as u16, &gpr);
+        }
+        self.jump(target);
+    }
+
     #[inline]
     pub(crate) fn jump(&mut self, target: u32) {
         self.next_pc = target;
@@ -211,7 +229,7 @@ impl Iop {
     // ---- Memory ----
 
     #[inline]
-    fn translate(vaddr: u32) -> u32 {
+    pub(crate) fn translate(vaddr: u32) -> u32 {
         if vaddr < KSEG2 { vaddr & 0x1fff_ffff } else { vaddr }
     }
 

@@ -14,6 +14,7 @@ use ps2_vu::{MICRO_BUDGET, Vif, VifOutput, Vu, Vu1Request, VuMemory, VuOutput, v
 use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
+    dve::{self, Dve},
     intc::{Intc, Interrupt},
     iop_dma::IopDma,
     iop_intc::IopIntc,
@@ -97,6 +98,8 @@ pub struct SystemBus {
     pub(crate) now: u64,
     mch: Mch,
     pub(crate) console: Vec<u8>,
+    /// DVE command interface (the "BA0" window).
+    pub dve: Dve,
     unhandled: UnhandledLog,
     /// IOP interrupt controller.
     pub iop_intc: IopIntc,
@@ -119,13 +122,16 @@ pub struct SystemBus {
     /// IOP cache control register (`0xfffe_0130`).
     pub(crate) iop_cache_control: u32,
     pub(crate) iop_unhandled: UnhandledLog,
+    /// Text printed by IOP modules (`Kprintf`, stdout writes).
+    pub iop_console: crate::iop_console::IopConsole,
 }
 
 impl SystemBus {
     /// Creates a bus with `bios` mapped at `0x1fc0_0000`. The MechaCon clock
     /// starts at `rtc_start`.
     pub fn new(bios: Bios, rtc_start: DateTime) -> Self {
-        let nvm_layout = NvmLayout::for_romver(bios.version());
+        let mut cdvd = Cdvd::new(NvmLayout::for_romver(bios.version()), rtc_start);
+        cdvd.nvram.write_defaults(bios.version());
         Self {
             ram: Memory::new(),
             iop_ram: Memory::new(),
@@ -147,18 +153,20 @@ impl SystemBus {
             now: 0,
             mch: Mch::default(),
             console: Vec::new(),
+            dve: Dve::default(),
             unhandled: UnhandledLog::default(),
             iop_intc: IopIntc::default(),
             iop_lines_dirty: true,
             iop_timers: IopTimers::default(),
             iop_dma: IopDma::default(),
             sif_dma: SifDma::default(),
-            cdvd: Cdvd::new(nvm_layout, rtc_start),
+            cdvd,
             spu2: Spu2::new(),
             sio2: Sio2::new(),
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
+            iop_console: crate::iop_console::IopConsole::default(),
         }
     }
 
@@ -206,6 +214,11 @@ impl SystemBus {
             BIOS_BASE..BIOS_END => self.bios.read(addr - BIOS_BASE),
             IO_BASE..IO_END => self.io_read(addr),
             GS_BASE..GS_END => self.gs_read(addr),
+            // The DVE interface only takes 16-bit accesses (as in PCSX2).
+            dve::BASE..dve::END if N == 2 => {
+                let value = self.dve.read16(addr).to_le_bytes();
+                std::array::from_fn(|k| value[k])
+            }
             VU_BASE..VU_END => {
                 let (memory, offset) = self.vu_memory(addr);
                 std::array::from_fn(|k| memory[(offset + k) & (memory.len() - 1)])
@@ -225,6 +238,9 @@ impl SystemBus {
         match addr {
             IO_BASE..IO_END => self.io_write(addr, bytes),
             GS_BASE..GS_END => self.gs_write(addr, bytes),
+            dve::BASE..dve::END if N == 2 => {
+                self.dve.write16(addr, u16::from_le_bytes(std::array::from_fn(|k| bytes[k])));
+            }
             VU_BASE..VU_END => {
                 let (memory, offset) = self.vu_memory(addr);
                 let mask = memory.len() - 1;
