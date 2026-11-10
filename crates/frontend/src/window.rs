@@ -1,0 +1,184 @@
+//! `--window`: a live preview of the displayed frame.
+//!
+//! The emulator runs on a worker thread, one video field at a time. After
+//! each field it streams new EE/IOP console text to stdout and offers the
+//! displayed frame to the window, which lives on the main thread (Windows
+//! delivers window messages there). Frames are offered with `try_send`, so
+//! emulation never waits for the window and the window never waits for a
+//! slow emulator.
+//!
+//! The title shows emulated fields per second, speed relative to a real
+//! NTSC console and the EE program counter. Escape or closing the window
+//! stops emulation; the caller then prints the usual report.
+
+use std::{
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use minifb::{Key, ScaleMode, Window, WindowOptions};
+use ps2_ee::EeError;
+use ps2_system::System;
+
+/// Initial window size (the OSD's display size).
+const WIDTH: usize = 640;
+const HEIGHT: usize = 448;
+/// Real NTSC field rate, for the speed percentage.
+const NTSC_FIELDS_PER_SECOND: f64 = 59.94;
+/// How often the title statistics refresh.
+const TITLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the worker reports after each field.
+struct Update {
+    /// The displayed frame as `0RGB` pixels, if the display is on.
+    frame: Option<Image>,
+    ee_pc: u32,
+    /// Fields emulated so far.
+    fields: u64,
+    /// EE instructions executed so far.
+    executed: u64,
+}
+
+struct Image {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+/// The system after the run and how the run ended.
+pub(crate) struct Outcome {
+    pub(crate) system: System,
+    pub(crate) result: Result<(), EeError>,
+    /// EE instructions executed.
+    pub(crate) executed: u64,
+    /// Wall-clock time spent emulating.
+    pub(crate) seconds: f64,
+}
+
+/// Runs `system` for up to `steps` EE instructions while showing its
+/// display in a window titled `name`.
+pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, String> {
+    let options = WindowOptions {
+        resize: true,
+        scale_mode: ScaleMode::AspectRatioStretch,
+        ..Default::default()
+    };
+    let mut window = Window::new(&format!("ps2 - {name}"), WIDTH, HEIGHT, options)
+        .map_err(|e| format!("cannot open a window: {e}"))?;
+    window.set_target_fps(60);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = sync_channel(1);
+    let worker = {
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("emulator".into())
+            .spawn(move || emulate(system, steps, &stop, &sender))
+            .map_err(|e| format!("cannot start the emulator thread: {e}"))?
+    };
+
+    let shown = show(&mut window, &receiver, name, &worker);
+    stop.store(true, Ordering::Relaxed);
+    let outcome = worker.join().map_err(|_| "the emulator thread panicked".to_string())?;
+    shown.map(|()| outcome)
+}
+
+/// Presents frames until the window closes, Escape is pressed or the
+/// worker finishes.
+fn show(
+    window: &mut Window,
+    receiver: &Receiver<Update>,
+    name: &str,
+    worker: &thread::JoinHandle<Outcome>,
+) -> Result<(), String> {
+    let mut image = Image { width: WIDTH, height: HEIGHT, pixels: vec![0; WIDTH * HEIGHT] };
+    let mut last_title = Instant::now();
+    let (mut last_fields, mut last_executed) = (0, 0);
+    while window.is_open() && !window.is_key_down(Key::Escape) && !worker.is_finished() {
+        if let Some(update) = receiver.try_iter().last() {
+            if let Some(frame) = update.frame {
+                image = frame;
+            }
+            let elapsed = last_title.elapsed();
+            if elapsed >= TITLE_INTERVAL {
+                let seconds = elapsed.as_secs_f64();
+                let rate = (update.fields - last_fields) as f64 / seconds;
+                let mips = (update.executed - last_executed) as f64 / seconds / 1e6;
+                window.set_title(&format!(
+                    "ps2 - {name} | {rate:.1} fields/s ({:.0}% speed) | {mips:.1} MIPS | EE pc {:08x}",
+                    100.0 * rate / NTSC_FIELDS_PER_SECOND,
+                    update.ee_pc,
+                ));
+                (last_title, last_fields, last_executed) =
+                    (Instant::now(), update.fields, update.executed);
+            }
+        }
+        window
+            .update_with_buffer(&image.pixels, image.width, image.height)
+            .map_err(|e| format!("cannot draw the window: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The worker: runs one field at a time until `steps`, an error or `stop`.
+fn emulate(
+    mut system: System,
+    steps: u64,
+    stop: &AtomicBool,
+    sender: &SyncSender<Update>,
+) -> Outcome {
+    let field = system.timing().field_cycles;
+    let start = system.ee.cycles();
+    let started = Instant::now();
+    let mut remaining = steps;
+    let mut fields = 0;
+    let mut result = Ok(());
+    while remaining > 0 && result.is_ok() && !stop.load(Ordering::Relaxed) {
+        let chunk = field.min(remaining);
+        result = system.run(chunk);
+        remaining -= chunk;
+        fields += 1;
+        stream_console(&mut system);
+        let update = Update {
+            frame: system.bus.gs.frame().map(|frame| Image {
+                width: frame.width as usize,
+                height: frame.height as usize,
+                pixels: frame
+                    .rgba
+                    .chunks_exact(4)
+                    .map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]]))
+                    .collect(),
+            }),
+            ee_pc: system.ee.pc(),
+            fields,
+            executed: system.ee.cycles() - start,
+        };
+        // A full channel means the window has not shown the last frame
+        // yet; drop this one rather than wait.
+        let _ = sender.try_send(update);
+    }
+    Outcome {
+        executed: system.ee.cycles() - start,
+        seconds: started.elapsed().as_secs_f64(),
+        system,
+        result,
+    }
+}
+
+/// Prints console text produced since the last call.
+fn stream_console(system: &mut System) {
+    let ee = system.bus.take_console_output();
+    let iop = system.bus.iop_console.take();
+    if ee.is_empty() && iop.is_empty() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    // Console output is best effort: a closed stdout must not stop emulation.
+    let _ = out.write_all(&ee).and_then(|()| out.write_all(&iop)).and_then(|()| out.flush());
+}

@@ -109,7 +109,9 @@ crates/
              bitstream (`bitstream.rs`), MPEG-2 VLC tables (`vlc/`,
              generated from PCSX2's tables), block decode/IDCT (`mpeg.rs`),
              IDEC/BDEC/VDEC phases (`decode.rs`), CSC/PACK (`colour.rs`).
-  frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing.
+  frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing;
+             `--window` shows the display live (`window.rs`, minifb):
+             emulation on a worker thread, one field per frame offer.
 ```
 
 New chips get their own crate (`iop`, `gs`, `vu`, `dmac`, ...) with no
