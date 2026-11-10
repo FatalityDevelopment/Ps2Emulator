@@ -25,6 +25,7 @@ use crate::{
     scheduler::Scheduler,
     sif::{self, Sif},
     sif_dma::SifDma,
+    sio::Sio,
     timers::{TIMERS_BASE, TIMERS_END, Timers},
     unhandled::UnhandledLog,
 };
@@ -76,6 +77,8 @@ pub struct SystemBus {
     pub dmac: Dmac,
     /// GIF registers.
     pub gif: GifRegisters,
+    /// EE serial port.
+    pub sio: Sio,
     /// EE timers.
     pub timers: Timers,
     /// EE <-> IOP interface.
@@ -145,6 +148,7 @@ impl SystemBus {
             intc: Intc::default(),
             dmac: Dmac::default(),
             gif: GifRegisters::default(),
+            sio: Sio::default(),
             timers: Timers::default(),
             sif: Sif::default(),
             gs: Gs::default(),
@@ -453,7 +457,8 @@ impl SystemBus {
                 .read(addr)
                 .or_else(|| self.dmac.read(addr))
                 .or_else(|| self.sif.read(addr))
-                .or_else(|| self.mch.read(addr)),
+                .or_else(|| self.mch.read(addr))
+                .or_else(|| self.sio.read(addr)),
         };
         value.unwrap_or_else(|| {
             self.unhandled.record(addr, None);
@@ -501,6 +506,7 @@ impl SystemBus {
                     || self.dmac.write(addr, value)
                     || self.sif.write(addr, value)
                     || self.mch.write(addr, value)
+                    || self.sio.write(addr, value)
             }
         };
         if !handled {

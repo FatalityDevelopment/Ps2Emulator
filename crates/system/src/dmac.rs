@@ -21,6 +21,11 @@ pub const D_ENABLER: u32 = 0x1000_f520;
 /// `D_ENABLEW` (write side of the enable register).
 pub const D_ENABLEW: u32 = 0x1000_f590;
 
+/// DMAC extension page (`0x1000_f500..0x1000_f600`): besides `D_ENABLER`
+/// and `D_ENABLEW` its registers just hold what is written (as in PCSX2).
+const EXT_BASE: u32 = 0x1000_f500;
+const EXT_END: u32 = 0x1000_f600;
+
 /// Channel register blocks, in channel-number order.
 const CHANNEL_BASES: [u32; 10] = [
     0x1000_8000, // VIF0
@@ -120,6 +125,8 @@ pub struct Dmac {
     rbor: u32,
     stadr: u32,
     enable: u32,
+    /// Other registers of the extension page, one per quadword.
+    ext: [u32; 16],
     /// Channel registers.
     pub channels: [Channel; 10],
     /// Number of times each channel was started (transfers not emulated).
@@ -137,6 +144,7 @@ impl Default for Dmac {
             rbor: 0,
             stadr: 0,
             enable: ENABLE_RESET,
+            ext: [0; 16],
             channels: [Channel::default(); 10],
             starts: [0; 10],
         }
@@ -203,6 +211,7 @@ impl Dmac {
             D_RBOR => self.rbor,
             D_STADR => self.stadr,
             D_ENABLER => self.enable,
+            EXT_BASE..EXT_END if addr & 0xf == 0 => self.ext[ext_index(addr)],
             _ => {
                 let (n, register) = channel_register(addr)?;
                 let channel = &self.channels[n];
@@ -233,6 +242,7 @@ impl Dmac {
             D_RBOR => self.rbor = value,
             D_STADR => self.stadr = value,
             D_ENABLEW => self.enable = value,
+            EXT_BASE..EXT_END if addr & 0xf == 0 => self.ext[ext_index(addr)] = value,
             _ => {
                 let Some((n, register)) = channel_register(addr) else { return false };
                 let channel = &mut self.channels[n];
@@ -255,6 +265,10 @@ impl Dmac {
         }
         true
     }
+}
+
+fn ext_index(addr: u32) -> usize {
+    ((addr - EXT_BASE) >> 4) as usize
 }
 
 /// Maps a channel register address to (channel, register offset).
@@ -331,5 +345,14 @@ mod tests {
         assert_eq!(dmac.read(gif + 0x10), Some(0x1234));
         assert_eq!(dmac.starts[2], 1);
         assert_eq!(dmac.read(D_ENABLER), Some(ENABLE_RESET));
+    }
+
+    #[test]
+    fn extension_page_registers_hold_values() {
+        let mut dmac = Dmac::default();
+        assert!(dmac.write(0x1000_f510, 7));
+        assert_eq!(dmac.read(0x1000_f510), Some(7));
+        dmac.write(D_ENABLEW, 1 << 16);
+        assert_eq!(dmac.read(D_ENABLER), Some(1 << 16), "enable still special");
     }
 }

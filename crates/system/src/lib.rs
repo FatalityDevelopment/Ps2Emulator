@@ -24,6 +24,7 @@ mod mfifo;
 pub mod scheduler;
 pub mod sif;
 pub mod sif_dma;
+pub mod sio;
 mod sio2_dma;
 mod spr_dma;
 mod spu2_dma;
