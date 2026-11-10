@@ -2,6 +2,7 @@
 
 mod args;
 mod bench;
+mod window;
 
 use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
 
@@ -59,7 +60,21 @@ fn run(args: &Args) -> Result<(), String> {
         );
         system.bus.cdvd.insert_disc(disc);
     }
-    execute(&mut system, args);
+    if args.window {
+        let name = match &args.command {
+            Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
+            Command::Bench => None,
+        };
+        let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let outcome = window::run(system, args.steps, &name)?;
+        system = outcome.system;
+        report(&mut system, outcome.executed, outcome.seconds, &VecDeque::new());
+        if let Err(error) = outcome.result {
+            println!("stopped: {error}");
+        }
+    } else {
+        execute(&mut system, args);
+    }
     if let Some(path) = &args.memcard {
         save_memcard(&system, path)?;
     }
