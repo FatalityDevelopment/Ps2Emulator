@@ -200,6 +200,9 @@ const COLUMN_TABLE_4: [[u16; 32]; 16] = [
 /// XOR applied to block numbers of the Z formats.
 const Z_BLOCK_XOR: u32 = 0x18;
 
+/// [`Z_BLOCK_XOR`] applied to a PSMZ32 word address (64 words per block).
+const Z32_XOR: usize = Z_BLOCK_XOR as usize * 64;
+
 /// Word address of PSMCT32 pixel (`x`, `y`) in a buffer at block `base`
 /// (256-byte units) that is `width` × 64 pixels wide.
 #[inline]
@@ -321,6 +324,14 @@ impl LocalMemory {
     /// 5:5:5:1 colour, a 4-bit index, 24 bits for `CT24`).
     #[inline]
     pub fn read(&self, buffer: Buffer, x: u32, y: u32) -> u32 {
+        // Full-word formats (most frame and depth buffers) skip the
+        // generic field extraction.
+        if buffer.psm == psm::CT32 {
+            return self.read_32(buffer.base, buffer.width, x, y);
+        }
+        if buffer.psm == psm::Z32 {
+            return self.words[address_32(buffer.base, buffer.width, x, y) ^ Z32_XOR];
+        }
         let at = Location::of(buffer, x, y);
         (self.words[at.word] >> at.shift) & at.mask
     }
@@ -330,6 +341,15 @@ impl LocalMemory {
     /// upper byte of `CT24`, the other pixels of a word) are never touched.
     #[inline]
     pub fn write(&mut self, buffer: Buffer, x: u32, y: u32, value: u32, keep: u32) {
+        if buffer.psm == psm::CT32 || buffer.psm == psm::Z32 {
+            let mut word = address_32(buffer.base, buffer.width, x, y);
+            if buffer.psm == psm::Z32 {
+                word ^= Z32_XOR;
+            }
+            let word = &mut self.words[word];
+            *word = (*word & keep) | (value & !keep);
+            return;
+        }
         let at = Location::of(buffer, x, y);
         let field = (at.mask & !keep) << at.shift;
         let word = &mut self.words[at.word];

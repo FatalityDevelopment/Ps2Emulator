@@ -18,6 +18,7 @@ requirement, not a later phase.
 | Virtual memory access | `crates/ee/src/memory.rs` |
 | Physical bus dispatch | `crates/system/src/bus.rs` |
 | RAM/ROM storage | `crates/system/src/memory.rs` |
+| GS pixel pipeline | `crates/gs/src/draw.rs` (`Target::plot`), `texture.rs`, `memory.rs` |
 
 ## Rules for hot paths
 
@@ -93,6 +94,30 @@ dispatch ~17, virtual address translation for fetch+data ~10, bus ~3.5,
 IOP ~6.5. These are structural: the next real win is a decoded-block
 cache that skips per-instruction fetch, translation and decode (see
 roadmap), not further micro-tuning.
+
+### Real workloads: the GS dominates
+
+`bench` is a synthetic EE loop. On a real workload the EE is not the
+bottleneck: booting the SCPH-70012 BIOS to the browser (1.5 G EE
+instructions, `ps2 bios <bios> --steps 1500000000`) ran at ~15 MIPS, with
+~80% of the time in the GS rasterizer (`gs.write_gif` → `draw.rs`), ~13%
+EE + bus, ~4% GIF DMA, ~2% IOP and ~0% VU1 (Nov 2026, timers around each
+component). The boot plots ~1.4 M pixels per field, 84% textured, 53%
+blended, all depth tested, at ~225 ns per pixel; full speed needs a few ns.
+So GS throughput comes before the EE block cache / recompiler.
+
+`ps2 bench-gs [--steps FRAMES]` measures the rasterizer alone on a frame
+shaped like that load and prints ns/pixel. Wall clock on a laptop swings
+±50% between runs, so A/B by interleaving builds and comparing the best
+and the median of ~9 short runs each.
+
+| GS change | `bench-gs` best / median (ns/pixel) |
+|---|---|
+| Scissor-clipped sprites, per-primitive state decoding, incremental edge functions, fixed texture filter, CT32/Z32 memory fast path (output bit-identical) | 123.3 → 81.3 / 209.9 → 159.3 |
+
+Next GS steps: fixed-point span stepping instead of per-pixel `f64`
+barycentrics (matches the hardware DDA; changes rounding), row/column
+swizzle offset tables, per-state specialised pixel loops, then threads.
 
 Rules learned from this round:
 - Hot paths must not return `Result` when they cannot fail: it blocked
