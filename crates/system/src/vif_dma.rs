@@ -6,25 +6,16 @@
 //! bit, invalid code, `FBRST`), the channel keeps `MADR`/`QWC`/`TADR` and
 //! resumes once `FBRST.STC` wakes the scheduler. Transfers from VIF1 to
 //! memory (`DIR` = 0) are not implemented and complete at once.
+//!
+//! VIF1 can drain the MFIFO (see [`crate::mfifo`]); it then also pauses
+//! when the ring runs dry.
 
-use crate::{
-    System,
-    ee_dma::{EeTag, chcr, ee_read, follow_source_tag, is_chain, set_tag},
-};
+use crate::{System, dmac::Ring, ee_dma::chcr, ee_dma::is_chain, mfifo::ChainState};
 
 /// `CHCR.DIR`: from memory to the peripheral.
 const DIR_FROM_MEMORY: u32 = 1;
 /// Guards against malformed chains that never end.
 const MAX_TAGS: usize = 1 << 16;
-
-/// Progress of a VIF channel between event batches.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct VifDma {
-    /// A transfer is under way (set at the first run after `STR`).
-    active: bool,
-    /// The current block is the last one (normal mode, or an end tag).
-    last_block: bool,
-}
 
 impl System {
     /// Runs started VIF transfers. Cheap when both channels are idle.
@@ -42,50 +33,39 @@ impl System {
     #[inline(never)]
     fn transfer_vif_dma(&mut self, unit: usize) {
         let channel = self.bus.dmac.channels[unit];
+        let ring = self.mfifo_ring(unit);
         if !self.bus.vif_dma[unit].active {
-            self.bus.vif_dma[unit] = VifDma { active: true, last_block: !is_chain(&channel) };
+            let last_block = ring.is_none() && !is_chain(&channel);
+            self.bus.vif_dma[unit] = ChainState::start(last_block);
         }
         if channel.chcr & DIR_FROM_MEMORY == 0 {
-            self.bus.vif_dma[unit] = VifDma::default();
-            self.bus.dmac.complete(unit);
-            self.bus.mark_lines_dirty();
+            self.finish_chain(unit, None);
             return;
         }
         for _ in 0..MAX_TAGS {
-            if !self.send_vif_block(unit) {
-                return; // VIF stalled: resume later
+            if !self.send_vif_block(unit, ring) {
+                return; // VIF stalled or MFIFO empty: resume later
             }
             if self.bus.vif_dma[unit].last_block {
                 break;
             }
-            let channel = &mut self.bus.dmac.channels[unit];
-            let qword = ee_read(&self.bus.ram, self.ee.scratchpad(), channel.tadr);
-            let tag = EeTag::decode(qword as u64);
-            set_tag(channel, tag);
-            let tie = channel.chcr & chcr::TIE != 0;
-            let tte = channel.chcr & chcr::TTE != 0;
-            let end = follow_source_tag(channel, tag) || (tie && tag.irq);
-            self.bus.vif_dma[unit].last_block = end;
-            if tte {
+            let Some(qword) = self.next_chain_tag(unit, ring) else { return };
+            if self.bus.dmac.channels[unit].chcr & chcr::TTE != 0 {
                 let words = [(qword >> 64) as u32, (qword >> 96) as u32];
                 self.bus.write_vif(unit, &words, true);
             }
         }
-        self.bus.vif_dma[unit] = VifDma::default();
-        self.bus.dmac.complete(unit);
-        self.bus.mark_lines_dirty();
+        self.finish_chain(unit, ring);
     }
 
-    /// Sends the current block. Returns `false` if the VIF stalled first.
-    fn send_vif_block(&mut self, unit: usize) -> bool {
+    /// Sends the current block. Returns `false` if the VIF stalled or the
+    /// MFIFO ran dry first.
+    fn send_vif_block(&mut self, unit: usize, ring: Option<Ring>) -> bool {
         while self.bus.dmac.channels[unit].qwc > 0 {
             if self.bus.vif[unit].stalled() {
                 return false;
             }
-            let channel = &mut self.bus.dmac.channels[unit];
-            let qword = ee_read(&self.bus.ram, self.ee.scratchpad(), channel.madr);
-            channel.madr = channel.madr.wrapping_add(16);
-            channel.qwc -= 1;
+            let Some(qword) = self.next_chain_data(unit, ring) else { return false };
             let words: [u32; 4] = std::array::from_fn(|k| (qword >> (32 * k)) as u32);
             self.bus.write_vif(unit, &words, true);
         }

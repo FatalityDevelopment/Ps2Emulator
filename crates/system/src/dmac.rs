@@ -1,9 +1,11 @@
 //! EE DMA controller (DMAC) registers.
 //!
 //! This models the register file and its interrupt/condition outputs:
-//! `INT1` (channel interrupts) and `CPCOND0` (tested by `BC0T`/`BC0F`).
-//! Transfers are not performed yet: starting a channel (`CHCR.STR`) is
-//! recorded so the frontend can report it.
+//! `INT1` (channel, stall, MFIFO-empty and bus-error interrupts) and
+//! `CPCOND0` (tested by `BC0T`/`BC0F`), plus the MFIFO ring buffer
+//! (`D_CTRL.MFD`, `D_RBOR`, `D_RBSR`). The transfers themselves live in the
+//! per-channel modules; starting a channel (`CHCR.STR`) is also counted so
+//! the frontend can report it.
 
 /// Global register block.
 pub const DMAC_BASE: u32 = 0x1000_e000;
@@ -43,10 +45,48 @@ mod stat {
     pub(super) const CIS: u32 = 0x3ff;
     /// Stall, MFIFO empty and bus error status (write 1 to clear).
     pub(super) const SIS_MEIS_BEIS: u32 = 0b111 << 13;
+    /// MFIFO empty: the drain channel caught up with `SPR_FROM`.
+    pub(super) const MEIS: u32 = 1 << 14;
     pub(super) const BEIS: u32 = 1 << 15;
+    /// Status bits gated by a mask 16 bits above them (`CIM`, `SIM`, `MEIM`).
+    pub(super) const MASKABLE: u32 = CIS | (0b11 << 13);
     /// Channel and stall/MFIFO interrupt masks (write 1 to toggle).
     pub(super) const MASKS: u32 = (0x3ff << 16) | (0b11 << 29);
-    pub(super) const CIM_SHIFT: u32 = 16;
+    pub(super) const MASK_SHIFT: u32 = 16;
+}
+
+/// `D_CTRL.MFD` (bits 2..4): which channel drains the MFIFO.
+const CTRL_MFD_SHIFT: u32 = 2;
+const MFD_VIF1: u32 = 2;
+const MFD_GIF: u32 = 3;
+/// `D_RBOR`/`D_RBSR` hold quadword-aligned physical addresses.
+const RING_ADDR_MASK: u32 = 0x7fff_fff0;
+
+/// The MFIFO ring buffer: `D_RBOR` is its base, `D_RBSR` the offset mask
+/// (size − 16). `SPR_FROM` fills it and the drain channel (VIF1 or GIF)
+/// reads tags and data from it in source-chain mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ring {
+    base: u32,
+    mask: u32,
+}
+
+impl Ring {
+    /// Folds `addr` into the ring: `base + (addr & mask)`.
+    pub(crate) fn wrap(self, addr: u32) -> u32 {
+        self.base.wrapping_add(addr & self.mask)
+    }
+
+    /// Whether `addr` lies inside the ring.
+    pub(crate) fn contains(self, addr: u32) -> bool {
+        addr.wrapping_sub(self.base) <= self.mask
+    }
+
+    /// Quadwords written by `SPR_FROM` (now at `fill`) that the drain (at
+    /// `drain`) has not read yet. Equal addresses mean empty.
+    pub(crate) fn queued(self, drain: u32, fill: u32) -> u32 {
+        (fill.wrapping_sub(drain) & self.mask) / 16
+    }
 }
 
 const CHCR_STR: u32 = 1 << 8;
@@ -107,8 +147,8 @@ impl Dmac {
     /// State of the EE `INT1` line.
     #[inline]
     pub fn int1(&self) -> bool {
-        let channels = self.stat & stat::CIS & (self.stat >> stat::CIM_SHIFT);
-        channels != 0 || self.stat & stat::BEIS != 0
+        let pending = self.stat & stat::MASKABLE & (self.stat >> stat::MASK_SHIFT);
+        pending != 0 || self.stat & stat::BEIS != 0
     }
 
     /// State of `CPCOND0`: every channel selected in `D_PCR.CPC` has its
@@ -129,6 +169,22 @@ impl Dmac {
     /// bits 16..24) quadword counts.
     pub(crate) fn sqwc(&self) -> u32 {
         self.sqwc
+    }
+
+    /// The MFIFO ring and the channel draining it (`VIF1` or `GIF`), if
+    /// `D_CTRL.MFD` selects one.
+    pub(crate) fn mfifo(&self) -> Option<(usize, Ring)> {
+        let drain = match (self.ctrl >> CTRL_MFD_SHIFT) & 3 {
+            MFD_VIF1 => 1,
+            MFD_GIF => 2,
+            _ => return None,
+        };
+        Some((drain, Ring { base: self.rbor & RING_ADDR_MASK, mask: self.rbsr & RING_ADDR_MASK }))
+    }
+
+    /// Raises `D_STAT.MEIS`: the MFIFO drain found the ring empty.
+    pub(crate) fn mfifo_empty(&mut self) {
+        self.stat |= stat::MEIS;
     }
 
     /// Flags channel `n` as having finished, as a completed transfer will.
@@ -222,6 +278,37 @@ mod tests {
         dmac.write(D_STAT, 1 << 2);
         assert!(!dmac.int1());
         assert_eq!(dmac.read(D_STAT), Some(1 << 18), "mask kept");
+    }
+
+    #[test]
+    fn mfifo_empty_interrupt_is_masked_by_meim() {
+        let mut dmac = Dmac::default();
+        dmac.mfifo_empty();
+        assert!(!dmac.int1(), "masked");
+        dmac.write(D_STAT, 1 << 30);
+        assert!(dmac.int1());
+        dmac.write(D_STAT, stat::MEIS);
+        assert!(!dmac.int1());
+    }
+
+    #[test]
+    fn mfifo_ring_follows_ctrl_rbor_and_rbsr() {
+        let mut dmac = Dmac::default();
+        assert_eq!(dmac.mfifo(), None);
+        dmac.write(D_RBOR, 0x10_0000);
+        dmac.write(D_RBSR, 0x3_fff0); // 256 KiB
+        dmac.write(D_CTRL, 1 | (MFD_VIF1 << CTRL_MFD_SHIFT));
+        let (drain, ring) = dmac.mfifo().expect("VIF1 drains");
+        assert_eq!(drain, 1);
+        assert_eq!(ring.wrap(0x14_0000), 0x10_0000);
+        assert_eq!(ring.wrap(0x13_fff0), 0x13_fff0);
+        assert!(ring.contains(0x13_fff0) && !ring.contains(0x14_0000));
+        assert!(!ring.contains(0xf_fff0));
+        assert_eq!(ring.queued(0x10_0100, 0x10_0100), 0, "empty");
+        assert_eq!(ring.queued(0x10_0100, 0x10_0140), 4);
+        assert_eq!(ring.queued(0x13_fff0, 0x10_0010), 2, "wrapped");
+        dmac.write(D_CTRL, 1 | (MFD_GIF << CTRL_MFD_SHIFT));
+        assert_eq!(dmac.mfifo().map(|(n, _)| n), Some(2));
     }
 
     #[test]
