@@ -2,6 +2,7 @@
 
 mod args;
 mod bench;
+mod bench_gs;
 mod console;
 mod controller;
 mod input;
@@ -33,6 +34,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    if args.command == Command::BenchGs {
+        bench_gs(args.steps);
+        return Ok(());
+    }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
         Command::Elf { path, bios } => {
@@ -47,6 +52,7 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
+        Command::BenchGs => unreachable!("handled above"),
     };
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);
@@ -69,7 +75,7 @@ fn run(args: &Args) -> Result<(), String> {
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench => None,
+            Command::Bench | Command::BenchGs => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name)?;
@@ -91,6 +97,22 @@ fn run(args: &Args) -> Result<(), String> {
         save_screenshot(&system, path)?;
     }
     Ok(())
+}
+
+/// Draws `frames` benchmark frames and prints the rasterizer throughput.
+fn bench_gs(frames: u64) {
+    let mut gs = bench_gs::gs();
+    let started = Instant::now();
+    for n in 0..frames {
+        bench_gs::draw_frame(&mut gs, n);
+    }
+    let seconds = started.elapsed().as_secs_f64().max(f64::EPSILON);
+    let pixels = frames * bench_gs::PIXELS_PER_FRAME;
+    println!(
+        "drew {frames} frames in {seconds:.3}s ({:.1} frames/s, {:.1} ns/pixel)",
+        frames as f64 / seconds,
+        seconds * 1e9 / pixels as f64
+    );
 }
 
 /// Writes the displayed frame as a binary PPM (P6) image.
