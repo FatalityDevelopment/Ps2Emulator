@@ -78,11 +78,14 @@ const IMR_FINISHMSK: u64 = 1 << 9;
 const IMR_VSMSK: u64 = 1 << 11;
 /// Display register indices (offset / 0x10).
 const PMODE_INDEX: usize = 0;
+const SMODE2_INDEX: usize = 2;
 const DISPFB1_INDEX: usize = 7;
 const DISPLAY1_INDEX: usize = 8;
 const DISPFB2_INDEX: usize = 9;
 const DISPLAY2_INDEX: usize = 10;
 const IMR_RESET: u64 = 0x7f00;
+/// `SMODE2` bits: interlaced (`INT`) and field mode (`FFMD`).
+const SMODE2_FIELD_MODE: u64 = 0b11;
 const DISPLAY_REGISTERS: usize = (reg::BGCOLOR / 0x10) as usize + 1;
 
 /// GS state.
@@ -246,7 +249,8 @@ impl Gs {
         } else {
             return None;
         };
-        display::capture(&self.memory, self.display[dispfb], self.display[display])
+        let field_mode = self.display[SMODE2_INDEX] & SMODE2_FIELD_MODE == SMODE2_FIELD_MODE;
+        display::capture(&self.memory, self.display[dispfb], self.display[display], field_mode)
     }
 
     fn raise(&mut self, event: u64, mask: u64) {
