@@ -20,11 +20,14 @@ pub enum Event {
     IopTimer(usize),
     /// The DMA transfer of SPU2 core `n` completes.
     Spu2Dma(usize),
+    /// A pending INTC request reaches the EE's INT0 line.
+    Int0,
 }
 
 impl Event {
     const SPU2_DMA: usize = 7 + crate::iop_timers::COUNT;
-    const COUNT: usize = Self::SPU2_DMA + 2;
+    const INT0: usize = Self::SPU2_DMA + 2;
+    const COUNT: usize = Self::INT0 + 1;
 
     fn slot(self) -> usize {
         match self {
@@ -34,6 +37,7 @@ impl Event {
             Self::IopSync => 6,
             Self::IopTimer(n) => 7 + n,
             Self::Spu2Dma(n) => Self::SPU2_DMA + n,
+            Self::Int0 => Self::INT0,
         }
     }
 
@@ -43,6 +47,7 @@ impl Event {
             4 => Self::VblankStart,
             5 => Self::VblankEnd,
             6 => Self::IopSync,
+            Self::INT0 => Self::Int0,
             n if n >= Self::SPU2_DMA => Self::Spu2Dma(n - Self::SPU2_DMA),
             n => Self::IopTimer(n - 7),
         }
@@ -76,6 +81,11 @@ impl Scheduler {
     pub fn cancel(&mut self, event: Event) {
         self.deadlines[event.slot()] = u64::MAX;
         self.recompute();
+    }
+
+    /// Whether `event` has a pending deadline.
+    pub fn is_scheduled(&self, event: Event) -> bool {
+        self.deadlines[event.slot()] != u64::MAX
     }
 
     /// Cycle of the earliest pending event (`u64::MAX` if none).
