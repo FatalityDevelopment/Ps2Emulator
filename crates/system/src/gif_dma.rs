@@ -4,7 +4,8 @@
 //! write wakes the scheduler), so transfers can read the EE scratchpad.
 //! Normal and source-chain modes are supported; interleave mode and tag
 //! transfer (TTE) on this channel are not. A transfer completes at once,
-//! unless VIF1 masks PATH3 (`MSKPATH3`): the channel then waits.
+//! unless PATH3 is held back (VIF1 `MSKPATH3`, `GIF_MODE.M3R` or
+//! `GIF_CTRL.PSE`): the channel then waits.
 
 use crate::{
     System,
@@ -21,8 +22,10 @@ impl System {
     #[inline]
     pub(crate) fn run_gif_dma(&mut self) {
         let running = self.bus.dmac.channels[GIF].chcr & chcr::STR != 0;
-        // VIF1's MSKPATH3 holds PATH3 back; unmasking wakes the scheduler.
-        if running && self.bus.dmac.enabled() && !self.bus.vif[1].path3_masked() {
+        // VIF1's MSKPATH3, GIF_MODE.M3R and GIF_CTRL.PSE hold PATH3 back;
+        // releasing them (a register write) wakes the scheduler.
+        let held = self.bus.vif[1].path3_masked() || self.bus.gif.path3_held();
+        if running && self.bus.dmac.enabled() && !held {
             self.transfer_gif_dma();
         }
     }

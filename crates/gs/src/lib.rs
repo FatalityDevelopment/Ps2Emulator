@@ -200,6 +200,11 @@ impl Gs {
         self.gif_output = output;
     }
 
+    /// Drops any partly received GIF packet (`GIF_CTRL.RST`).
+    pub fn reset_gif(&mut self) {
+        self.gif = Gif::default();
+    }
+
     /// Whether the GIF has just finished a packet (an `EOP` tag and all its
     /// data). PATH1 transfers (`XGKICK`) end here.
     pub fn gif_end_of_packet(&self) -> bool {
