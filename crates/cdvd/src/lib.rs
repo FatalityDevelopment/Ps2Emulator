@@ -22,7 +22,7 @@ mod rtc;
 mod timing;
 
 pub use disc::{Disc, DiscType, IsoFile, MemoryImage, SECTOR_SIZE, SectorSource};
-pub use nvram::{NVRAM_SIZE, NvmLayout, Nvram};
+pub use nvram::{NVRAM_SIZE, NvmLayout, Nvram, REGION_PARAMS_SIZE};
 pub use rtc::{DateTime, EE_CLOCK_HZ, Rtc};
 use timing::{Medium, Spindle};
 

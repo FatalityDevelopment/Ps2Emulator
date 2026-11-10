@@ -3,6 +3,8 @@
 
 /// NVRAM size in bytes.
 pub const NVRAM_SIZE: usize = 1024;
+/// Size of the PStwo region parameters area.
+pub const REGION_PARAMS_SIZE: usize = 12;
 
 /// Byte offsets of the NVRAM areas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,8 @@ pub struct NvmLayout {
     pub ilink_id: usize,
     /// Model number string (8 bytes).
     pub model_number: usize,
+    /// PStwo region parameters ([`REGION_PARAMS_SIZE`] bytes).
+    pub region_params: usize,
 }
 
 impl NvmLayout {
@@ -30,6 +34,7 @@ impl NvmLayout {
         console_id: 0x1c8,
         ilink_id: 0x1c0,
         model_number: 0x1a0,
+        region_params: 0x180,
     };
 
     /// Layout for BIOS 1.70 and later.
@@ -40,6 +45,7 @@ impl NvmLayout {
         console_id: 0x1f0,
         ilink_id: 0x1e0,
         model_number: 0x1b0,
+        region_params: 0x180,
     };
 
     /// Picks the layout from a `ROMVER` string such as `0170EC20030227`.
@@ -52,6 +58,31 @@ impl NvmLayout {
             _ => Self::V0,
         }
     }
+}
+
+/// Region parameters a new NVRAM gets for a `ROMVER` such as
+/// `0200AC20040614`, from PCSX2's `PStwoRegionDefaults`.
+///
+/// Only BIOS 2.xx (except 2.10, the PSX DESR) uses them. The region comes
+/// from `ROMVER[4]` as in PCSX2: regions told apart only by ROM1 (Oceania,
+/// Russia, Mexico) are not detected, an unknown letter counts as Japan, and
+/// the T10K/test/free regions have none.
+fn default_region_params(romver: &str) -> Option<[u8; REGION_PARAMS_SIZE]> {
+    let version = romver.get(..4)?;
+    if !version.starts_with("02") || version == "0210" {
+        return None;
+    }
+    let text: &[u8; 7] = match romver.as_bytes().get(4)? {
+        b'A' => b"AAengAU",
+        b'E' => b"EEengEE",
+        b'H' => b"HHengJA",
+        b'C' => b"CCschJC",
+        b'T' | b'X' | b'P' => return None,
+        _ => b"JJjpnJJ",
+    };
+    let mut params = [0; REGION_PARAMS_SIZE];
+    params[..text.len()].copy_from_slice(text);
+    Some(params)
 }
 
 /// Config block selected by `CdOpenConfig`.
@@ -85,6 +116,15 @@ impl Nvram {
     /// Mutable raw contents (e.g. to load from disk).
     pub fn data_mut(&mut self) -> &mut [u8; NVRAM_SIZE] {
         &mut self.data
+    }
+
+    /// Writes the factory contents of a new NVRAM for the BIOS with this
+    /// `ROMVER`, as PCSX2's `cdvdCreateNewNVM` does. Only the PStwo region
+    /// parameters are written so far.
+    pub fn write_defaults(&mut self, romver: Option<&str>) {
+        if let Some(params) = romver.and_then(default_region_params) {
+            self.write(self.layout.region_params, &params);
+        }
     }
 
     /// The active layout.
@@ -122,5 +162,31 @@ mod tests {
         assert_eq!(NvmLayout::for_romver(Some("0170EC20030227")), NvmLayout::V1);
         assert_eq!(NvmLayout::for_romver(Some("0250EC20040614")), NvmLayout::V1);
         assert_eq!(NvmLayout::for_romver(None), NvmLayout::V0);
+    }
+
+    fn region_params_after_defaults(romver: &str) -> Vec<u8> {
+        let mut nvram = Nvram::new(NvmLayout::for_romver(Some(romver)));
+        nvram.write_defaults(Some(romver));
+        let offset = nvram.layout().region_params;
+        nvram.data()[offset..offset + REGION_PARAMS_SIZE].to_vec()
+    }
+
+    #[test]
+    fn bios_2xx_gets_region_parameters_for_its_region() {
+        assert_eq!(region_params_after_defaults("0200AC20040614"), b"AAengAU\0\0\0\0\0");
+        assert_eq!(region_params_after_defaults("0220EC20060905"), b"EEengEE\0\0\0\0\0");
+        assert_eq!(region_params_after_defaults("0250JC20100430"), b"JJjpnJJ\0\0\0\0\0");
+        assert_eq!(region_params_after_defaults("0230HC20080220"), b"HHengJA\0\0\0\0\0");
+        assert_eq!(region_params_after_defaults("0250CC20100430"), b"CCschJC\0\0\0\0\0");
+    }
+
+    #[test]
+    fn older_bios_desr_and_special_regions_get_none() {
+        for romver in ["0170AC20030227", "0210JC20040917", "0200TC20040614", "0200XD20040614"] {
+            assert_eq!(region_params_after_defaults(romver), [0; REGION_PARAMS_SIZE], "{romver}");
+        }
+        let mut nvram = Nvram::new(NvmLayout::V0);
+        nvram.write_defaults(None);
+        assert!(nvram.data().iter().all(|&b| b == 0));
     }
 }

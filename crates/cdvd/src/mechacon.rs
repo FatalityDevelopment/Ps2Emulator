@@ -73,6 +73,7 @@ impl Cdvd {
             0x20 => vec![0x00, 0x01, 0x00],
             // ReadWakeUpTime.
             0x22 => vec![0; 10],
+            0x36 => self.read_region_params(),
             0x40 => {
                 self.nvram.cursor = Some(crate::nvram::ConfigCursor {
                     write: p(0) == 1,
@@ -124,6 +125,21 @@ impl Cdvd {
         let mut word = [0u8; 2];
         self.nvram.read(address * 2, &mut word);
         vec![0, word[1], word[0]]
+    }
+
+    /// `0x36` (cdvdman export 189; PCSX2 calls it `sceCdReadRegionParams`):
+    /// status, the encryption zone as a bit mask, a zero byte, the first 8
+    /// bytes of the PStwo region parameters, then 4 zero bytes.
+    ///
+    /// The zone number is the low byte of the MechaCon version, which is
+    /// where PCSX2 leaves it (it copies the version to byte 1 before the
+    /// parameters overwrite bytes 3 onwards).
+    fn read_region_params(&self) -> Vec<u8> {
+        let mut out = vec![0u8; 15];
+        let zone = MECHA_VERSION.to_le_bytes()[0];
+        out[1] = 1u8.checked_shl(u32::from(zone)).unwrap_or(0);
+        self.nvram.read(self.nvram.layout().region_params, &mut out[3..11]);
+        out
     }
 
     /// Status byte followed by an 8-byte NVRAM area.
@@ -241,6 +257,20 @@ mod tests {
         // Reading while opened for write fails.
         s_command(&mut cdvd, 0x40, &[1, 0, 1], 0);
         assert_eq!(s_command(&mut cdvd, 0x41, &[], 0)[0], 0x80);
+    }
+
+    #[test]
+    fn region_params_report_zone_and_nvram_parameters() {
+        let mut cdvd = cdvd();
+        assert_eq!(
+            s_command(&mut cdvd, 0x36, &[], 0),
+            [0, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        cdvd.nvram.write_defaults(Some("0200AC20040614"));
+        let out = s_command(&mut cdvd, 0x36, &[], 0);
+        assert_eq!(out[..3], [0, 0x08, 0]);
+        assert_eq!(&out[3..11], b"AAengAU\0");
+        assert_eq!(out[11..], [0; 4]);
     }
 
     #[test]
