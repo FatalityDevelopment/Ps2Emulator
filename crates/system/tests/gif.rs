@@ -124,8 +124,55 @@ fn quadword_stores_to_the_gif_fifo_draw_directly() {
     assert_eq!(pixel(&system, 10, 9), [0, 0xff, 0, 0xff]);
 }
 
+const D_STAT: u32 = 0x1000_e010;
+const D_RBSR: u32 = 0x1000_e040;
+const D_RBOR: u32 = 0x1000_e050;
+const D_STAT_MEIS: u32 = 1 << 14;
+const SPR_FROM_CHCR: u32 = 0x1000_d000;
+const SPR_FROM_MADR: u32 = 0x1000_d010;
+const SPR_FROM_QWC: u32 = 0x1000_d020;
+const SPR_FROM_SADR: u32 = 0x1000_d080;
 const GIF_MODE: u32 = 0x1000_3010;
 const GIF_STAT: u32 = 0x1000_3020;
+
+/// Copies `qwords` to `SPR_FROM.MADR` (the MFIFO, if enabled) through the
+/// scratchpad and `SPR_FROM`.
+fn send_from_scratchpad(system: &mut System, qwords: &[u128]) {
+    for (n, q) in qwords.iter().enumerate() {
+        system.ee.scratchpad_mut()[16 * n..][..16].copy_from_slice(&q.to_le_bytes());
+    }
+    system.bus.write32(SPR_FROM_SADR, 0);
+    system.bus.write32(SPR_FROM_QWC, qwords.len() as u32);
+    system.bus.write32(SPR_FROM_CHCR, CHCR_STR);
+    system.run(10).unwrap();
+}
+
+#[test]
+fn gif_mfifo_drains_the_ring_as_spr_fills_it() {
+    let mut system = system();
+    let start = 0x10_0fd0; // three quadwords before the end of a 4 KiB ring
+    system.bus.write32(D_RBOR, 0x10_0000);
+    system.bus.write32(D_RBSR, 0x0ff0);
+    system.bus.write32(D_CTRL, 1 | (3 << 2)); // DMAE, MFD = GIF
+    system.bus.write32(SPR_FROM_MADR, start);
+    system.bus.write32(GIF_TADR, start);
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
+    system.run(10).unwrap();
+    assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "waiting for a tag");
+    assert_ne!(system.bus.read32(D_STAT) & D_STAT_MEIS, 0, "MFIFO empty");
+
+    // An END tag carrying the packet, written in two parts across the end.
+    let packet = sprite_packet(0xff << 64); // blue
+    let mut chain = vec![u128::from((7u64 << 28) | packet.len() as u64)];
+    chain.extend(&packet);
+    let (first, rest) = chain.split_at(5);
+    send_from_scratchpad(&mut system, first);
+    assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "waiting for data");
+    send_from_scratchpad(&mut system, rest);
+    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+    assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
+    assert_eq!(system.bus.read32(GIF_TADR), system.bus.read32(SPR_FROM_MADR), "ring drained");
+}
 
 #[test]
 fn gif_mode_m3r_holds_path3_and_shows_in_stat() {

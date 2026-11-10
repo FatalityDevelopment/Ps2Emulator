@@ -101,6 +101,8 @@ pub struct SystemBus {
     vif_output: Vec<VifOutput>,
     /// VIF DMA progress (channels 0 and 1).
     pub(crate) vif_dma: [crate::mfifo::ChainState; 2],
+    /// GIF DMA progress (an MFIFO drain can pause).
+    pub(crate) gif_dma: crate::mfifo::ChainState,
     /// Pending timed events.
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
@@ -160,6 +162,7 @@ impl SystemBus {
             vu_output: Vec::new(),
             vif_output: Vec::new(),
             vif_dma: Default::default(),
+            gif_dma: Default::default(),
             scheduler: Scheduler::default(),
             now: 0,
             mch: Mch::default(),

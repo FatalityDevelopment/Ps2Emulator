@@ -1,9 +1,9 @@
 //! Source-chain progress shared by the channels that can pause mid-transfer
-//! (VIF0/VIF1), and the MFIFO drain that VIF1 runs.
+//! (VIF0/VIF1 and the GIF), and the MFIFO drain that VIF1 or the GIF runs.
 //!
 //! When `D_CTRL.MFD` selects a drain channel, it reads tags and data from
 //! the ring buffer that `SPR_FROM` fills (following PCSX2's
-//! `Vif1_MFIFO.cpp`): it always runs as a source chain,
+//! `Vif1_MFIFO.cpp` and `Gif.cpp`): it always runs as a source chain,
 //! `TADR` and ring-resident data addresses wrap into the ring, and it never
 //! reads past `SPR_FROM.MADR`. Catching up raises `D_STAT.MEIS` once and
 //! pauses the channel; it is retried at every event batch (after the
@@ -15,6 +15,7 @@ use crate::{
     ee_dma::{EeTag, chcr, ee_read, follow_source_tag, set_tag, tag},
 };
 
+const GIF: usize = 2;
 const SPR_FROM: usize = 8;
 
 /// Progress of a pausable source-chain transfer between event batches.
@@ -45,7 +46,7 @@ impl System {
     }
 
     fn chain_state(&mut self, n: usize) -> &mut ChainState {
-        &mut self.bus.vif_dma[n]
+        if n == GIF { &mut self.bus.gif_dma } else { &mut self.bus.vif_dma[n] }
     }
 
     /// Reads channel `n`'s next source-chain tag and applies it (`QWC`,
