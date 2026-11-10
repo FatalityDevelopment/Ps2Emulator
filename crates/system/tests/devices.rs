@@ -55,9 +55,49 @@ fn vblank_interrupt_reaches_the_ee() {
     let first_vblank = timing.field_cycles - timing.vblank_cycles;
     system.run(first_vblank - 10).unwrap();
     assert!(system.bus.take_console_output().is_empty(), "too early");
-    system.run(20).unwrap();
+    // INT0 reaches the EE a few cycles after the INTC raises it.
+    system.run(30).unwrap();
     assert_eq!(system.bus.take_console_output(), b"V");
     assert_eq!((system.ee.cop0().cause() >> 2) & 0x1f, 0, "ExcCode = interrupt");
+}
+
+#[test]
+fn polling_loop_sees_the_interrupt_before_the_handler_clears_it() {
+    // The OSD browser waits for VBLANK_START by polling I_STAT with
+    // interrupts enabled while the kernel handler acknowledges the bit.
+    const ANDI: u32 = 0x0c;
+    const T2: u32 = 10;
+    const K0: u32 = 26;
+    const K1: u32 = 27;
+    const ERET: u32 = 0x4200_0018;
+    let vblank = 1 << Interrupt::VblankStart as u16;
+    let mut system = system();
+    let program = [
+        i(LUI, 0, T0, 0xb001),
+        i(ORI, 0, T1, vblank),
+        i(SW, T0, T1, 0xf010), // unmask VBLANK_START
+        i(LW, T0, T2, 0xf000), // loop: poll I_STAT
+        i(ANDI, T2, T2, vblank),
+        0,
+        0,
+        0,
+        i(BEQ, T2, 0, 0xfffa),
+        0,
+    ];
+    let mut code = program.to_vec();
+    code.extend(SPIN);
+    load(&mut system, CODE, &code);
+    // Handler: acknowledge VBLANK_START in I_STAT, then return.
+    let handler = [i(LUI, 0, K0, 0xb001), i(ORI, 0, K1, vblank), i(SW, K0, K1, 0xf000), ERET, 0];
+    load(&mut system, INTERRUPT_VECTOR, &handler);
+    system.ee.cop0_mut().write(cop0_reg::STATUS, STATUS_INT0);
+    system.ee.set_pc(CODE);
+
+    let timing = VideoTiming::NTSC;
+    system.run(timing.field_cycles - timing.vblank_cycles + 100).unwrap();
+    let spin = CODE + 4 * program.len() as u32;
+    assert!((spin..=spin + 4).contains(&system.ee.pc()), "left the polling loop");
+    assert_eq!(system.bus.intc.stat() & u32::from(vblank), 0, "the handler still ran");
 }
 
 #[test]

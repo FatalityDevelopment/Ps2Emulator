@@ -25,6 +25,17 @@ const IOP_SLICE: u64 = 256;
 const STATUS_BARE_METAL: u32 = 0x7000_0000;
 /// Stack pointer register.
 const SP: usize = 29;
+/// EE cycles between the INTC requesting INT0 and the EE taking it.
+///
+/// Software polls `I_STAT` with interrupts enabled, e.g. the OSD browser
+/// waits for VBLANK_START in a 7-instruction loop while the kernel's
+/// handler acknowledges the same bit. Taken at once, the handler always
+/// clears the bit before the loop can read it and the OSD hangs. PCSX2
+/// postpones INTC exceptions by 4 cycles and takes them at its next event
+/// test (a branch), citing the same pattern in Grandia II. At one cycle per
+/// instruction, 8 cycles let a poll loop of up to 8 instructions read the
+/// bit once before the exception.
+const INT0_DELAY: u64 = 8;
 
 /// A PlayStation 2.
 #[derive(Debug)]
@@ -36,6 +47,8 @@ pub struct System {
     /// EE physical bus and the devices on it.
     pub bus: SystemBus,
     timing: VideoTiming,
+    /// INT0 as currently asserted to the EE (lags the INTC; see [`INT0_DELAY`]).
+    int0: bool,
 }
 
 impl System {
@@ -60,7 +73,7 @@ impl System {
         bus.mark_lines_dirty();
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
         bus.scheduler.schedule(Event::IopSync, IOP_SLICE);
-        Self { ee: Ee::new(), iop: Iop::new(), bus, timing }
+        Self { ee: Ee::new(), iop: Iop::new(), bus, timing, int0: false }
     }
 
     /// Executes one EE instruction, first delivering any due events and
@@ -133,10 +146,16 @@ impl System {
                 self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
                 continue;
             }
+            if event == Event::Int0 {
+                // The request may have been withdrawn while it was in flight.
+                self.int0 = self.bus.intc.pending();
+                self.ee.set_int0(self.int0);
+                continue;
+            }
             let bus = &mut self.bus;
             match event {
                 Event::Timer(n) => bus.timers.on_event(n, at, &mut bus.intc, &mut bus.scheduler),
-                Event::IopSync => unreachable!("handled above"),
+                Event::IopSync | Event::Int0 => unreachable!("handled above"),
                 Event::IopTimer(n) => {
                     bus.iop_timers.on_event(n, at, &mut bus.iop_intc, &mut bus.scheduler);
                     bus.iop_lines_dirty = true;
@@ -161,7 +180,7 @@ impl System {
                 }
             }
         }
-        self.sync_lines();
+        self.sync_lines(now);
     }
 
     /// Runs the IOP until it has caught up with EE cycle `now`.
@@ -179,9 +198,19 @@ impl System {
 
     /// Propagates device outputs to the EE's input lines. Runs after every
     /// event batch, which also covers MMIO writes (they wake the scheduler).
-    fn sync_lines(&mut self) {
+    fn sync_lines(&mut self, now: u64) {
         let bus = &mut self.bus;
-        self.ee.set_int0(bus.intc.pending());
+        // INT0 rises INT0_DELAY cycles after the INTC asks for it and falls
+        // as soon as the request is gone.
+        if !bus.intc.pending() {
+            self.int0 = false;
+            self.ee.set_int0(false);
+            if bus.scheduler.is_scheduled(Event::Int0) {
+                bus.scheduler.cancel(Event::Int0);
+            }
+        } else if !self.int0 && !bus.scheduler.is_scheduled(Event::Int0) {
+            bus.scheduler.schedule(Event::Int0, now + INT0_DELAY);
+        }
         self.ee.set_int1(bus.dmac.int1());
         self.ee.set_cpcond0(bus.dmac.cpcond0());
     }
