@@ -4,11 +4,19 @@
 //! reads results back through `MCH_DRD`. Only the responses the boot ROM
 //! checks are modelled: two RDRAM devices are reported, then the
 //! enumeration ends.
+//!
+//! The rest of the MCH page (`0x1000_f400..0x1000_f500`) holds what is
+//! written, except `0x1000_f410`, which reads 0 (as in PCSX2).
 
 /// `MCH_RICM` physical address.
 pub const MCH_RICM: u32 = 0x1000_f430;
 /// `MCH_DRD` physical address.
 pub const MCH_DRD: u32 = 0x1000_f440;
+
+const PAGE_BASE: u32 = 0x1000_f400;
+const PAGE_END: u32 = 0x1000_f500;
+/// Reads as 0 whatever was written (PCSX2 `HwRead.cpp`).
+const READS_ZERO: u32 = 0x1000_f410;
 
 const DEVICE_COUNT: u32 = 2;
 const BUSY: u32 = 1 << 31;
@@ -19,6 +27,8 @@ pub struct Mch {
     ricm: u32,
     drd: u32,
     device_id: u32,
+    /// Other registers of the page, one per quadword.
+    other: [u32; 16],
 }
 
 impl Mch {
@@ -26,6 +36,8 @@ impl Mch {
         match addr {
             MCH_RICM => Some(self.ricm),
             MCH_DRD => Some(self.read_drd()),
+            READS_ZERO => Some(0),
+            PAGE_BASE..PAGE_END if addr & 0xf == 0 => Some(self.other[page_index(addr)]),
             _ => None,
         }
     }
@@ -41,6 +53,7 @@ impl Mch {
                 self.ricm = value & !BUSY;
             }
             MCH_DRD => self.drd = value,
+            PAGE_BASE..PAGE_END if addr & 0xf == 0 => self.other[page_index(addr)] = value,
             _ => return false,
         }
         true
@@ -61,5 +74,25 @@ impl Mch {
             0x40 => self.ricm & 0x1f,
             _ => 0,
         }
+    }
+}
+
+fn page_index(addr: u32) -> usize {
+    ((addr - PAGE_BASE) >> 4) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_page_registers_hold_values_except_f410() {
+        let mut mch = Mch::default();
+        assert!(mch.write(0x1000_f400, 4));
+        assert!(mch.write(READS_ZERO, 0x207_f08f));
+        assert_eq!(mch.read(0x1000_f400), Some(4));
+        assert_eq!(mch.read(READS_ZERO), Some(0));
+        assert_eq!(mch.read(0x1000_f404), None);
+        assert_eq!(mch.read(PAGE_END), None);
     }
 }

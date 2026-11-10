@@ -4,12 +4,18 @@
 //! write wakes the scheduler), so transfers can read the EE scratchpad.
 //! Normal and source-chain modes are supported; interleave mode and tag
 //! transfer (TTE) on this channel are not. A transfer completes at once,
-//! unless VIF1 masks PATH3 (`MSKPATH3`): the channel then waits.
+//! unless PATH3 is held back (VIF1 `MSKPATH3`, `GIF_MODE.M3R` or
+//! `GIF_CTRL.PSE`): the channel then waits.
+//!
+//! The GIF can drain the MFIFO (see [`crate::mfifo`]); it then pauses when
+//! the ring runs dry.
 
 use crate::{
     System,
-    ee_dma::{EeTag, chcr, ee_read, follow_source_tag, is_chain, set_tag},
+    dmac::Ring,
+    ee_dma::{chcr, is_chain},
     intc::Interrupt,
+    mfifo::ChainState,
 };
 
 const GIF: usize = 2;
@@ -21,8 +27,10 @@ impl System {
     #[inline]
     pub(crate) fn run_gif_dma(&mut self) {
         let running = self.bus.dmac.channels[GIF].chcr & chcr::STR != 0;
-        // VIF1's MSKPATH3 holds PATH3 back; unmasking wakes the scheduler.
-        if running && self.bus.dmac.enabled() && !self.bus.vif[1].path3_masked() {
+        // VIF1's MSKPATH3, GIF_MODE.M3R and GIF_CTRL.PSE hold PATH3 back;
+        // releasing them (a register write) wakes the scheduler.
+        let held = self.bus.vif[1].path3_masked() || self.bus.gif.path3_held();
+        if running && self.bus.dmac.enabled() && !held {
             self.transfer_gif_dma();
         }
     }
@@ -30,37 +38,32 @@ impl System {
     #[cold]
     #[inline(never)]
     fn transfer_gif_dma(&mut self) {
-        let chain = is_chain(&self.bus.dmac.channels[GIF]);
-        self.send_gif_block();
-        if chain {
-            for _ in 0..MAX_TAGS {
-                let channel = &mut self.bus.dmac.channels[GIF];
-                let qword = ee_read(&self.bus.ram, self.ee.scratchpad(), channel.tadr);
-                let tag = EeTag::decode(qword as u64);
-                set_tag(channel, tag);
-                let end =
-                    follow_source_tag(channel, tag) || (channel.chcr & chcr::TIE != 0 && tag.irq);
-                self.send_gif_block();
-                if end {
-                    break;
-                }
-            }
+        let ring = self.mfifo_ring(GIF);
+        if !self.bus.gif_dma.active {
+            let last_block = ring.is_none() && !is_chain(&self.bus.dmac.channels[GIF]);
+            self.bus.gif_dma = ChainState::start(last_block);
         }
-        self.bus.dmac.complete(GIF);
+        let finished = self.send_gif_chain(ring);
         if self.bus.gs.take_interrupt() {
             self.bus.intc.raise(Interrupt::Gs);
+            self.bus.mark_lines_dirty();
         }
-        self.bus.mark_lines_dirty();
+        if finished {
+            self.finish_chain(GIF, ring);
+        }
     }
 
-    /// Sends the channel's current `QWC` quadwords from `MADR` to the GIF.
-    fn send_gif_block(&mut self) {
-        let channel = &mut self.bus.dmac.channels[GIF];
-        for _ in 0..channel.qwc {
-            let qword = ee_read(&self.bus.ram, self.ee.scratchpad(), channel.madr);
-            self.bus.gs.write_gif(qword);
-            channel.madr = channel.madr.wrapping_add(16);
+    /// Sends blocks until the chain ends (`true`) or the MFIFO runs dry.
+    fn send_gif_chain(&mut self, ring: Option<Ring>) -> bool {
+        for _ in 0..MAX_TAGS {
+            while self.bus.dmac.channels[GIF].qwc > 0 {
+                let Some(qword) = self.next_chain_data(GIF, ring) else { return false };
+                self.bus.gs.write_gif(qword);
+            }
+            if self.bus.gif_dma.last_block || self.next_chain_tag(GIF, ring).is_none() {
+                return self.bus.gif_dma.last_block;
+            }
         }
-        channel.qwc = 0;
+        true
     }
 }

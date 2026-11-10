@@ -200,6 +200,21 @@ impl Gs {
         self.gif_output = output;
     }
 
+    /// Quadwords left to read from a local→host transfer (`TRXDIR` = 1).
+    pub fn download_qwords(&self) -> u32 {
+        self.transfers.download_qwords()
+    }
+
+    /// The next quadword of a local→host transfer, or 0 if none is left.
+    pub fn read_download(&mut self) -> u128 {
+        self.transfers.read_qword(&self.memory).unwrap_or(0)
+    }
+
+    /// Drops any partly received GIF packet (`GIF_CTRL.RST`).
+    pub fn reset_gif(&mut self) {
+        self.gif = Gif::default();
+    }
+
     /// Whether the GIF has just finished a packet (an `EOP` tag and all its
     /// data). PATH1 transfers (`XGKICK`) end here.
     pub fn gif_end_of_packet(&self) -> bool {

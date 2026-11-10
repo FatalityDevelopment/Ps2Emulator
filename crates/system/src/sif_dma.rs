@@ -43,6 +43,8 @@ pub struct SifPath {
     /// The EE channel has seen its last tag.
     ee_end: bool,
     ee_active: bool,
+    /// The EE channel waits on stall control (`D_STAT.SIS` raised).
+    ee_stalled: bool,
     /// Words left in the current IOP block, plus padding still to emit.
     iop_words: u32,
     iop_padding: u32,
@@ -186,6 +188,9 @@ impl System {
                 channel.madr = channel.madr.wrapping_add(16);
             }
             channel.qwc -= count as u32;
+            if channel.qwc == 0 {
+                self.bus.dmac.update_stall_address(EE_SIF0);
+            }
             return count > 0;
         }
         if path.ee_end || !is_chain(channel) {
@@ -202,6 +207,8 @@ impl System {
         set_tag(channel, tag);
         channel.madr = tag.addr;
         path.ee_end = tag.id == tag::END || (channel.chcr & chcr::TIE != 0 && tag.irq);
+        // A CNTS tag publishes its destination as the stall address.
+        self.bus.dmac.update_stall_address(EE_SIF0);
         true
     }
 
@@ -221,7 +228,18 @@ impl System {
 
         let channel = &mut self.bus.dmac.channels[EE_SIF1];
         if channel.qwc > 0 {
-            let count = (channel.qwc as usize).min(path.free() / 4);
+            let wanted = channel.qwc.min((path.free() / 4) as u32);
+            // Stall control: never read past D_STADR (raise SIS once).
+            let count = self.bus.dmac.stall_allowance(EE_SIF1, wanted) as usize;
+            if count == 0 && wanted > 0 {
+                if !std::mem::replace(&mut path.ee_stalled, true) {
+                    self.bus.dmac.stall_interrupt();
+                    self.bus.mark_lines_dirty();
+                }
+                return false;
+            }
+            path.ee_stalled = false;
+            let channel = &mut self.bus.dmac.channels[EE_SIF1];
             for _ in 0..count {
                 let qword = ee_read(&self.bus.ram, self.ee.scratchpad(), channel.madr);
                 push_qword(&mut path.fifo, qword);
