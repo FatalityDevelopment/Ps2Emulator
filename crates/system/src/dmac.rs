@@ -44,6 +44,10 @@ const CHANNEL_BASES: [u32; 10] = [
 pub const CHANNEL_NAMES: [&str; 10] =
     ["VIF0", "VIF1", "GIF", "IPU_FROM", "IPU_TO", "SIF0", "SIF1", "SIF2", "SPR_FROM", "SPR_TO"];
 
+/// Channels whose transfers are emulated (SIF2, the PS1-mode GPU link, is not).
+pub const CHANNEL_EMULATED: [bool; 10] =
+    [true, true, true, true, true, true, true, false, true, true];
+
 /// `D_STAT` bits.
 mod stat {
     /// Channel interrupt status (write 1 to clear).

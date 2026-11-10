@@ -227,7 +227,10 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
     let dmac = &system.bus.dmac;
     let started: Vec<_> = (0..dmac.starts.len())
         .filter(|&n| dmac.starts[n] > 0)
-        .map(|n| format!("{} x{}", ps2_system::dmac::CHANNEL_NAMES[n], dmac.starts[n]))
+        .map(|n| {
+            use ps2_system::dmac::{CHANNEL_EMULATED, CHANNEL_NAMES};
+            dma_count(CHANNEL_NAMES[n], dmac.starts[n], CHANNEL_EMULATED[n])
+        })
         .collect();
     if !started.is_empty() {
         println!("EE DMA started: {}", started.join(", "));
@@ -235,13 +238,16 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
     let iop_dma = &system.bus.iop_dma;
     let iop_started: Vec<_> = (0..iop_dma.starts.len())
         .filter(|&n| iop_dma.starts[n] > 0)
-        .map(|n| format!("{} x{}", ps2_system::iop_dma::CHANNEL_NAMES[n], iop_dma.starts[n]))
+        .map(|n| {
+            use ps2_system::iop_dma::{CHANNEL_EMULATED, CHANNEL_NAMES};
+            dma_count(CHANNEL_NAMES[n], iop_dma.starts[n], CHANNEL_EMULATED[n])
+        })
         .collect();
     if !iop_started.is_empty() {
         println!("IOP DMA started: {}", iop_started.join(", "));
     }
-    if !started.is_empty() || !iop_started.is_empty() {
-        println!("(only SIF0/SIF1 transfers are emulated so far)");
+    if started.iter().chain(&iop_started).any(|s| s.ends_with('*')) {
+        println!("(* transfers on this channel are not emulated)");
     }
 
     let mips = executed as f64 / seconds.max(f64::EPSILON) / 1e6;
@@ -251,6 +257,11 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
         system.ee.pc(),
         system.iop.pc()
     );
+}
+
+/// `NAME xCOUNT`, marked with `*` when the channel is not emulated.
+fn dma_count(name: &str, count: u64, emulated: bool) -> String {
+    format!("{name} x{count}{}", if emulated { "" } else { "*" })
 }
 
 fn print_unhandled(side: &str, log: &UnhandledLog) {
