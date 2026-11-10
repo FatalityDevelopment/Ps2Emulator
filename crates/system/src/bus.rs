@@ -3,7 +3,7 @@
 //! Dispatch order matters for performance: main RAM is checked first since
 //! the vast majority of accesses hit it.
 
-use ps2_cdvd::{Cdvd, DateTime, NvmLayout};
+use ps2_cdvd::{CDVD_BASE, CDVD_END, Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, Gs};
 use ps2_ipu::{IN_FIFO, IPU_BASE, Ipu, OUT_FIFO};
@@ -219,6 +219,15 @@ impl SystemBus {
                 let value = self.dve.read16(addr).to_le_bytes();
                 std::array::from_fn(|k| value[k])
             }
+            // The EE reaches the CDVD registers too, a byte at a time (PCSX2's
+            // `psxHw4Read8`); the OSD polls the disc type there.
+            CDVD_BASE..CDVD_END if N == 1 => {
+                let byte = self.cdvd.read((addr - CDVD_BASE) as u8).unwrap_or_else(|| {
+                    self.unhandled.record(addr, None);
+                    0
+                });
+                [byte; N]
+            }
             VU_BASE..VU_END => {
                 let (memory, offset) = self.vu_memory(addr);
                 std::array::from_fn(|k| memory[(offset + k) & (memory.len() - 1)])
@@ -241,6 +250,7 @@ impl SystemBus {
             dve::BASE..dve::END if N == 2 => {
                 self.dve.write16(addr, u16::from_le_bytes(std::array::from_fn(|k| bytes[k])));
             }
+            CDVD_BASE..CDVD_END if N == 1 => self.cdvd_write_ee(addr, bytes[0]),
             VU_BASE..VU_END => {
                 let (memory, offset) = self.vu_memory(addr);
                 let mask = memory.len() - 1;
@@ -253,6 +263,18 @@ impl SystemBus {
             }
             // The boot ROM is read-only; unmapped writes are recorded.
             _ => self.unhandled.record(addr, Some(low_word(&bytes))),
+        }
+    }
+
+    /// An EE write to a CDVD register; commands may interrupt the IOP.
+    fn cdvd_write_ee(&mut self, addr: u32, value: u8) {
+        match self.cdvd.write((addr - CDVD_BASE) as u8, value, self.now) {
+            Some(true) => {
+                self.iop_intc.raise(crate::iop_intc::IopInterrupt::Cdvd);
+                self.iop_lines_dirty = true;
+            }
+            Some(false) => {}
+            None => self.unhandled.record(addr, Some(u32::from(value))),
         }
     }
 
