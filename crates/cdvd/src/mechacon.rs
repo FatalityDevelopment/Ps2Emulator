@@ -89,6 +89,7 @@ impl Cdvd {
                 self.nvram.cursor = None;
                 vec![0]
             }
+            0x80..=0x88 | 0x8f => Self::card_auth(command),
             _ => vec![FAILED],
         };
         self.results = results;
@@ -113,6 +114,23 @@ impl Cdvd {
             // Console temperature.
             0xef => vec![0, 0x0f, 0x05],
             _ => vec![0x81],
+        }
+    }
+
+    /// `0x80..=0x88` and `0x8f`: the MechaCon half of SECRMAN's memory card
+    /// authentication (`__mechacon_auth_0x80` and so on). SECRMAN relays
+    /// the card's `0xf0` challenge bytes through these commands and treats
+    /// any failure as "no PS2 card", after which MCMAN only probes for PS1
+    /// cards. Like PCSX2, the input is ignored: every step succeeds, and
+    /// `0x84`/`0x85` return PCSX2's fixed response blocks.
+    ///
+    /// `0x8f` also finishes MagicGate header decryption (after `0x90`),
+    /// which is not implemented; for card data it only reports success.
+    fn card_auth(command: u8) -> Vec<u8> {
+        match command {
+            0x84 => vec![0, 0x21, 0xdc, 0x31, 0x96, 0xce, 0x72, 0xe0, 0xc8, 0x69, 0xda, 0x34, 0x9b],
+            0x85 => vec![0, 0xeb, 0x01, 0xc7, 0xa9, 0x3f, 0x9c, 0x5b, 0x19, 0x31, 0xa0, 0xb3, 0xa3],
+            _ => vec![0],
         }
     }
 
@@ -271,6 +289,18 @@ mod tests {
         assert_eq!(out[..3], [0, 0x08, 0]);
         assert_eq!(&out[3..11], b"AAengAU\0");
         assert_eq!(out[11..], [0; 4]);
+    }
+
+    #[test]
+    fn memory_card_authentication_steps_succeed() {
+        let mut cdvd = cdvd();
+        for command in [0x80, 0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x8f] {
+            assert_eq!(s_command(&mut cdvd, command, &[0; 8], 0), [0], "command {command:#x}");
+        }
+        let nonce = s_command(&mut cdvd, 0x84, &[], 0);
+        assert_eq!((nonce.len(), nonce[0], nonce[1]), (13, 0, 0x21));
+        let response = s_command(&mut cdvd, 0x85, &[], 0);
+        assert_eq!((response.len(), response[0], response[12]), (13, 0, 0xa3));
     }
 
     #[test]
