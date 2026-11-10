@@ -155,6 +155,15 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
     if !console.is_empty() {
         println!("--- console ---\n{}\n---------------", String::from_utf8_lossy(&console));
     }
+    let iop_console = system.bus.iop_console.take();
+    if !iop_console.is_empty() {
+        println!("--- IOP console ---\n{}", String::from_utf8_lossy(&iop_console));
+        let dropped = system.bus.iop_console.dropped();
+        if dropped > 0 {
+            println!("({dropped} bytes dropped: buffer full)");
+        }
+        println!("-------------------");
+    }
     for &(pc, word) in trace {
         println!("{pc:08x}: {word:08x}  {}", disassemble(Instruction(word), pc));
     }
