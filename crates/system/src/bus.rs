@@ -130,7 +130,8 @@ impl SystemBus {
     /// Creates a bus with `bios` mapped at `0x1fc0_0000`. The MechaCon clock
     /// starts at `rtc_start`.
     pub fn new(bios: Bios, rtc_start: DateTime) -> Self {
-        let nvm_layout = NvmLayout::for_romver(bios.version());
+        let mut cdvd = Cdvd::new(NvmLayout::for_romver(bios.version()), rtc_start);
+        cdvd.nvram.write_defaults(bios.version());
         Self {
             ram: Memory::new(),
             iop_ram: Memory::new(),
@@ -159,7 +160,7 @@ impl SystemBus {
             iop_timers: IopTimers::default(),
             iop_dma: IopDma::default(),
             sif_dma: SifDma::default(),
-            cdvd: Cdvd::new(nvm_layout, rtc_start),
+            cdvd,
             spu2: Spu2::new(),
             sio2: Sio2::new(),
             iop_scratchpad: Memory::new(),
