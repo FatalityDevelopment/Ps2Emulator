@@ -48,6 +48,9 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);
     }
+    if let Some(path) = &args.nvram {
+        load_nvram(&mut system, path)?;
+    }
     if let Some(path) = &args.disc {
         let disc = Disc::open_iso(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let layers = disc.layer1_start().map_or(String::new(), |n| format!(", layer 1 at {n}"));
@@ -77,6 +80,9 @@ fn run(args: &Args) -> Result<(), String> {
     }
     if let Some(path) = &args.memcard {
         save_memcard(&system, path)?;
+    }
+    if let Some(path) = &args.nvram {
+        save_if_changed(path, system.bus.cdvd.nvram.data(), "NVRAM")?;
     }
     if let Some(path) = &args.screenshot {
         save_screenshot(&system, path)?;
@@ -112,10 +118,39 @@ fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
 /// Writes the slot 1 card back if its contents changed.
 fn save_memcard(system: &System, path: &Path) -> Result<(), String> {
     let Some(card) = system.bus.sio2.memcard(0) else { return Ok(()) };
-    let unchanged = std::fs::read(path).is_ok_and(|on_disk| on_disk == card.image());
+    save_if_changed(path, card.image(), "memory card")
+}
+
+/// Loads the MechaCon NVRAM, or keeps the defaults if the file is absent.
+fn load_nvram(system: &mut System, path: &Path) -> Result<(), String> {
+    match std::fs::read(path) {
+        Ok(image) => {
+            let nvram = system.bus.cdvd.nvram.data_mut();
+            if image.len() != nvram.len() {
+                return Err(format!(
+                    "{}: NVRAM images are {} bytes, this is {}",
+                    path.display(),
+                    nvram.len(),
+                    image.len()
+                ));
+            }
+            nvram.copy_from_slice(&image);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("NVRAM {} not found, using defaults", path.display());
+            Ok(())
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Writes `data` to `path` unless the file already holds it.
+fn save_if_changed(path: &Path, data: &[u8], what: &str) -> Result<(), String> {
+    let unchanged = std::fs::read(path).is_ok_and(|on_disk| on_disk == data);
     if !unchanged {
-        std::fs::write(path, card.image()).map_err(|e| format!("{}: {e}", path.display()))?;
-        println!("memory card saved to {}", path.display());
+        std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("{what} saved to {}", path.display());
     }
     Ok(())
 }

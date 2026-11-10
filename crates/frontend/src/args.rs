@@ -4,16 +4,18 @@ use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "\
 usage:
-  ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--steps N] [--trace N]
-            [--window]
-  ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
+  ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
             [--steps N] [--trace N] [--window]
+  ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
+            [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
   ps2 bench [--steps N]
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000)
   --trace N          print the last N executed instructions when execution stops
   --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
+  --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
+                     defaults if missing, saved on exit
   --disc <path>      ISO disc image to insert into the drive
   --screenshot <path> write the displayed frame as a PPM image when execution stops
   --window           show the display live; runs until the window is closed (or N steps)";
@@ -31,6 +33,7 @@ pub(crate) struct Args {
     pub(crate) steps: u64,
     pub(crate) trace: usize,
     pub(crate) memcard: Option<PathBuf>,
+    pub(crate) nvram: Option<PathBuf>,
     pub(crate) disc: Option<PathBuf>,
     pub(crate) screenshot: Option<PathBuf>,
     pub(crate) window: bool,
@@ -43,6 +46,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let (mut steps, mut trace, mut bios, mut memcard, mut disc) = (None, 0, None, None, None);
     let mut screenshot = None;
     let mut window = false;
+    let mut nvram = None;
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -51,6 +55,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--trace" => trace = number(&value("--trace")?)? as usize,
             "--bios" => bios = Some(PathBuf::from(value("--bios")?)),
             "--memcard" => memcard = Some(PathBuf::from(value("--memcard")?)),
+            "--nvram" => nvram = Some(PathBuf::from(value("--nvram")?)),
             "--disc" => disc = Some(PathBuf::from(value("--disc")?)),
             "--screenshot" => screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--window" => window = true,
@@ -71,7 +76,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     }
     // A window runs until it is closed unless a step count is given.
     let steps = steps.unwrap_or(if window { u64::MAX } else { default_steps });
-    Ok(Args { command, steps, trace, memcard, disc, screenshot, window })
+    Ok(Args { command, steps, trace, memcard, nvram, disc, screenshot, window })
 }
 
 fn number(text: &str) -> Result<u64, String> {
@@ -96,6 +101,7 @@ mod tests {
                 steps: 1000,
                 trace: 5,
                 memcard: None,
+                nvram: None,
                 disc: None,
                 screenshot: None,
                 window: false,
@@ -104,6 +110,7 @@ mod tests {
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
         let args = parse_str("bios b.bin --memcard card.ps2").unwrap();
         assert_eq!(args.memcard, Some("card.ps2".into()));
+        assert_eq!(parse_str("bios b.bin --nvram b.nvm").unwrap().nvram, Some("b.nvm".into()));
         assert_eq!(parse_str("bios b.bin --disc game.iso").unwrap().disc, Some("game.iso".into()));
     }
 
