@@ -193,3 +193,29 @@ fn gif_mode_m3r_holds_path3_and_shows_in_stat() {
     assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff]);
     assert_eq!(system.bus.read32(GIF_STAT), 0);
 }
+
+#[test]
+fn stall_control_holds_a_refs_tag_until_spr_from_passes_it() {
+    let mut system = system();
+    const STADR: u32 = 0x1000_e060;
+    const D_STAT_SIS: u32 = 1 << 13;
+    let packet = sprite_packet(0xff << 32); // green
+    let data = 0x3_0000;
+    // REFS → the packet at `data`, then END.
+    let refs = u128::from((4u64 << 28) | packet.len() as u64) | (u128::from(data) << 32);
+    store(&mut system, 0x2_0000, &[refs, u128::from(7u64 << 28)]);
+    system.bus.write32(D_CTRL, 1 | (2 << 4) | (2 << 6)); // STS = SPR_FROM, STD = GIF
+    system.bus.write32(GIF_TADR, 0x2_0000);
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
+    system.run(10).unwrap();
+    assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "stalled");
+    assert_ne!(system.bus.read32(D_STAT) & D_STAT_SIS, 0);
+    assert_eq!(pixel(&system, 9, 9), [0, 0, 0, 0xff]);
+
+    // SPR_FROM writes the packet; STADR moves past it and the GIF resumes.
+    system.bus.write32(SPR_FROM_MADR, data);
+    send_from_scratchpad(&mut system, &packet);
+    assert_eq!(system.bus.read32(STADR), data + 16 * packet.len() as u32);
+    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
+}

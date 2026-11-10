@@ -3,7 +3,8 @@
 //! This models the register file and its interrupt/condition outputs:
 //! `INT1` (channel, stall, MFIFO-empty and bus-error interrupts) and
 //! `CPCOND0` (tested by `BC0T`/`BC0F`), plus the MFIFO ring buffer
-//! (`D_CTRL.MFD`, `D_RBOR`, `D_RBSR`). The transfers themselves live in the
+//! (`D_CTRL.MFD`, `D_RBOR`, `D_RBSR`) and stall control (`D_CTRL.STS`/`STD`,
+//! `D_STADR`). The transfers themselves live in the
 //! per-channel modules; starting a channel (`CHCR.STR`) is also counted so
 //! the frontend can report it.
 
@@ -54,6 +55,8 @@ mod stat {
     pub(super) const CIS: u32 = 0x3ff;
     /// Stall, MFIFO empty and bus error status (write 1 to clear).
     pub(super) const SIS_MEIS_BEIS: u32 = 0b111 << 13;
+    /// Stall: a drain channel waits for the stall source (`D_STADR`).
+    pub(super) const SIS: u32 = 1 << 13;
     /// MFIFO empty: the drain channel caught up with `SPR_FROM`.
     pub(super) const MEIS: u32 = 1 << 14;
     pub(super) const BEIS: u32 = 1 << 15;
@@ -68,6 +71,19 @@ mod stat {
 const CTRL_MFD_SHIFT: u32 = 2;
 const MFD_VIF1: u32 = 2;
 const MFD_GIF: u32 = 3;
+/// `D_CTRL.STS` (bits 4..6): the stall source channel (SIF0, SPR_FROM,
+/// IPU_FROM), which publishes its `MADR` in `D_STADR`.
+const CTRL_STS_SHIFT: u32 = 4;
+const STALL_SOURCES: [Option<usize>; 4] = [None, Some(5), Some(8), Some(3)];
+/// `D_CTRL.STD` (bits 6..8): the stall drain channel (VIF1, GIF, SIF1),
+/// which may not read past `D_STADR`.
+const CTRL_STD_SHIFT: u32 = 6;
+const STALL_DRAINS: [Option<usize>; 4] = [None, Some(1), Some(2), Some(6)];
+/// `CHCR.MOD` normal mode and the `CNTS`/`REFS` tag IDs (in `CHCR.TAG`).
+const MODE_NORMAL: u32 = 0;
+const TAG_CNTS: u32 = 0;
+const TAG_REFS: u32 = 4;
+
 /// `D_RBOR`/`D_RBSR` hold quadword-aligned physical addresses.
 const RING_ADDR_MASK: u32 = 0x7fff_fff0;
 
@@ -199,6 +215,41 @@ impl Dmac {
         self.stat |= stat::MEIS;
     }
 
+    /// Stall control, source side: if `D_CTRL.STS` selects channel `n` and
+    /// it runs in normal/interleave mode or under a `CNTS` tag, its `MADR`
+    /// becomes `D_STADR` (PCSX2 `SPR.cpp`, `Sif0.cpp`, `IPUdma.cpp`).
+    pub(crate) fn update_stall_address(&mut self, n: usize) {
+        if STALL_SOURCES[((self.ctrl >> CTRL_STS_SHIFT) & 3) as usize] != Some(n) {
+            return;
+        }
+        let channel = &self.channels[n];
+        let mode = (channel.chcr >> 2) & 3;
+        if mode != 1 || (channel.chcr >> 28) & 7 == TAG_CNTS {
+            self.stadr = channel.madr;
+        }
+    }
+
+    /// Stall control, drain side: how many of `wanted` quadwords at `MADR`
+    /// channel `n` may read now. Only limited when `D_CTRL.STD` selects it
+    /// and it runs in normal mode or under a `REFS` tag; data must then end
+    /// at or before `D_STADR` (PCSX2 `Gif.cpp`, `Vif1_Dma.cpp`, `Sif1.cpp`).
+    pub(crate) fn stall_allowance(&self, n: usize, wanted: u32) -> u32 {
+        if STALL_DRAINS[((self.ctrl >> CTRL_STD_SHIFT) & 3) as usize] != Some(n) {
+            return wanted;
+        }
+        let channel = &self.channels[n];
+        let mode = (channel.chcr >> 2) & 3;
+        if mode != MODE_NORMAL && (channel.chcr >> 28) & 7 != TAG_REFS {
+            return wanted;
+        }
+        wanted.min(self.stadr.saturating_sub(channel.madr) / 16)
+    }
+
+    /// Raises `D_STAT.SIS`: a drain channel is waiting on `D_STADR`.
+    pub(crate) fn stall_interrupt(&mut self) {
+        self.stat |= stat::SIS;
+    }
+
     /// Flags channel `n` as having finished, as a completed transfer will.
     pub fn complete(&mut self, n: usize) {
         self.channels[n].chcr &= !CHCR_STR;
@@ -327,6 +378,31 @@ mod tests {
         assert_eq!(ring.queued(0x13_fff0, 0x10_0010), 2, "wrapped");
         dmac.write(D_CTRL, 1 | (MFD_GIF << CTRL_MFD_SHIFT));
         assert_eq!(dmac.mfifo().map(|(n, _)| n), Some(2));
+    }
+
+    #[test]
+    fn stall_control_publishes_and_limits_by_stadr() {
+        let mut dmac = Dmac::default();
+        // STS = SPR_FROM, STD = GIF.
+        dmac.write(D_CTRL, 1 | (2 << CTRL_STS_SHIFT) | (2 << CTRL_STD_SHIFT));
+        dmac.channels[8].madr = 0x2_0040;
+        dmac.update_stall_address(8);
+        assert_eq!(dmac.read(D_STADR), Some(0x2_0040));
+        dmac.channels[5].madr = 0x9_0000;
+        dmac.update_stall_address(5);
+        assert_eq!(dmac.read(D_STADR), Some(0x2_0040), "SIF0 is not the source");
+
+        let gif = &mut dmac.channels[2];
+        (gif.madr, gif.chcr) = (0x2_0000, (TAG_REFS << 28) | (1 << 2));
+        assert_eq!(dmac.stall_allowance(2, 8), 4, "stops at STADR");
+        dmac.channels[2].chcr = (1 << 28) | (1 << 2); // CNT
+        assert_eq!(dmac.stall_allowance(2, 8), 8, "only REFS stalls");
+        assert_eq!(dmac.stall_allowance(1, 8), 8, "VIF1 is not the drain");
+
+        dmac.stall_interrupt();
+        assert!(!dmac.int1(), "SIM masks it");
+        dmac.write(D_STAT, 1 << 29);
+        assert!(dmac.int1());
     }
 
     #[test]
