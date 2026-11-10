@@ -155,7 +155,7 @@ impl IopBus<'_> {
             CACHE_CONTROL => Some(bus.iop_cache_control),
             _ if is_dma_register(addr) => bus.iop_dma.read(addr),
             SIO2_BASE..SIO2_END => bus.sio2.read(addr - SIO2_BASE),
-            _ => None,
+            _ => bus.ssbus.read(addr),
         };
         value.unwrap_or_else(|| {
             bus.iop_unhandled.record(addr, None);
@@ -194,7 +194,7 @@ impl IopBus<'_> {
                 }
                 None => false,
             },
-            _ => false,
+            _ => bus.ssbus.write(addr, value),
         };
         if !handled {
             bus.iop_unhandled.record(addr, Some(value));
@@ -326,7 +326,7 @@ mod tests {
     fn records_unknown_registers_separately() {
         let mut system_bus = bus();
         let mut iop = IopBus { bus: &mut system_bus, now: 0 };
-        assert_eq!(iop.read32(0x1f80_1450), 0); // IOP config register (not modelled)
+        assert_eq!(iop.read32(0x1f80_1460), 0); // not modelled
         iop.write16(0x1f80_1454, 7);
         assert!(system_bus.unhandled().is_empty());
         assert_eq!(system_bus.iop_unhandled().entries().len(), 2);

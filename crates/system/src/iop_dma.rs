@@ -21,6 +21,10 @@ pub const CHANNEL_NAMES: [&str; CHANNELS] = [
     "SIF1", "SIO2_IN", "SIO2_OUT", "13",
 ];
 
+/// Channels whose transfers are emulated: CDVD, SPU2, SIF0/SIF1 and SIO2.
+pub const CHANNEL_EMULATED: [bool; CHANNELS] =
+    [false, false, false, true, true, false, false, true, false, true, true, true, true, false];
+
 const BANK0: u32 = 0x1f80_1080;
 const BANK0_END: u32 = 0x1f80_10f0;
 const BANK1: u32 = 0x1f80_1500;

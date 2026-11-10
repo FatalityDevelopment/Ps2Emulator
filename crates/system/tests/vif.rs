@@ -1,10 +1,18 @@
 //! VIF0/VIF1 end to end: VU memory, FIFO stores, DMA (with tag transfer
-//! and stalls), PATH2 drawing and PATH3 masking.
+//! and stalls), the VIF1 MFIFO, PATH2 drawing and PATH3 masking.
 
 use ps2_ee::Bus;
 use ps2_system::{BIOS_SIZE, Bios, System, intc::Interrupt};
 
 const D_CTRL: u32 = 0x1000_e000;
+const D_STAT: u32 = 0x1000_e010;
+const D_RBSR: u32 = 0x1000_e040;
+const D_RBOR: u32 = 0x1000_e050;
+const D_STAT_MEIS: u32 = 1 << 14;
+const SPR_FROM_CHCR: u32 = 0x1000_d000;
+const SPR_FROM_MADR: u32 = 0x1000_d010;
+const SPR_FROM_QWC: u32 = 0x1000_d020;
+const SPR_FROM_SADR: u32 = 0x1000_d080;
 const VIF0_CHCR: u32 = 0x1000_8000;
 const VIF0_MADR: u32 = 0x1000_8010;
 const VIF0_QWC: u32 = 0x1000_8020;
@@ -130,6 +138,74 @@ fn vif1_chain_dma_transfers_tag_vifcodes() {
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
 }
 
+/// Sets up a 4 KiB MFIFO at 0x100000 drained by VIF1, with the drain and
+/// `SPR_FROM` both at `start`, and starts the VIF1 chain.
+fn start_vif1_mfifo(system: &mut System, start: u32) {
+    system.bus.write32(D_RBOR, 0x10_0000);
+    system.bus.write32(D_RBSR, 0x0ff0);
+    system.bus.write32(D_CTRL, 1 | (2 << 2)); // DMAE, MFD = VIF1
+    system.bus.write32(SPR_FROM_MADR, start);
+    system.bus.write32(VIF1_TADR, start);
+    system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_CHAIN | CHCR_TTE | CHCR_DIR);
+}
+
+/// Copies `qwords` into the ring through the scratchpad and `SPR_FROM`.
+fn fill_mfifo(system: &mut System, qwords: &[u128]) {
+    for (n, q) in qwords.iter().enumerate() {
+        system.ee.scratchpad_mut()[16 * n..][..16].copy_from_slice(&q.to_le_bytes());
+    }
+    system.bus.write32(SPR_FROM_SADR, 0);
+    system.bus.write32(SPR_FROM_QWC, qwords.len() as u32);
+    system.bus.write32(SPR_FROM_CHCR, CHCR_STR);
+    system.run(10).unwrap();
+}
+
+/// An END tag whose `DIRECT` (sent with `TTE`) covers `packet`, then the
+/// packet. In the MFIFO, `TADR` follows END-tag data.
+fn direct_chain(packet: &[u128]) -> Vec<u128> {
+    let end = qword([(7 << 28) | packet.len() as u32, 0, NOP, direct(packet.len() as u32)]);
+    let mut chain = vec![end];
+    chain.extend(packet);
+    chain
+}
+
+#[test]
+fn vif1_mfifo_waits_for_spr_data_and_reports_empty() {
+    let mut system = system();
+    start_vif1_mfifo(&mut system, 0x10_0000);
+    system.run(10).unwrap();
+    assert_ne!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "waiting for a tag");
+    assert_ne!(system.bus.read32(D_STAT) & D_STAT_MEIS, 0, "MFIFO empty");
+    system.bus.write32(D_STAT, D_STAT_MEIS);
+
+    // Half the block arrives: the drain stops inside it.
+    let chain = direct_chain(&sprite_packet(0xff << 64)); // blue
+    let (first, rest) = chain.split_at(4);
+    fill_mfifo(&mut system, first);
+    assert_ne!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "waiting for data");
+    assert_ne!(system.bus.read32(D_STAT) & D_STAT_MEIS, 0);
+    assert_eq!(pixel(&system, 9, 9), [0, 0, 0, 0xff], "not drawn yet");
+
+    fill_mfifo(&mut system, rest);
+    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
+    assert_eq!(system.bus.read32(VIF1_TADR), system.bus.read32(SPR_FROM_MADR), "ring drained");
+}
+
+#[test]
+fn vif1_mfifo_reads_tags_and_data_across_the_ring_end() {
+    let mut system = system();
+    start_vif1_mfifo(&mut system, 0x10_0fe0); // two quadwords before the end
+    let chain =
+        [&[qword([1 << 28, 0, NOP, NOP])][..], &direct_chain(&sprite_packet(0xff << 32))].concat(); // an empty CNT, then the green sprite
+    fill_mfifo(&mut system, &chain);
+    let filled = 0x10_0000 + 16 * (chain.len() as u32 - 2);
+    assert_eq!(system.bus.read32(SPR_FROM_MADR), filled);
+    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
+    assert_eq!(system.bus.read32(VIF1_TADR), filled);
+}
+
 #[test]
 fn vif0_normal_dma_unpacks_into_vu0() {
     let mut system = system();
@@ -233,4 +309,58 @@ fn vu1_microprogram_transforms_a_vertex_and_xgkicks_it() {
     assert!(!system.bus.vu_core[1].running());
     assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff], "drawn from the transformed vertex");
     assert_eq!(pixel(&system, 5, 5), [0, 0, 0, 0xff]);
+}
+
+/// GIF A+D packet writing `(register, value)` pairs.
+fn ad_packet(writes: &[(u64, u64)]) -> Vec<u128> {
+    let tag = (writes.len() as u128) | (1 << 15) | (1 << 60) | (0xe << 64);
+    let mut packet = vec![tag];
+    packet.extend(writes.iter().map(|&(r, v)| u128::from(v) | (u128::from(r) << 64)));
+    packet
+}
+
+const BITBLTBUF: u64 = 0x50;
+const TRXREG: u64 = 0x52;
+const TRXDIR: u64 = 0x53;
+const GIF_FIFO: u32 = 0x1000_6000;
+const STAT_FDR: u32 = 1 << 23;
+
+/// Uploads `pixels` as an 8×1 CT32 rectangle at block 64, then starts
+/// reading it back (`TRXDIR` = 1).
+fn start_download(system: &mut System, pixels: &[u32; 8]) {
+    let buffer = (64u64 << 32) | (1 << 48); // destination: block 64, width 64
+    let mut packet = ad_packet(&[(BITBLTBUF, buffer), (TRXREG, 8 | (1 << 32)), (TRXDIR, 0)]);
+    packet.push((2 << 58) | 2 | (1 << 15)); // IMAGE, 2 quadwords
+    packet.extend(pixels.chunks(4).map(|c| qword(c.try_into().unwrap())));
+    let source = 64 | (1 << 16); // source: block 64, width 64
+    packet.extend(ad_packet(&[(BITBLTBUF, source), (TRXDIR, 1)]));
+    for q in packet {
+        system.bus.write128(GIF_FIFO, q);
+    }
+    system.bus.write32(VIF1_STAT, STAT_FDR);
+}
+
+#[test]
+fn reversed_vif1_fifo_reads_gs_local_memory() {
+    let mut system = system();
+    let pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+    start_download(&mut system, &pixels);
+    assert_eq!(system.bus.read32(VIF1_STAT) >> 24 & 0x1f, 2, "FQC");
+    assert_eq!(system.bus.read128(VIF1_FIFO), qword([1, 2, 3, 4]));
+    assert_eq!(system.bus.read128(VIF1_FIFO), qword([5, 6, 7, 8]));
+    assert_eq!(system.bus.read32(VIF1_STAT) >> 24 & 0x1f, 0, "drained");
+}
+
+#[test]
+fn vif1_dma_to_memory_downloads_from_the_gs() {
+    let mut system = system();
+    let pixels = [9, 10, 11, 12, 13, 14, 15, 16];
+    start_download(&mut system, &pixels);
+    system.bus.write32(VIF1_MADR, 0x70000);
+    system.bus.write32(VIF1_QWC, 2);
+    system.bus.write32(VIF1_CHCR, CHCR_STR); // DIR = 0
+    system.run(10).unwrap();
+    assert_eq!(system.bus.read128(0x70000), qword([9, 10, 11, 12]));
+    assert_eq!(system.bus.read128(0x70010), qword([13, 14, 15, 16]));
+    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
 }

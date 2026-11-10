@@ -220,6 +220,12 @@ impl Vif {
         self.stall
     }
 
+    /// The FIFO is reversed (`STAT.FDR`, VIF1 only): data flows from the GS
+    /// to the EE.
+    pub fn fifo_reversed(&self) -> bool {
+        self.stat & stat::FDR != 0
+    }
+
     /// PATH3 is masked by `MSKPATH3`.
     pub fn path3_masked(&self) -> bool {
         self.mskpath3

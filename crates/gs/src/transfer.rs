@@ -2,7 +2,9 @@
 //!
 //! `BITBLTBUF`, `TRXPOS` and `TRXREG` describe the rectangle; writing
 //! `TRXDIR` starts it. Host→local data then arrives through `HWREG` or GIF
-//! IMAGE packets; local→local copies happen at once. Every pixel format is
+//! IMAGE packets; local→host data is read back a quadword at a time (by
+//! VIF1 with its FIFO reversed); local→local copies happen at once. Every
+//! pixel format is
 //! supported; data is packed little-endian at the format's size (3 bytes
 //! for the 24-bit formats, low nibble first for the 4-bit ones).
 
@@ -23,6 +25,29 @@ struct Upload {
     pending_bits: u32,
 }
 
+/// An active local→host transfer.
+#[derive(Debug, Clone, Default)]
+struct Download {
+    buffer: Buffer,
+    x0: u32,
+    width_px: u32,
+    end_y: u32,
+    x: u32,
+    y: u32,
+    /// Bits of a pixel not yet sent (LSB first): 24-bit pixels straddle
+    /// quadwords.
+    pending: u64,
+    pending_bits: u32,
+}
+
+impl Download {
+    fn pixels_left(&self) -> u64 {
+        let rows = u64::from(self.end_y.saturating_sub(self.y));
+        let done_in_row = u64::from(self.x - self.x0);
+        (rows * u64::from(self.width_px)).saturating_sub(done_in_row)
+    }
+}
+
 /// Transfer registers and progress.
 #[derive(Debug, Clone, Default)]
 pub struct Transfers {
@@ -30,6 +55,7 @@ pub struct Transfers {
     trxpos: u64,
     trxreg: u64,
     upload: Option<Upload>,
+    download: Option<Download>,
     /// Transfers skipped because of unsupported formats or directions.
     pub skipped: u64,
 }
@@ -52,6 +78,7 @@ impl Transfers {
         let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
         let (width_px, height_px) = (field(self.trxreg, 0, 0xfff), field(self.trxreg, 32, 0xfff));
         self.upload = None;
+        self.download = None;
         match direction & 3 {
             0 => {
                 let psm = field(self.bitbltbuf, 56, 0x3f) as u8;
@@ -73,8 +100,25 @@ impl Transfers {
                 });
             }
             2 => self.copy(width_px, height_px, memory),
-            // Local→host readback is not implemented; "off" cancels.
-            1 => self.skipped += 1,
+            1 => {
+                let buffer = Buffer {
+                    base: field(self.bitbltbuf, 0, 0x3fff),
+                    width: field(self.bitbltbuf, 16, 0x3f),
+                    psm: field(self.bitbltbuf, 24, 0x3f) as u8,
+                };
+                let (x0, y0) = (field(self.trxpos, 0, 0x7ff), field(self.trxpos, 16, 0x7ff));
+                self.download = (width_px > 0 && height_px > 0).then_some(Download {
+                    buffer,
+                    x0,
+                    width_px,
+                    end_y: y0 + height_px,
+                    x: x0,
+                    y: y0,
+                    pending: 0,
+                    pending_bits: 0,
+                });
+            }
+            // "Off" cancels.
             _ => {}
         }
     }
@@ -107,6 +151,49 @@ impl Transfers {
         if upload.y >= end_y {
             self.upload = None;
         }
+    }
+
+    /// Quadwords left in the active local→host transfer.
+    pub(crate) fn download_qwords(&self) -> u32 {
+        self.download.as_ref().map_or(0, |d| {
+            let bits = d.pixels_left() * u64::from(psm::bits_per_pixel(d.buffer.psm))
+                + u64::from(d.pending_bits);
+            bits.div_ceil(128) as u32
+        })
+    }
+
+    /// The next quadword of the active local→host transfer, pixels packed
+    /// at the format's size; the last one is zero-padded. `None` when no
+    /// transfer is active.
+    pub(crate) fn read_qword(&mut self, memory: &LocalMemory) -> Option<u128> {
+        let download = self.download.as_mut()?;
+        let bits = psm::bits_per_pixel(download.buffer.psm);
+        let (mut out, mut filled) = (0u128, 0u32);
+        while filled < 128 {
+            if download.pending_bits == 0 {
+                if download.y >= download.end_y {
+                    break;
+                }
+                let value = memory.read(download.buffer, download.x, download.y);
+                download.pending = u64::from(value);
+                download.pending_bits = bits;
+                download.x += 1;
+                if download.x >= download.x0 + download.width_px {
+                    download.x = download.x0;
+                    download.y += 1;
+                }
+            }
+            let take = download.pending_bits.min(128 - filled);
+            let chunk = download.pending & ((1u64 << take) - 1);
+            out |= u128::from(chunk) << filled;
+            download.pending >>= take;
+            download.pending_bits -= take;
+            filled += take;
+        }
+        if download.y >= download.end_y && download.pending_bits == 0 {
+            self.download = None;
+        }
+        (filled > 0).then_some(out)
     }
 
     /// Local→local rectangle copy between formats of the same size.
@@ -180,6 +267,24 @@ mod tests {
         transfers.write(&[7, 8, 9], &mut memory);
         let buffer = Buffer { base: 0, width: 2, psm: psm::T8 };
         assert_eq!((memory.read(buffer, 0, 0), memory.read(buffer, 1, 0)), (7, 0));
+    }
+
+    #[test]
+    fn downloads_pack_pixels_into_quadwords() {
+        let (mut transfers, mut memory) = upload(psm::CT24, 6, 1);
+        let bytes: Vec<u8> = (1..=18).collect();
+        transfers.write(&bytes, &mut memory);
+        // Read the 6×1 CT24 rectangle back from (0, 0) of the same buffer.
+        transfers.set_bitbltbuf((2 << 16) | (u64::from(psm::CT24) << 24));
+        transfers.start(1, &mut memory);
+        assert_eq!(transfers.download_qwords(), 2, "18 bytes");
+        let first = transfers.read_qword(&memory).unwrap().to_le_bytes();
+        assert_eq!(&first[..], &bytes[..16], "the sixth pixel straddles");
+        let second = transfers.read_qword(&memory).unwrap().to_le_bytes();
+        assert_eq!(&second[..2], &bytes[16..]);
+        assert_eq!(&second[2..], &[0; 14], "zero-padded");
+        assert_eq!(transfers.download_qwords(), 0);
+        assert_eq!(transfers.read_qword(&memory), None);
     }
 
     #[test]

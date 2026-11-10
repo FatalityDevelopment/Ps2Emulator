@@ -11,11 +11,15 @@
 //!   scratchpad ahead of their data: `ADDR` becomes `MADR`, `CNT`/`CNTS`
 //!   continue and `END` stops.
 //!
-//! Transfers complete at once. Stall control and the MFIFO are not
-//! modelled.
+//! While `D_CTRL.MFD` enables the MFIFO, SPR_FROM's `MADR` is folded into
+//! the ring buffer (`D_RBOR` + (`MADR` & `D_RBSR`)) before and after each
+//! quadword, so it fills the ring that VIF1 or the GIF drains.
+//!
+//! Transfers complete at once. Stall control is not modelled.
 
 use crate::{
     System,
+    dmac::Ring,
     ee_dma::{EeTag, chcr, ee_read, ee_write, follow_source_tag, is_chain, set_tag},
 };
 
@@ -96,6 +100,7 @@ impl System {
         let qwc = self.bus.dmac.channels[n].qwc;
         self.spr_copy(n, qwc);
         self.bus.dmac.channels[n].qwc = 0;
+        self.bus.dmac.update_stall_address(n);
     }
 
     /// Interleave mode: blocks of `TQWC` with `SQWC` skipped in memory.
@@ -108,18 +113,27 @@ impl System {
             let count = block.min(remaining);
             self.spr_copy(n, count);
             remaining -= count;
+            let ring = self.spr_ring(n);
             let channel = &mut self.bus.dmac.channels[n];
             channel.madr = channel.madr.wrapping_add(skip * 16);
+            if let Some(ring) = ring {
+                channel.madr = ring.wrap(channel.madr);
+            }
         }
         self.bus.dmac.channels[n].qwc = 0;
+        self.bus.dmac.update_stall_address(n);
     }
 
     /// Copies `count` quadwords in the channel's direction, advancing
     /// `MADR` and `SADR`.
     fn spr_copy(&mut self, n: usize, count: u32) {
+        let ring = self.spr_ring(n);
         for _ in 0..count {
             let channel = &mut self.bus.dmac.channels[n];
             let sadr = channel.sadr & SADR_MASK;
+            if let Some(ring) = ring {
+                channel.madr = ring.wrap(channel.madr);
+            }
             if n == FROM_SPR {
                 let offset = sadr as usize;
                 let raw = &self.ee.scratchpad()[offset..offset + 16];
@@ -130,8 +144,17 @@ impl System {
                 write_scratchpad(self.ee.scratchpad_mut(), sadr, qword);
             }
             channel.madr = channel.madr.wrapping_add(16);
+            if let Some(ring) = ring {
+                channel.madr = ring.wrap(channel.madr);
+            }
             channel.sadr = (sadr + 16) & SADR_MASK;
         }
+    }
+
+    /// The MFIFO ring SPR_FROM writes into, if the MFIFO is enabled.
+    fn spr_ring(&self, n: usize) -> Option<Ring> {
+        let (_, ring) = self.bus.dmac.mfifo().filter(|_| n == FROM_SPR)?;
+        Some(ring)
     }
 }
 

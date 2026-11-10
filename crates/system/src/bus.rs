@@ -15,6 +15,7 @@ use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
     dve::{self, Dve},
+    gif::{GIF_BASE, GIF_END, GifRegisters, GifWrite},
     intc::{Intc, Interrupt},
     iop_dma::IopDma,
     iop_intc::IopIntc,
@@ -24,6 +25,8 @@ use crate::{
     scheduler::Scheduler,
     sif::{self, Sif},
     sif_dma::SifDma,
+    sio::Sio,
+    ssbus::Ssbus,
     timers::{TIMERS_BASE, TIMERS_END, Timers},
     unhandled::UnhandledLog,
 };
@@ -44,6 +47,9 @@ pub(crate) const BIOS_END: u32 = 0x2000_0000;
 const GIF_FIFO: u32 = 0x1000_6000;
 /// End of the IPU register window (registers repeat every 0x100).
 const IPU_END: u32 = 0x1000_3000;
+/// GIF DMA channel and `CHCR.STR`, for `GIF_STAT.P3Q`.
+const GIF_CHANNEL: usize = 2;
+const DMA_STR: u32 = 1 << 8;
 /// VIF0/VIF1 register blocks.
 const VIF0_BASE: u32 = 0x1000_3800;
 const VIF1_BASE: u32 = 0x1000_3c00;
@@ -70,6 +76,12 @@ pub struct SystemBus {
     pub intc: Intc,
     /// DMA controller.
     pub dmac: Dmac,
+    /// GIF registers.
+    pub gif: GifRegisters,
+    /// EE serial port.
+    pub sio: Sio,
+    /// IOP bus configuration registers.
+    pub ssbus: Ssbus,
     /// EE timers.
     pub timers: Timers,
     /// EE <-> IOP interface.
@@ -91,7 +103,9 @@ pub struct SystemBus {
     /// Scratch buffer for VIF outputs.
     vif_output: Vec<VifOutput>,
     /// VIF DMA progress (channels 0 and 1).
-    pub(crate) vif_dma: [crate::vif_dma::VifDma; 2],
+    pub(crate) vif_dma: [crate::mfifo::ChainState; 2],
+    /// GIF DMA progress (an MFIFO drain can pause).
+    pub(crate) gif_dma: crate::mfifo::ChainState,
     /// Pending timed events.
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
@@ -138,6 +152,9 @@ impl SystemBus {
             bios: Memory::from_bytes(bios.into_image()).expect("Bios guarantees BIOS_SIZE"),
             intc: Intc::default(),
             dmac: Dmac::default(),
+            gif: GifRegisters::default(),
+            sio: Sio::default(),
+            ssbus: Ssbus::default(),
             timers: Timers::default(),
             sif: Sif::default(),
             gs: Gs::default(),
@@ -149,6 +166,7 @@ impl SystemBus {
             vu_output: Vec::new(),
             vif_output: Vec::new(),
             vif_dma: Default::default(),
+            gif_dma: Default::default(),
             scheduler: Scheduler::default(),
             now: 0,
             mch: Mch::default(),
@@ -367,6 +385,12 @@ impl SystemBus {
     /// IPU output FIFO take one quadword.
     fn io_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let mut out = [0u8; N];
+        // With its FIFO reversed, VIF1 hands out GS local→host data.
+        if N == 16 && addr & !0xf == VIF1_FIFO {
+            let qword = if self.vif[1].fifo_reversed() { self.gs.read_download() } else { 0 };
+            out.copy_from_slice(&qword.to_le_bytes()[..N]);
+            return out;
+        }
         if N == 16 && addr & !0xf == OUT_FIFO {
             let qword = self.ipu.pop_output().unwrap_or(0);
             out.copy_from_slice(&qword.to_le_bytes()[..N]);
@@ -431,16 +455,29 @@ impl SystemBus {
                 let value = self.ipu.read(addr & 0xf0);
                 Some(if addr & 4 != 0 { (value >> 32) as u32 } else { value as u32 })
             }
+            GIF_BASE..GIF_END => {
+                let gif_dma = self.dmac.channels[GIF_CHANNEL].chcr & DMA_STR != 0;
+                let m3p = self.vif[1].path3_masked();
+                let held = m3p || self.gif.path3_held();
+                self.gif.read(addr - GIF_BASE, m3p, gif_dma && held)
+            }
             VIF0_BASE..VIF_END => {
                 let unit = usize::from(addr >= VIF1_BASE);
-                Some(self.vif[unit].read(addr & 0x3ff))
+                let mut value = self.vif[unit].read(addr & 0x3ff);
+                if unit == 1 && addr & 0x3ff == 0 && self.vif[1].fifo_reversed() {
+                    // STAT.FQC counts GS data waiting to be read.
+                    let fqc = self.gs.download_qwords().min(16);
+                    value = (value & !(0x1f << 24)) | (fqc << 24);
+                }
+                Some(value)
             }
             _ => self
                 .intc
                 .read(addr)
                 .or_else(|| self.dmac.read(addr))
                 .or_else(|| self.sif.read(addr))
-                .or_else(|| self.mch.read(addr)),
+                .or_else(|| self.mch.read(addr))
+                .or_else(|| self.sio.read(addr)),
         };
         value.unwrap_or_else(|| {
             self.unhandled.record(addr, None);
@@ -459,6 +496,14 @@ impl SystemBus {
                 self.timers.write(addr, value, self.now, &mut self.scheduler);
                 true
             }
+            GIF_BASE..GIF_END => match self.gif.write(addr - GIF_BASE, value) {
+                GifWrite::Done => true,
+                GifWrite::Reset => {
+                    self.gs.reset_gif();
+                    true
+                }
+                GifWrite::Unhandled => false,
+            },
             VIF0_BASE..VIF_END => {
                 self.vif_register_write(usize::from(addr >= VIF1_BASE), addr & 0x3ff, value);
                 true
@@ -480,6 +525,7 @@ impl SystemBus {
                     || self.dmac.write(addr, value)
                     || self.sif.write(addr, value)
                     || self.mch.write(addr, value)
+                    || self.sio.write(addr, value)
             }
         };
         if !handled {
