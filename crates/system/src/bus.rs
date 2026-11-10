@@ -26,6 +26,7 @@ use crate::{
     sif::{self, Sif},
     sif_dma::SifDma,
     sio::Sio,
+    ssbus::Ssbus,
     timers::{TIMERS_BASE, TIMERS_END, Timers},
     unhandled::UnhandledLog,
 };
@@ -79,6 +80,8 @@ pub struct SystemBus {
     pub gif: GifRegisters,
     /// EE serial port.
     pub sio: Sio,
+    /// IOP bus configuration registers.
+    pub ssbus: Ssbus,
     /// EE timers.
     pub timers: Timers,
     /// EE <-> IOP interface.
@@ -151,6 +154,7 @@ impl SystemBus {
             dmac: Dmac::default(),
             gif: GifRegisters::default(),
             sio: Sio::default(),
+            ssbus: Ssbus::default(),
             timers: Timers::default(),
             sif: Sif::default(),
             gs: Gs::default(),
