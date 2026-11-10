@@ -49,7 +49,7 @@ impl Iop {
         match i.opcode() {
             0x00 => self.special(i),
             0x01 => self.regimm(i),
-            0x02 => self.jump((self.pc & 0xf000_0000) | (i.target() << 2)),
+            0x02 => self.op_j(bus, (self.pc & 0xf000_0000) | (i.target() << 2)),
             0x03 => {
                 self.set_reg(RA, self.next_pc);
                 self.jump((self.pc & 0xf000_0000) | (i.target() << 2));

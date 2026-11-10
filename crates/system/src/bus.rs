@@ -122,6 +122,8 @@ pub struct SystemBus {
     /// IOP cache control register (`0xfffe_0130`).
     pub(crate) iop_cache_control: u32,
     pub(crate) iop_unhandled: UnhandledLog,
+    /// Text printed by IOP modules (`Kprintf`, stdout writes).
+    pub iop_console: crate::iop_console::IopConsole,
 }
 
 impl SystemBus {
@@ -163,6 +165,7 @@ impl SystemBus {
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
+            iop_console: crate::iop_console::IopConsole::default(),
         }
     }
 
