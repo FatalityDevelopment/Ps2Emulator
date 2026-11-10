@@ -4,6 +4,10 @@ use crate::{Bus, Ee, Exception, cop0::reg};
 
 /// Base virtual address of the scratchpad mapping.
 const SCRATCHPAD_BASE: u32 = 0x7000_0000;
+/// Base of the 32 KiB KSEG3 window the BIOS kernel maps for its own data.
+const KERNEL_WINDOW_BASE: u32 = 0xffff_8000;
+/// Main RAM backing [`KERNEL_WINDOW_BASE`] (TLB entry 1 as set by the BIOS).
+const KERNEL_WINDOW_PHYS: u32 = 0x0007_8000;
 /// Mask applied to KSEG0/KSEG1 and the fixed KUSEG mapping.
 const PHYSICAL_MASK: u32 = 0x1fff_ffff;
 
@@ -66,11 +70,15 @@ impl Ee {
     /// The TLB is not consulted yet. Instead, the mapping the BIOS kernel
     /// installs is approximated with fixed rules:
     /// - `0x7000_0000..0x8000_0000` maps the 16 KiB scratchpad (mirrored);
+    /// - `0xffff_8000..` maps main RAM `0x7_8000..0x8_0000`, where the
+    ///   kernel keeps its exception context;
     /// - every other address is masked to 29 bits, which covers KSEG0/KSEG1
     ///   and the cached/uncached/accelerated KUSEG mirrors of main RAM.
     pub(crate) fn translate(&self, vaddr: u32) -> Target {
         if vaddr & 0xf000_0000 == SCRATCHPAD_BASE {
             Target::Scratchpad((vaddr as usize) & (crate::SCRATCHPAD_SIZE - 1))
+        } else if vaddr >= KERNEL_WINDOW_BASE {
+            Target::Physical(vaddr - KERNEL_WINDOW_BASE + KERNEL_WINDOW_PHYS)
         } else {
             Target::Physical(vaddr & PHYSICAL_MASK)
         }
@@ -123,5 +131,8 @@ mod tests {
         assert_eq!(ee.translate(0x2010_0000), Target::Physical(0x0010_0000));
         assert_eq!(ee.translate(0x7000_3ff0), Target::Scratchpad(0x3ff0));
         assert_eq!(ee.translate(0x7000_4000), Target::Scratchpad(0));
+        assert_eq!(ee.translate(0xffff_8000), Target::Physical(0x0007_8000));
+        assert_eq!(ee.translate(0xffff_fff0), Target::Physical(0x0007_fff0));
+        assert_eq!(ee.translate(0xffff_7ff0), Target::Physical(0x1fff_7ff0));
     }
 }
