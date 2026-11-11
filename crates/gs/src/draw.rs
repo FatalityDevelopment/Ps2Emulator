@@ -9,7 +9,7 @@
 //! mipmapping and other frame formats (such draws are counted in
 //! [`DrawState::skipped`]).
 
-use crate::memory::{Buffer, LocalMemory, Row, Scanline, WordRow, Words, psm};
+use crate::memory::{Buffer, HalfRow, LocalMemory, Row, Scanline, WordRow, Words, psm};
 use crate::pixel::{self, AlphaFail};
 use crate::texture::{Clut, Sampler, Tap, Tex0, Texture, TextureState};
 
@@ -415,7 +415,7 @@ struct Settings {
 ///
 /// Deciding these per pixel from [`Ops`] costs about 8 ns a pixel; a loop
 /// compiled for one combination writes a pixel in under 1 ns. The loops
-/// are therefore instantiated once per combination of the three common
+/// are therefore instantiated once per combination of the four common
 /// operations, plus [`mode::GENERAL`] for everything else.
 mod mode {
     /// Compare with the stored depth (`GEQUAL` or `GREATER`).
@@ -424,27 +424,74 @@ mod mode {
     pub(super) const DEPTH_WRITE: u8 = 2;
     /// Blend with the stored colour.
     pub(super) const BLEND: u8 = 4;
+    /// Drop pixels that fail the alpha test (`AFAIL` = `KEEP`).
+    pub(super) const ALPHA_TEST: u8 = 8;
     /// Every operation, decided per pixel.
-    pub(super) const GENERAL: u8 = 8;
+    pub(super) const GENERAL: u8 = 16;
 }
 
-/// Calls pixel loop `$function` instantiated for the scanline type and
+/// Calls pixel loop `$function` instantiated for the scanline types and
 /// operations `$ops` needs.
 macro_rules! dispatch {
     ($ops:expr, $function:ident($($argument:expr),* $(,)?)) => {
-        match ($ops.word_rows, $ops.mode) {
-            (true, 0) => $function::<WordRow, 0>($($argument),*),
-            (true, 1) => $function::<WordRow, 1>($($argument),*),
-            (true, 2) => $function::<WordRow, 2>($($argument),*),
-            (true, 3) => $function::<WordRow, 3>($($argument),*),
-            (true, 4) => $function::<WordRow, 4>($($argument),*),
-            (true, 5) => $function::<WordRow, 5>($($argument),*),
-            (true, 6) => $function::<WordRow, 6>($($argument),*),
-            (true, 7) => $function::<WordRow, 7>($($argument),*),
-            (true, _) => $function::<WordRow, { mode::GENERAL }>($($argument),*),
-            (false, _) => $function::<Row, { mode::GENERAL }>($($argument),*),
+        match $ops.rows {
+            Rows::Words => {
+                dispatch_mode!($ops.mode, WordRow, WordRow, $function($($argument),*))
+            }
+            Rows::HalfDepth => {
+                dispatch_mode!($ops.mode, WordRow, HalfRow, $function($($argument),*))
+            }
+            Rows::Any => $function::<Row, Row, { mode::GENERAL }>($($argument),*),
         }
     };
+}
+
+/// [`dispatch`] for frame lines `$frame` and depth lines `$depth`: one
+/// instance per combination of the [`mode`] bits.
+macro_rules! dispatch_mode {
+    ($mode:expr, $frame:ty, $depth:ty, $function:ident($($argument:expr),*)) => {
+        match $mode {
+            0 => $function::<$frame, $depth, 0>($($argument),*),
+            1 => $function::<$frame, $depth, 1>($($argument),*),
+            2 => $function::<$frame, $depth, 2>($($argument),*),
+            3 => $function::<$frame, $depth, 3>($($argument),*),
+            4 => $function::<$frame, $depth, 4>($($argument),*),
+            5 => $function::<$frame, $depth, 5>($($argument),*),
+            6 => $function::<$frame, $depth, 6>($($argument),*),
+            7 => $function::<$frame, $depth, 7>($($argument),*),
+            8 => $function::<$frame, $depth, 8>($($argument),*),
+            9 => $function::<$frame, $depth, 9>($($argument),*),
+            10 => $function::<$frame, $depth, 10>($($argument),*),
+            11 => $function::<$frame, $depth, 11>($($argument),*),
+            12 => $function::<$frame, $depth, 12>($($argument),*),
+            13 => $function::<$frame, $depth, 13>($($argument),*),
+            14 => $function::<$frame, $depth, 14>($($argument),*),
+            15 => $function::<$frame, $depth, 15>($($argument),*),
+            _ => $function::<$frame, $depth, { mode::GENERAL }>($($argument),*),
+        }
+    };
+}
+
+/// The scanline types a primitive's pixel loops are compiled for: the
+/// storage layouts of its frame and depth buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Both store one pixel per word.
+    Words,
+    /// A one-pixel-per-word frame with a 16-bit depth buffer.
+    HalfDepth,
+    /// Any formats, through the general [`Row`].
+    Any,
+}
+
+impl Rows {
+    fn of(frame: u8, depth: u8) -> Self {
+        match (WordRow::supports(frame), WordRow::supports(depth), HalfRow::supports(depth)) {
+            (true, true, _) => Self::Words,
+            (true, _, true) => Self::HalfDepth,
+            _ => Self::Any,
+        }
+    }
 }
 
 /// What happens to a shaded pixel, decoded once per primitive: fog, the
@@ -480,16 +527,16 @@ struct Ops {
     colclamp: bool,
     /// The [`mode`] bits of the pixel loop to run.
     mode: u8,
-    /// Frame and depth buffer both store one pixel per word.
-    word_rows: bool,
+    /// How the frame and depth buffers are accessed.
+    rows: Rows,
 }
 
 /// The frame and depth buffer lines a pixel loop is writing to.
 #[derive(Debug, Clone, Copy)]
-struct Lines<R> {
-    frame: R,
+struct Lines<F, D> {
+    frame: F,
     /// Only read or written when depth testing is on.
-    depth: R,
+    depth: D,
 }
 
 impl Ops {
@@ -527,17 +574,30 @@ impl Ops {
             pabe: settings.pabe,
             colclamp: settings.colclamp,
             mode: mode::GENERAL,
-            word_rows: WordRow::supports(frame.psm) && WordRow::supports(depth_buffer.psm),
+            rows: Rows::of(frame.psm, depth_buffer.psm),
         };
+        #[cfg(test)]
+        if tests::FORCE_GENERAL.get() {
+            ops.rows = Rows::Any;
+        }
         ops.mode = ops.select_mode();
         ops
     }
 
     /// The [`mode`] bits for these operations: the specialised loops cover
-    /// an optional `GEQUAL`/`GREATER` depth test, depth writes and
-    /// blending into a frame of whole-word pixels.
+    /// an alpha test that drops pixels, an optional `GEQUAL`/`GREATER`
+    /// depth test, depth writes and
+    /// blending into a frame of whole-word pixels, with a depth buffer of
+    /// whole-word or 16-bit pixels.
     fn select_mode(&self) -> u8 {
-        let plain = self.alpha_test.is_none()
+        // A failed alpha test that only drops the pixel has a loop; the
+        // other `AFAIL` actions write part of it and stay general.
+        let alpha_test = match self.alpha_test {
+            None => Some(0),
+            Some(test) if test.fail == AlphaFail::Keep => Some(mode::ALPHA_TEST),
+            Some(_) => None,
+        };
+        let plain = alpha_test.is_some()
             && self.destination_alpha.is_none()
             && !self.fba
             && self.frame_mask == 0
@@ -555,8 +615,8 @@ impl Ops {
             }
         };
         match depth {
-            Some(depth) if plain && self.word_rows => {
-                depth | if self.blend { mode::BLEND } else { 0 }
+            Some(depth) if plain && self.rows != Rows::Any => {
+                depth | alpha_test.unwrap_or(0) | if self.blend { mode::BLEND } else { 0 }
             }
             _ => mode::GENERAL,
         }
@@ -564,8 +624,8 @@ impl Ops {
 
     /// The buffer lines of scanline `y`.
     #[inline(always)]
-    fn lines<R: Scanline>(&self, y: i32) -> Lines<R> {
-        Lines { frame: R::new(self.frame, y as u32), depth: R::new(self.depth_buffer, y as u32) }
+    fn lines<F: Scanline, D: Scanline>(&self, y: i32) -> Lines<F, D> {
+        Lines { frame: F::new(self.frame, y as u32), depth: D::new(self.depth_buffer, y as u32) }
     }
 
     /// Applies fog with coefficient `f`, if fogging is on.
@@ -590,16 +650,22 @@ impl Ops {
     /// `x` of `lines` (inside the scissor) and writes it. `colour` is
     /// packed RGBA; `z` comes from [`Ops::depth_value`].
     #[inline(always)]
-    fn write<R: Scanline, const MODE: u8>(
+    fn write<F: Scanline, D: Scanline, const MODE: u8>(
         &self,
         words: &mut Words,
-        lines: &Lines<R>,
+        lines: &Lines<F, D>,
         x: u32,
         mut colour: u32,
         z: u32,
     ) {
         if MODE & mode::GENERAL != 0 {
             return self.write_general(words, lines, x, colour, z);
+        }
+        if MODE & mode::ALPHA_TEST != 0
+            && let Some(test) = self.alpha_test
+            && !pixel::alpha_test(test.method, (colour >> 24) as u8, test.reference)
+        {
+            return;
         }
         if MODE & mode::DEPTH_TEST != 0 {
             let stored = lines.depth.read(words, x);
@@ -620,10 +686,10 @@ impl Ops {
     /// Every per-pixel operation in hardware order: alpha test,
     /// destination alpha test, depth test, alpha blending and `FBA`.
     #[inline(always)]
-    fn write_general<R: Scanline>(
+    fn write_general<F: Scanline, D: Scanline>(
         &self,
         words: &mut Words,
-        lines: &Lines<R>,
+        lines: &Lines<F, D>,
         x: u32,
         mut colour: u32,
         z: u32,
@@ -755,7 +821,7 @@ struct SpriteLine<'a> {
 
 /// Writes one colour and depth to pixels `columns` of scanline `y`.
 #[inline(never)]
-fn fill_span<R: Scanline, const MODE: u8>(
+fn fill_span<F: Scanline, D: Scanline, const MODE: u8>(
     ops: &Ops,
     words: &mut Words,
     y: i32,
@@ -763,40 +829,40 @@ fn fill_span<R: Scanline, const MODE: u8>(
     colour: u32,
     z: u32,
 ) {
-    let lines = ops.lines::<R>(y);
+    let lines = ops.lines::<F, D>(y);
     for x in columns {
-        ops.write::<R, MODE>(words, &lines, x as u32, colour, z);
+        ops.write::<F, D, MODE>(words, &lines, x as u32, colour, z);
     }
 }
 
 /// Draws a line of a sprite textured with `UV` coordinates.
 #[inline(never)]
-fn sprite_span<R: Scanline, const MODE: u8>(
+fn sprite_span<F: Scanline, D: Scanline, const MODE: u8>(
     ops: &Ops,
     clut: &Clut,
     sampler: &Sampler,
     words: &mut Words,
     line: &SpriteLine,
 ) {
-    let lines = ops.lines::<R>(line.y);
+    let lines = ops.lines::<F, D>(line.y);
     let SpriteLine { v, linear, vertex, fog, z, .. } = *line;
     for (x, &u) in (line.x..).zip(line.taps) {
         let texture = Texture { words, clut, sampler };
         let texel = if linear { texture.bilinear(u, v) } else { texture.fetch(u.first, v.first) };
         let rgba = ops.fogged(texture.apply(texel, vertex), fog);
-        ops.write::<R, MODE>(words, &lines, x as u32, rgba, z);
+        ops.write::<F, D, MODE>(words, &lines, x as u32, rgba, z);
     }
 }
 
 /// Shades and writes the pixels of `span`.
 #[inline(never)]
-fn shaded_span<R: Scanline, const MODE: u8>(
+fn shaded_span<F: Scanline, D: Scanline, const MODE: u8>(
     ops: &Ops,
     shading: &Shading,
     words: &mut Words,
     span: &Span,
 ) {
-    let lines = ops.lines::<R>(span.y);
+    let lines = ops.lines::<F, D>(span.y);
     let Span { first, step, .. } = *span;
     let fogging = ops.fogcol.is_some();
     let mut n = 0.0;
@@ -811,7 +877,7 @@ fn shaded_span<R: Scanline, const MODE: u8>(
             rgba = ops.fogged(rgba, span.fog.unwrap_or_else(|| at(value::F) as u8));
         }
         let z = span.z.unwrap_or_else(|| ops.depth_value(at(value::Z)));
-        ops.write::<R, MODE>(words, &lines, x as u32, rgba, z);
+        ops.write::<F, D, MODE>(words, &lines, x as u32, rgba, z);
         n += 1.0;
     }
 }
@@ -1140,6 +1206,13 @@ fn round(fixed: i32) -> i32 {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Makes every primitive use the general pixel loop, the reference
+        /// the specialised ones are compared with.
+        pub(super) static FORCE_GENERAL: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
     const FRAME: u64 = 10 << 16; // FBP 0, FBW 10 (640 pixels), PSMCT32
     const SCISSOR_640X448: u64 = (639 << 16) | (447 << 48);
 
@@ -1453,6 +1526,16 @@ mod tests {
     /// UV and STQ texturing with LOD-selected filters, blending, depth,
     /// fog, lines, points, strips, fans and a 16-bit frame.
     fn scene() -> LocalMemory {
+        scene_with(psm::Z32, 0)
+    }
+
+    /// `TEST` bits: pixels with alpha below 0x70 are dropped (`ATE`,
+    /// `GEQUAL`, `AFAIL` = `KEEP`).
+    const ALPHA_TEST: u64 = 1 | (5 << 1) | (0x70 << 4);
+
+    /// [`scene`] with a depth buffer of format `depth` and `test` added to
+    /// the `TEST` register of the depth-tested primitives.
+    fn scene_with(depth: u8, test: u64) -> LocalMemory {
         let (mut state, mut memory) = state();
         let texture = Buffer { base: 0x1000, width: 1, psm: psm::CT32 };
         for y in 0..16 {
@@ -1464,7 +1547,7 @@ mod tests {
         // TBP0 0x1000, TBW 1, CT32, 16×16, TCC, modulate.
         let tex0 = 0x1000 | (1 << 14) | (4 << 26) | (4 << 30) | (1 << 34);
         state.write(reg::TEX0_1, tex0, &mut memory);
-        state.write(reg::ZBUF_1, 0x100, &mut memory);
+        state.write(reg::ZBUF_1, 0x100 | (u64::from(depth & 0xf) << 24), &mut memory);
         state.write(reg::SCISSOR_1, 20 | (600 << 16) | (10 << 32) | (400 << 48), &mut memory);
         state.write(reg::XYOFFSET_1, (40 * 16) | ((30 * 16) << 32), &mut memory);
 
@@ -1474,7 +1557,7 @@ mod tests {
         state.write(reg::RGBAQ, 0x8011_2233, &mut memory);
         state.write(reg::XYZ2, xyz(-30, -20) | (5 << 32), &mut memory);
         state.write(reg::XYZ2, xyz(700, 500) | (5 << 32), &mut memory);
-        state.write(reg::TEST_1, (1 << 16) | (2 << 17), &mut memory); // ZTE, GEQUAL
+        state.write(reg::TEST_1, test | (1 << 16) | (2 << 17), &mut memory); // ZTE, GEQUAL
         state.write(reg::PRIM, u64::from(prim::TRIANGLE) | attr::IIP, &mut memory);
         let corners = [(0x80ff_0000, (-50, 0), 10), (0x4000_ff00, (500, 50), 900)];
         for (rgba, (x, y), z) in corners.into_iter().chain([(0xff00_00ff, (100, 480), 300)]) {
@@ -1532,6 +1615,26 @@ mod tests {
         state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::ABE, &mut memory);
         square(&mut state, &mut memory, 30, 30, 0x40ff_8040, 0);
         memory
+    }
+
+    #[test]
+    fn specialised_pixel_loops_match_the_general_one() {
+        for depth in [psm::Z32, psm::Z24, psm::Z16, psm::Z16S] {
+            for test in [0, ALPHA_TEST] {
+                let fast = scene_with(depth, test);
+                FORCE_GENERAL.set(true);
+                let reference = scene_with(depth, test);
+                FORCE_GENERAL.set(false);
+                let differing =
+                    fast.words().iter().zip(reference.words()).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "depth format {depth:#x}, TEST {test:#x}");
+            }
+        }
+        // The variants are different scenes: 16 bits of depth wrap what 32
+        // keep, and the alpha test drops pixels.
+        let plain = checksum(&scene());
+        assert_ne!(checksum(&scene_with(psm::Z16S, 0)), plain);
+        assert_ne!(checksum(&scene_with(psm::Z32, ALPHA_TEST)), plain);
     }
 
     /// Pins the rasterizer's exact output, so speedups can be checked to

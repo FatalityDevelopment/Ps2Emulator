@@ -442,3 +442,179 @@ fn xgkick_is_handed_over_after_the_next_pair_and_before_later_stores() {
     assert!(out.is_empty() && !vu.running());
     assert_eq!(memory.read_qword(0), [2; 4]);
 }
+
+/// What an FMAC code computes, for [`reference_fmac`].
+#[derive(Clone, Copy)]
+enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Madd,
+    Msub,
+    Max,
+    Min,
+}
+
+/// Where its second operand comes from.
+#[derive(Clone, Copy)]
+enum Second {
+    Vector,
+    Broadcast,
+    Q,
+    I,
+}
+
+/// Every FMAC arithmetic code: table index (`special` for the accumulator
+/// forms), arithmetic and second operand.
+fn fmac_codes() -> Vec<(u32, bool, Arith, Second)> {
+    use Arith::{Add, Madd, Max, Min, Msub, Mul, Sub};
+    use Second::{Broadcast, I, Q, Vector};
+    let mut codes = Vec::new();
+    for special in [false, true] {
+        let broadcast: &[(u32, Arith)] = if special {
+            &[(0x00, Add), (0x04, Sub), (0x08, Madd), (0x0c, Msub), (0x18, Mul)]
+        } else {
+            &[
+                (0x00, Add),
+                (0x04, Sub),
+                (0x08, Madd),
+                (0x0c, Msub),
+                (0x10, Max),
+                (0x14, Min),
+                (0x18, Mul),
+            ]
+        };
+        for &(base, arith) in broadcast {
+            codes.extend((0..4).map(|field| (base + field, special, arith, Broadcast)));
+        }
+        codes.extend([
+            (0x1c, special, Mul, Q),
+            (0x1e, special, Mul, I),
+            (0x20, special, Add, Q),
+            (0x21, special, Madd, Q),
+            (0x22, special, Add, I),
+            (0x23, special, Madd, I),
+            (0x24, special, Sub, Q),
+            (0x25, special, Msub, Q),
+            (0x26, special, Sub, I),
+            (0x27, special, Msub, I),
+            (0x28, special, Add, Vector),
+            (0x29, special, Madd, Vector),
+            (0x2a, special, Mul, Vector),
+            (0x2c, special, Sub, Vector),
+            (0x2d, special, Msub, Vector),
+        ]);
+    }
+    codes.extend([
+        (0x1d, false, Max, I),
+        (0x1f, false, Min, I),
+        (0x2b, false, Max, Vector),
+        (0x2f, false, Min, Vector),
+    ]);
+    codes
+}
+
+/// One field of an FMAC operation, written out the slow and obvious way:
+/// the value and its zero, sign, underflow and overflow flags.
+fn reference_fmac(arith: Arith, acc: u32, a: u32, b: u32) -> (u32, [bool; 4]) {
+    // Operands have no denormals, infinities or NaNs.
+    let operand = |bits: u32| match (bits >> 23) & 0xff {
+        0 => f32::from_bits(bits & 0x8000_0000),
+        0xff => f32::from_bits((bits & 0x8000_0000) | 0x7f7f_ffff),
+        _ => f32::from_bits(bits),
+    };
+    let ordered = |bits: u32| {
+        let magnitude = i64::from(bits & 0x7fff_ffff);
+        if bits >> 31 == 1 { -magnitude - 1 } else { magnitude }
+    };
+    let exact = match arith {
+        Arith::Max => return (if ordered(a) > ordered(b) { a } else { b }, [false; 4]),
+        Arith::Min => return (if ordered(a) < ordered(b) { a } else { b }, [false; 4]),
+        Arith::Add => operand(a) + operand(b),
+        Arith::Sub => operand(a) - operand(b),
+        Arith::Mul => operand(a) * operand(b),
+        Arith::Madd => operand(acc) + operand(a) * operand(b),
+        Arith::Msub => operand(acc) - operand(a) * operand(b),
+    };
+    let bits = exact.to_bits();
+    let (sign, magnitude) = (bits & 0x8000_0000, bits & 0x7fff_ffff);
+    let negative = sign != 0;
+    match magnitude >> 23 {
+        _ if magnitude == 0 => (bits, [true, negative, false, false]),
+        0 => (sign, [true, negative, true, false]),
+        0xff => (sign | 0x7f7f_ffff, [false, negative, false, true]),
+        _ => (bits, [false, negative, false, false]),
+    }
+}
+
+#[test]
+fn specialised_fmac_handlers_match_the_reference_arithmetic() {
+    // Values at and around every special case, then pseudo-random bits.
+    let special: [u32; 12] = [
+        0,
+        0x8000_0000,
+        0x0000_0001,
+        0x807f_ffff,
+        0x0080_0000,
+        0x7f7f_ffff,
+        0xff7f_ffff,
+        0x7f80_0000,
+        0xffc0_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7e80_0000,
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let pick = (seed >> 40) as usize;
+        if pick % 3 == 0 { special[(pick / 3) % special.len()] } else { (seed >> 8) as u32 }
+    };
+    let mut vu = Vu::default();
+    for (code, to_acc, arith, second) in fmac_codes() {
+        for round in 0..400u32 {
+            for register in 1..32 {
+                vu.vf[register] = std::array::from_fn(|_| next());
+            }
+            vu.acc = std::array::from_fn(|_| next());
+            (vu.q, vu.i) = (next(), next());
+            let (dest, ft, fs, fd) =
+                (round % 16, 1 + round % 31, 1 + (round / 3) % 31, 1 + round % 7);
+            let op = if to_acc { up2(code, dest, ft, fs) } else { up(code, dest, ft, fs, fd) };
+            let result = vu.upper(op);
+
+            let (target, mask, value) = match (to_acc, result.vf, result.acc) {
+                (false, Some((register, mask, value)), None) => (Some(register), mask, value),
+                (true, None, Some((mask, value))) => (None, mask, value),
+                _ => panic!("code {code:#x} (acc {to_acc}) wrote to the wrong place"),
+            };
+            assert_eq!((target, u32::from(mask)), ((!to_acc).then_some(fd as usize), dest));
+            let mut mac = 0u16;
+            for (k, &actual) in value.iter().enumerate() {
+                if dest & (8 >> k) == 0 {
+                    continue;
+                }
+                let b = match second {
+                    Second::Vector => vu.vf[ft as usize][k],
+                    Second::Broadcast => vu.vf[ft as usize][(code & 3) as usize],
+                    Second::Q => vu.q,
+                    Second::I => vu.i,
+                };
+                let a = vu.vf[fs as usize][k];
+                let (expected, flags) = reference_fmac(arith, vu.acc[k], a, b);
+                assert_eq!(
+                    actual, expected,
+                    "code {code:#x} acc {to_acc} field {k}: {a:#010x} op {b:#010x}, ACC {:#010x}",
+                    vu.acc[k]
+                );
+                for (group, &flag) in flags.iter().enumerate() {
+                    mac |= u16::from(flag) << (4 * group + 3 - k);
+                }
+            }
+            let flagless = matches!(arith, Arith::Max | Arith::Min);
+            assert_eq!(result.mac, (!flagless).then_some(mac), "code {code:#x} acc {to_acc}");
+        }
+    }
+}
