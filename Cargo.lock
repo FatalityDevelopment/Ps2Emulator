@@ -368,6 +368,10 @@ name = "ps2-ipu"
 version = "0.1.0"
 
 [[package]]
+name = "ps2-jit"
+version = "0.1.0"
+
+[[package]]
 name = "ps2-sio2"
 version = "0.1.0"
 

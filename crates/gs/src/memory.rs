@@ -375,6 +375,64 @@ impl Scanline for WordRow {
     }
 }
 
+/// A scanline of a buffer that stores 16-bit pixels, two to a word:
+/// `CT16`, `CT16S`, `Z16` and `Z16S`. Games often pair a 32-bit frame with
+/// a 16-bit depth buffer, so depth accesses get a layout known at compile
+/// time too.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HalfRow {
+    /// Halfword offsets of the line's pixels inside a page.
+    offsets: &'static [u16; 64],
+    /// Halfword address of the line's first page.
+    base: u32,
+    /// Block XOR of the Z formats, in halfwords.
+    xor: u32,
+}
+
+impl HalfRow {
+    /// Whether buffers of format `psm` can be accessed through half rows.
+    pub(crate) fn supports(psm: u8) -> bool {
+        matches!(psm, psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S)
+    }
+
+    /// The word index and bit shift of pixel `x`.
+    #[inline(always)]
+    fn locate(&self, x: u32) -> (usize, u32) {
+        let offset = u32::from(self.offsets[(x & 63) as usize]);
+        // A page is 64 pixels wide and 4096 halfwords long.
+        let half = ((self.base + ((x >> 6) << 12) + offset) & (WORDS as u32 * 2 - 1)) ^ self.xor;
+        ((half >> 1) as usize & (WORDS - 1), (half & 1) * 16)
+    }
+}
+
+impl Scanline for HalfRow {
+    #[inline(always)]
+    fn new(buffer: Buffer, y: u32) -> Self {
+        let Buffer { base, width, psm } = buffer;
+        let table =
+            if matches!(psm, psm::CT16S | psm::Z16S) { &PAGE_16S_TABLE } else { &PAGE_16_TABLE };
+        Self {
+            offsets: &table[(y & 63) as usize],
+            base: (base + (y >> 6) * width * 32) * 128,
+            xor: if matches!(psm, psm::Z16 | psm::Z16S) { Z_BLOCK_XOR * 128 } else { 0 },
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self, words: &Words, x: u32) -> u32 {
+        let (word, shift) = self.locate(x);
+        (words[word] >> shift) & 0xffff
+    }
+
+    #[inline(always)]
+    fn write(&self, words: &mut Words, x: u32, value: u32, keep: u32) {
+        let (word, shift) = self.locate(x);
+        let field = (0xffff & !keep) << shift;
+        let word = &mut words[word];
+        *word = (*word & !field) | ((value << shift) & field);
+    }
+}
+
 /// How a texture format stores its texels, for fetches at arbitrary
 /// coordinates (one match instead of the general [`Row`] arithmetic).
 #[derive(Debug, Clone, Copy)]
