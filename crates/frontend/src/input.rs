@@ -79,14 +79,66 @@ impl SharedPad {
     /// last call.
     pub(crate) fn take(&self) -> PadInput {
         let pressed = self.held.load(Ordering::Relaxed) | self.latched.swap(0, Ordering::Relaxed);
-        let [lx, ly, rx, ry] = self.sticks.load(Ordering::Relaxed).to_le_bytes();
-        let mut input =
-            PadInput { left_stick: (lx, ly), right_stick: (rx, ry), ..PadInput::default() };
-        for button in BUTTONS {
-            input.set(button, pressed & bit(button) != 0);
-        }
-        input
+        pad_input(pressed, self.sticks.load(Ordering::Relaxed).to_le_bytes())
     }
+}
+
+/// The pad state with `pressed` held down and the sticks at `sticks`.
+pub(crate) fn pad_input(pressed: Buttons, sticks: Sticks) -> PadInput {
+    let [lx, ly, rx, ry] = sticks;
+    let mut input = PadInput { left_stick: (lx, ly), right_stick: (rx, ry), ..PadInput::default() };
+    for button in BUTTONS {
+        input.set(button, pressed & bit(button) != 0);
+    }
+    input
+}
+
+/// Button names accepted by `--press` and `tap`, in [`Button`] bit order.
+const BUTTON_NAMES: [&str; 16] = [
+    "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square", "select", "l3", "r3", "start",
+    "up", "right", "down", "left",
+];
+
+/// Fields a scripted press stays down: long enough for games that poll the
+/// pad every other frame.
+pub(crate) const PRESS_FIELDS: u64 = 6;
+
+/// The set of buttons named in a comma-separated list (`cross,up`).
+pub(crate) fn buttons_named(list: &str) -> Result<Buttons, String> {
+    list.split(',').try_fold(0, |buttons, name| {
+        let index =
+            BUTTON_NAMES
+                .iter()
+                .position(|known| known.eq_ignore_ascii_case(name.trim()))
+                .ok_or(format!("unknown button `{name}` (one of {})", BUTTON_NAMES.join(", ")))?;
+        Ok(buttons | (1 << index))
+    })
+}
+
+/// A scripted button press (`--press`): `buttons` go down at EE instruction
+/// `at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Press {
+    pub(crate) buttons: Buttons,
+    pub(crate) at: u64,
+}
+
+impl Press {
+    /// Parses `button@step`, e.g. `cross@21g`.
+    pub(crate) fn parse(
+        text: &str,
+        number: impl Fn(&str) -> Result<u64, String>,
+    ) -> Result<Self, String> {
+        let (name, at) = text.split_once('@').ok_or(format!("`{text}` is not button@step"))?;
+        Ok(Self { buttons: buttons_named(name)?, at: number(at)? })
+    }
+}
+
+/// The buttons a script holds down at EE instruction `step`, with fields
+/// lasting `field` instructions.
+pub(crate) fn scripted_buttons(script: &[Press], step: u64, field: u64) -> Buttons {
+    let held = |press: &&Press| (press.at..press.at + PRESS_FIELDS * field).contains(&step);
+    script.iter().filter(held).fold(0, |buttons, press| buttons | press.buttons)
 }
 
 #[cfg(test)]
@@ -98,6 +150,25 @@ mod tests {
         for (n, button) in BUTTONS.into_iter().enumerate() {
             assert_eq!(button as usize, n);
         }
+    }
+
+    #[test]
+    fn scripted_presses_hold_for_a_few_fields() {
+        let number = |text: &str| text.parse::<u64>().map_err(|e| e.to_string());
+        let script = [
+            Press::parse("cross@1000", number).unwrap(),
+            Press::parse("START@1200", number).unwrap(),
+        ];
+        assert_eq!(script[0], Press { buttons: bit(Button::Cross), at: 1000 });
+        assert_eq!(scripted_buttons(&script, 999, 100), 0);
+        assert_eq!(scripted_buttons(&script, 1000, 100), bit(Button::Cross));
+        assert_eq!(scripted_buttons(&script, 1599, 100), bit(Button::Cross) | bit(Button::Start));
+        assert_eq!(scripted_buttons(&script, 1600, 100), bit(Button::Start));
+        assert!(Press::parse("cross", number).is_err());
+        assert!(Press::parse("jump@5", number).is_err());
+        assert!(Press::parse("cross@x", number).is_err());
+        assert_eq!(buttons_named("up, Cross"), Ok(bit(Button::Up) | bit(Button::Cross)));
+        assert!(buttons_named("").is_err());
     }
 
     #[test]

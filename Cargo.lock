@@ -341,6 +341,7 @@ dependencies = [
  "ps2-gs",
  "ps2-sio2",
  "ps2-system",
+ "ps2-vu",
 ]
 
 [[package]]
@@ -364,6 +365,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ps2-ipu"
+version = "0.1.0"
+
+[[package]]
+name = "ps2-jit"
 version = "0.1.0"
 
 [[package]]

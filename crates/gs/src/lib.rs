@@ -104,10 +104,23 @@ pub struct Gs {
     pub memory: LocalMemory,
     /// Registers stored but not interpreted yet (textures, tests, ...).
     general: Box<[u64; 0x80]>,
-    gif: Gif,
+    /// One packet parser per path: packets of different paths interleave
+    /// (PATH3 image data can pause while PATH1 draws).
+    gif: [Gif; 3],
     gif_output: Vec<GifOutput>,
     /// A SIGNAL/FINISH event wants the GS interrupt.
     interrupt: bool,
+}
+
+/// The three ways GIF data reaches the GS, each with its own packet state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GifPath {
+    /// VU1 `XGKICK`.
+    Path1 = 0,
+    /// VIF1 `DIRECT`/`DIRECTHL`.
+    Path2 = 1,
+    /// The GIF channel: DMA and FIFO stores.
+    Path3 = 2,
 }
 
 impl Default for Gs {
@@ -122,7 +135,7 @@ impl Default for Gs {
             transfers: Transfers::default(),
             memory: LocalMemory::default(),
             general: Box::new([0; 0x80]),
-            gif: Gif::default(),
+            gif: Default::default(),
             gif_output: Vec::with_capacity(32),
             interrupt: false,
         }
@@ -185,10 +198,10 @@ impl Gs {
         self.csr ^= csr::FIELD;
     }
 
-    /// Feeds one quadword of GIF data (PATH1/2/3).
-    pub fn write_gif(&mut self, qword: u128) {
+    /// Feeds one quadword of GIF data arriving on `path`.
+    pub fn write_gif(&mut self, path: GifPath, qword: u128) {
         let mut output = std::mem::take(&mut self.gif_output);
-        self.gif.write(qword, &mut output);
+        self.gif[path as usize].write(qword, &mut output);
         for item in output.drain(..) {
             match item {
                 GifOutput::Register(register, value) => self.write_register(register, value),
@@ -210,15 +223,15 @@ impl Gs {
         self.transfers.read_qword(&self.memory).unwrap_or(0)
     }
 
-    /// Drops any partly received GIF packet (`GIF_CTRL.RST`).
+    /// Drops any partly received GIF packets (`GIF_CTRL.RST`).
     pub fn reset_gif(&mut self) {
-        self.gif = Gif::default();
+        self.gif = Default::default();
     }
 
-    /// Whether the GIF has just finished a packet (an `EOP` tag and all its
+    /// Whether `path` has just finished a packet (an `EOP` tag and all its
     /// data). PATH1 transfers (`XGKICK`) end here.
-    pub fn gif_end_of_packet(&self) -> bool {
-        self.gif.end_of_packet()
+    pub fn gif_end_of_packet(&self, path: GifPath) -> bool {
+        self.gif[path as usize].end_of_packet()
     }
 
     /// Writes a general-purpose register (as A+D or REGLIST data would).
@@ -332,7 +345,7 @@ mod tests {
         let sprite = [tag(1, true, Some(6), 0, &[0x1, 0x5, 0x5]), rgba, xyz(2, 2), xyz(6, 4)];
         gs.write64(reg::IMR, 0);
         for qword in setup.into_iter().chain(sprite) {
-            gs.write_gif(qword);
+            gs.write_gif(GifPath::Path3, qword);
         }
         assert!(gs.take_interrupt(), "FINISH raises the GS interrupt when unmasked");
 
@@ -385,5 +398,24 @@ mod tests {
         gs.write32(0x0080, 0x1111_2222);
         gs.write32(0x0084, 0x3333_4444);
         assert_eq!(gs.read64(0x0080), 0x3333_4444_1111_2222);
+    }
+
+    #[test]
+    fn each_path_keeps_its_own_packet_state() {
+        use crate::{draw::reg as gp, gif::tests::tag};
+        let label =
+            |value: u64| u128::from(value | (0xffff_ffff << 32)) | (u128::from(gp::LABEL) << 64);
+        let mut gs = Gs::default();
+        // PATH3 is halfway through a packet when VU1 kicks one on PATH1.
+        gs.write_gif(GifPath::Path3, tag(2, true, None, 0, &[0xe]));
+        gs.write_gif(GifPath::Path3, label(1));
+        gs.write_gif(GifPath::Path1, tag(1, true, None, 0, &[0xe]));
+        assert!(!gs.gif_end_of_packet(GifPath::Path1));
+        gs.write_gif(GifPath::Path1, label(2));
+        assert!(gs.gif_end_of_packet(GifPath::Path1) && !gs.gif_end_of_packet(GifPath::Path3));
+        assert_eq!(gs.read64(reg::SIGLBLID) >> 32, 2);
+        gs.write_gif(GifPath::Path3, label(3));
+        assert_eq!(gs.read64(reg::SIGLBLID) >> 32, 3);
+        assert!(gs.gif_end_of_packet(GifPath::Path3));
     }
 }

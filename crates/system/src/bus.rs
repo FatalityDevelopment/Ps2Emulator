@@ -5,7 +5,7 @@
 
 use ps2_cdvd::{CDVD_BASE, CDVD_END, Cdvd, DateTime, NvmLayout};
 use ps2_ee::Bus;
-use ps2_gs::{GS_BASE, GS_END, Gs};
+use ps2_gs::{GS_BASE, GS_END, GifPath, Gs};
 use ps2_ipu::{IN_FIFO, IPU_BASE, Ipu, OUT_FIFO};
 use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
@@ -63,6 +63,10 @@ const VU_BASE: u32 = 0x1100_0000;
 const VU_END: u32 = 0x1101_0000;
 /// Debug console output register: each byte written is a character.
 const KPUTCHAR: u32 = 0x1000_f180;
+/// EE cycles after an event batch during which `INTC_STAT` reads are not
+/// taken for a spin (PCSX2's value), so the EE always runs a little
+/// between batches and a loop sees what the last one changed.
+const SPIN_GRACE: u64 = 8;
 
 /// The EE system bus: memories and memory-mapped devices.
 #[derive(Debug)]
@@ -110,6 +114,11 @@ pub struct SystemBus {
     pub scheduler: Scheduler,
     /// Current EE cycle, updated by [`crate::System`] before each step.
     pub(crate) now: u64,
+    /// EE cycle of the last event batch.
+    pub(crate) last_events: u64,
+    /// The EE is spinning on `INTC_STAT`: the next event batch moves the
+    /// EE clock to the next event (see [`Self::note_intc_poll`]).
+    pub(crate) idle: bool,
     mch: Mch,
     pub(crate) console: Vec<u8>,
     /// DVE command interface (the "BA0" window).
@@ -169,6 +178,8 @@ impl SystemBus {
             gif_dma: Default::default(),
             scheduler: Scheduler::default(),
             now: 0,
+            last_events: 0,
+            idle: false,
             mch: Mch::default(),
             console: Vec::new(),
             dve: Dve::default(),
@@ -315,7 +326,7 @@ impl SystemBus {
     fn apply_vif_output(&mut self, unit: usize, output: &mut Vec<VifOutput>) {
         for item in output.drain(..) {
             match item {
-                VifOutput::Gif(qword) => self.gs.write_gif(qword),
+                VifOutput::Gif(qword) => self.gs.write_gif(GifPath::Path2, qword),
                 VifOutput::Interrupt => {
                     let line = if unit == 0 { Interrupt::Vif0 } else { Interrupt::Vif1 };
                     self.intc.raise(line);
@@ -341,10 +352,15 @@ impl SystemBus {
         core.itop = vif.read(vif_reg::ITOP);
         core.start(pc);
         let mut output = std::mem::take(&mut self.vu_output);
-        core.run(&mut self.vu[unit], MICRO_BUDGET, &mut output);
-        for item in output.drain(..) {
-            match item {
-                VuOutput::Kick(addr) => self.xgkick(addr),
+        let mut budget = MICRO_BUDGET;
+        // The program stops at each XGKICK so the packet is read before
+        // the program builds the next one over it.
+        while self.vu_core[unit].running() && budget > 0 {
+            budget -= self.vu_core[unit].run(&mut self.vu[unit], budget, &mut output);
+            for item in output.drain(..) {
+                match item {
+                    VuOutput::Kick(addr) => self.xgkick(addr),
+                }
             }
         }
         self.vu_output = output;
@@ -358,10 +374,25 @@ impl SystemBus {
         for n in 0..qwords {
             let words = memory.read_qword(addr as usize + n);
             let qword = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
-            self.gs.write_gif(qword);
-            if self.gs.gif_end_of_packet() {
+            self.gs.write_gif(GifPath::Path1, qword);
+            if self.gs.gif_end_of_packet(GifPath::Path1) {
                 break;
             }
+        }
+    }
+
+    /// An EE read of `INTC_STAT`. Games wait for vertical blank and other
+    /// interrupts by reading it in a tight loop, which on a real console
+    /// costs nothing but here costs most of the host time in menus. Like
+    /// PCSX2's INTC spin detection (`IntCHackCheck`), a read more than
+    /// [`SPIN_GRACE`] cycles after the last event batch asks for the EE
+    /// clock to move on to the next event. Devices change state only in
+    /// event batches, so the loop would read the same value until then;
+    /// skipping saves running its iterations.
+    fn note_intc_poll(&mut self) {
+        if self.now.saturating_sub(self.last_events) > SPIN_GRACE {
+            self.idle = true;
+            self.scheduler.wake();
         }
     }
 
@@ -424,7 +455,7 @@ impl SystemBus {
                     self.sync_ipu();
                 }
                 GIF_FIFO => {
-                    self.gs.write_gif(qword);
+                    self.gs.write_gif(GifPath::Path3, qword);
                     if self.gs.take_interrupt() {
                         self.intc.raise(Interrupt::Gs);
                     }
@@ -450,6 +481,10 @@ impl SystemBus {
 
     fn io_read32(&mut self, addr: u32) -> u32 {
         let value = match addr {
+            crate::intc::I_STAT => {
+                self.note_intc_poll();
+                self.intc.read(addr)
+            }
             TIMERS_BASE..TIMERS_END => Some(self.timers.read(addr, self.now)),
             IPU_BASE..IPU_END => {
                 let value = self.ipu.read(addr & 0xf0);

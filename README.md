@@ -8,7 +8,7 @@ A PlayStation 2 emulator written in Rust.
 |---|---|
 | EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
 | System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
-| Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank |
+| Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank; idle EE time (`INTC_STAT` polling, the kernel's idle thread) skipped to the next event |
 | DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 (EE↔IOP), GIF, VIF0/VIF1 and scratchpad (normal, chain, interleave) transfers; IPU in/out; no MFIFO |
 | GS | GIF PATH3 (DMA + FIFO), software rasterizer (points/lines/triangles/sprites; textures with CLUTs and bilinear filtering; fog, alpha/depth tests, blending), every pixel format in transfers, 32/16-bit display capture; no mipmapping or dithering |
 | Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
@@ -19,7 +19,7 @@ A PlayStation 2 emulator written in Rust.
 | CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
 | SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), IRQA interrupt; no audio output yet |
 | SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU micro-mode interpreter (no timing model) run by MSCAL; XGKICK (PATH1) and DIRECT (PATH2) |
+| VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU micro-mode interpreter (flag, Q/P and VI pipeline latencies and stalls) run by MSCAL; XGKICK (PATH1) and DIRECT (PATH2) |
 | IPU | Registers, FIFOs, DMA; every command: MPEG-2 decoding (IDEC intra slices to RGB, BDEC macroblocks, VDEC symbols; bit-exact with PCSX2's integer IDCT), CSC/PACK colour conversion, SETIQ/SETVQ/SETTH |
 
 ## Building
@@ -37,12 +37,27 @@ cargo test --workspace
 ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
          [--memcard card.ps2]                    # slot 1 card; created if missing, saved on exit
          [--disc game.iso]                       # insert an ISO disc image
+         [--nvram bios.nvm]                      # MechaCon NVRAM (BIOS settings); see below
          [--screenshot frame.ppm]                # save the displayed frame on exit
+         [--screenshot-every N]                  # ...and frame-<k>.ppm every N instructions
+         [--press cross@21g,start@25g]           # scripted port 1 taps (headless runs)
+         [--window]                              # live display at console speed, keyboard/virtual controller
+         [--interactive]                         # commands on stdin (run, tap, shot, hot, ...; see repl.rs)
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
+ps2 bench-gs [--steps FRAMES]                    # GS rasterizer throughput (ns/pixel)
+ps2 bench-vu [--steps RUNS]                      # VU micro-mode throughput (ns/instruction pair)
 ```
 
 (`cargo run --release -p ps2 -- <args>` during development.)
+
+A new NVRAM has no language or clock settings, so the BIOS stops at its
+first-run "Select language" screen instead of booting the disc. Pass
+`--nvram` with a configured image (PCSX2 keeps one beside the BIOS dump),
+or go through the setup once with `--window --nvram file.nvm`; the settings
+are saved on exit. Counts accept `_` separators and `k`/`m`/`g` suffixes;
+`--steps` and `run` count EE cycles (one per instruction, plus the idle
+time that is skipped).
 
 ## Layout
 
@@ -56,8 +71,10 @@ crates/spu2      ps2-spu2 — SPU2 sound processor
 crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/ipu       ps2-ipu — image processing unit (MPEG decoder)
+crates/jit       ps2-jit — native code backend (x86-64); the only crate with unsafe code
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
+                 sample-profile.py — sampling profiler for Windows
 .claude/    AI assistant skills describing architecture and conventions
 ```
 

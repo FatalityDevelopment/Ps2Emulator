@@ -181,6 +181,14 @@ fn write_dicr(old: u32, value: u32, intc: &mut IopIntc) -> u32 {
     dicr
 }
 
+/// Whether a narrow write to the register at `addr` leaves its other bytes
+/// alone: the channel address and count registers (`MADR`, `BCR`,
+/// `TADR`). `CHCR` and the control registers are written whole, since
+/// their bits start transfers or acknowledge flags.
+pub(crate) fn keeps_unwritten_bytes(addr: u32) -> bool {
+    channel_register(addr & !3).is_some_and(|(_, register)| register != 0x8)
+}
+
 /// Maps a channel register address to (channel, register offset).
 fn channel_register(addr: u32) -> Option<(usize, u32)> {
     let (base, first) = match addr {
