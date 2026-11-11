@@ -106,15 +106,45 @@ pub struct Vu {
 #[derive(Clone, Default)]
 struct DecodeCache(Vec<Decoded>);
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Decoded {
     words: Option<(u32, u32)>,
+    /// Executes the upper operation.
+    upper_handler: upper::Handler,
     upper: pipeline::OpInfo,
     lower: pipeline::OpInfo,
+    /// The VF fields the pair reads, and those its FMAC operations write
+    /// (for the stalls).
+    reads: pipeline::FieldSet,
+    writes: pipeline::FieldSet,
     /// The VF register the lower operation writes, and whether it writes
     /// the clip flags (for the pair conflict check).
     lower_vf: Option<usize>,
     lower_clip: bool,
+}
+
+impl Decoded {
+    fn new(lower: u32, upper: u32) -> Self {
+        let immediate = upper & (1 << 31) != 0;
+        let upper_info = pipeline::upper_info(upper);
+        let lower_info =
+            if immediate { pipeline::OpInfo::default() } else { pipeline::lower_info(lower) };
+        Self {
+            words: Some((lower, upper)),
+            upper_handler: upper::handler(upper),
+            upper: upper_info,
+            lower: lower_info,
+            reads: pipeline::reads(&upper_info, &lower_info),
+            writes: pipeline::writes(&upper_info, &lower_info),
+            lower_vf: lower::vf_destination(lower),
+            lower_clip: lower::writes_clip(lower),
+        }
+    }
+
+    /// A slot nothing has been decoded into yet (it matches no pair).
+    fn empty() -> Self {
+        Self { words: None, ..Self::new(0, 0) }
+    }
 }
 
 impl std::fmt::Debug for DecodeCache {
@@ -127,26 +157,15 @@ impl DecodeCache {
     /// The decoded pair `(lower, upper)` at byte address `pc` of a micro
     /// memory of `size` bytes.
     #[inline]
-    fn get(&mut self, pc: u32, size: usize, lower: u32, upper: u32) -> Decoded {
+    fn get(&mut self, pc: u32, size: usize, lower: u32, upper: u32) -> &Decoded {
         if self.0.len() != size / 8 {
-            self.0 = vec![Decoded::default(); size / 8];
+            self.0 = vec![Decoded::empty(); size / 8];
         }
         let entry = &mut self.0[(pc / 8) as usize % (size / 8)];
         if entry.words != Some((lower, upper)) {
-            let immediate = upper & (1 << 31) != 0;
-            *entry = Decoded {
-                words: Some((lower, upper)),
-                upper: pipeline::upper_info(upper),
-                lower: if immediate {
-                    pipeline::OpInfo::default()
-                } else {
-                    pipeline::lower_info(lower)
-                },
-                lower_vf: lower::vf_destination(lower),
-                lower_clip: lower::writes_clip(lower),
-            };
+            *entry = Decoded::new(lower, upper);
         }
-        *entry
+        entry
     }
 }
 
@@ -215,17 +234,21 @@ impl Vu {
     /// program produces output: handle it and call again while
     /// [`Vu::running`] is true. Returns the number of pairs executed.
     pub fn run(&mut self, memory: &mut VuMemory, budget: u64, out: &mut Vec<VuOutput>) -> u64 {
+        // The cache is lent to the loop so a decoded pair can be used in
+        // place while the rest of the unit is modified.
+        let mut cache = std::mem::take(&mut self.decoded);
         let mut executed = 0;
         while self.running && executed < budget && out.is_empty() {
-            self.step(memory, out);
+            self.step(memory, &mut cache, out);
             executed += 1;
         }
+        self.decoded = cache;
         self.cycles += executed;
         executed
     }
 
     /// Executes one instruction pair.
-    fn step(&mut self, memory: &mut VuMemory, out: &mut Vec<VuOutput>) {
+    fn step(&mut self, memory: &mut VuMemory, cache: &mut DecodeCache, out: &mut Vec<VuOutput>) {
         let pc = self.pc & (memory.micro.len() as u32 - 1);
         let word = |at: u32| {
             let at = at as usize;
@@ -238,12 +261,12 @@ impl Vu {
         self.pc = self.delayed_branch.take().unwrap_or(pc + 8);
 
         let immediate = upper & (1 << 31) != 0;
-        let decoded = self.decoded.get(pc, memory.micro.len(), lower, upper);
-        let (upper_info, lower_info) = (decoded.upper, decoded.lower);
-        self.pipeline.begin(&upper_info, &lower_info);
+        let decoded = cache.get(pc, memory.micro.len(), lower, upper);
+        let (upper_info, lower_info) = (&decoded.upper, &decoded.lower);
+        self.pipeline.begin(decoded.reads, lower_info);
         self.write_back(false);
 
-        let result = self.upper(upper);
+        let result = (decoded.upper_handler)(self, upper);
         if immediate {
             self.commit(result);
             self.i = lower;
@@ -257,7 +280,7 @@ impl Vu {
             }
             self.commit(result);
         }
-        self.pipeline.enter(&upper_info, &lower_info);
+        self.pipeline.enter(decoded.writes, upper_info, lower_info);
         self.vf[0] = [0, 0, 0, ONE];
         self.vi[0] = 0;
         out.extend(kick.map(VuOutput::Kick));
@@ -291,10 +314,12 @@ impl Vu {
     /// once.
     fn settle_macro(&mut self, op: u32, upper: bool) {
         let none = pipeline::OpInfo::default();
+        // Nothing stays in flight between macro operations, so the fields
+        // written need not be tracked.
         if upper {
-            self.pipeline.enter(&pipeline::upper_info(op), &none);
+            self.pipeline.enter(0, &pipeline::upper_info(op), &none);
         } else {
-            self.pipeline.enter(&none, &pipeline::lower_info(op));
+            self.pipeline.enter(0, &none, &pipeline::lower_info(op));
         }
         self.write_back(true);
     }

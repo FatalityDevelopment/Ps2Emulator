@@ -30,6 +30,8 @@ use super::field_mask;
 
 /// Cycles until an FMAC result (register fields and flags) is visible.
 const FMAC_LATENCY: u64 = 4;
+/// Pairs the FMAC pipeline holds at once.
+const FMAC_SLOTS: usize = FMAC_LATENCY as usize;
 /// Instructions a VI write stays invisible to branches, counting the
 /// writer itself.
 const VI_BACKUP_CYCLES: u8 = 2;
@@ -197,11 +199,37 @@ pub(super) struct Pending {
     pub(super) p: u32,
 }
 
+/// The VF register fields an instruction pair reads or writes: bit
+/// `4 * register + field` (w lowest, like the field mask). VF0 is constant
+/// and never part of a write mask, so its bits never match.
+pub(super) type FieldSet = u128;
+
+fn field_set((register, mask): Fields) -> FieldSet {
+    FieldSet::from(mask & 0xf) << (4 * u32::from(register & 0x1f))
+}
+
+/// The fields a pair must not read while they are still being computed.
+pub(super) fn reads(upper: &OpInfo, lower: &OpInfo) -> FieldSet {
+    let set = |info: &OpInfo| field_set(info.vf_read[0]) | field_set(info.vf_read[1]);
+    set(upper) | set(lower)
+}
+
+/// The fields a pair's FMAC operations write.
+pub(super) fn writes(upper: &OpInfo, lower: &OpInfo) -> FieldSet {
+    let set = |info: &OpInfo| {
+        let through_fmac = info.pipe == Pipe::Fmac && info.vf_write.0 != 0;
+        if through_fmac { field_set(info.vf_write) } else { 0 }
+    };
+    set(upper) | set(lower)
+}
+
 /// One instruction pair in the FMAC pipeline, until its flags are
 /// written back.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Fmac {
     start: u64,
+    /// VF fields readable from `start + FMAC_LATENCY`.
+    writes: FieldSet,
     writes_clip: bool,
     writes_status: bool,
     flags: Pending,
@@ -239,10 +267,11 @@ pub(super) struct Pipeline {
     /// Cycles executed, stalls included.
     cycle: u64,
     pub(super) pending: Pending,
-    fmac: VecDeque<Fmac>,
-    /// For each VF register field (x first), the cycle from which its
-    /// latest FMAC result can be read.
-    vf_ready: [[u64; 4]; 32],
+    /// The pairs in the FMAC pipeline, oldest first, in a ring: at most
+    /// one enters per cycle and each leaves after [`FMAC_LATENCY`] cycles.
+    fmac: [Fmac; FMAC_SLOTS],
+    fmac_head: usize,
+    fmac_len: usize,
     fdiv: Option<Timed>,
     efu: Option<Timed>,
     /// `ILW`/`ILWR` results not yet usable by branches: (start, cycles,
@@ -254,11 +283,19 @@ pub(super) struct Pipeline {
 impl Pipeline {
     /// Starts the cycle of the next instruction pair and waits out the
     /// stalls of its operations. Returns the cycles the pair takes.
-    pub(super) fn begin(&mut self, upper: &OpInfo, lower: &OpInfo) -> u64 {
+    ///
+    /// `reads` are the VF fields the pair reads: it waits until no FMAC
+    /// operation in flight still owes one of them.
+    #[inline]
+    pub(super) fn begin(&mut self, reads: FieldSet, lower: &OpInfo) -> u64 {
         let before = self.cycle;
         self.cycle += 1;
-        self.wait_for_fields(&upper.vf_read);
-        self.wait_for_fields(&lower.vf_read);
+        for n in 0..self.fmac_len {
+            let entry = &self.fmac[(self.fmac_head + n) % FMAC_SLOTS];
+            if entry.writes & reads != 0 {
+                self.cycle = self.cycle.max(entry.start + FMAC_LATENCY);
+            }
+        }
         match lower.pipe {
             Pipe::Fdiv => {
                 if let Some(fdiv) = self.fdiv {
@@ -288,24 +325,13 @@ impl Pipeline {
         elapsed
     }
 
-    /// Waits until no FMAC operation in flight still owes one of `reads`.
-    #[inline]
-    fn wait_for_fields(&mut self, reads: &[Fields; 2]) {
-        for &(register, mask) in reads {
-            let ready = &self.vf_ready[usize::from(register & 0x1f)];
-            for (k, &at) in ready.iter().enumerate() {
-                if mask & (8 >> k) != 0 {
-                    self.cycle = self.cycle.max(at);
-                }
-            }
-        }
-    }
-
     /// Writes back every result due by the current cycle.
+    #[inline]
     pub(super) fn write_back(&mut self, visible: &mut Visible<'_>) {
-        while self.fmac.front().is_some_and(|e| self.cycle - e.start >= FMAC_LATENCY) {
-            let entry = self.fmac.pop_front().expect("checked above");
-            apply_flags(&entry, visible);
+        while self.fmac_len > 0 && self.cycle - self.fmac[self.fmac_head].start >= FMAC_LATENCY {
+            apply_flags(&self.fmac[self.fmac_head], visible);
+            self.fmac_head = (self.fmac_head + 1) % FMAC_SLOTS;
+            self.fmac_len -= 1;
         }
         if self.fdiv.is_some_and(|e| self.cycle - e.start >= e.cycles) {
             apply_fdiv(self.fdiv.take().expect("checked above"), visible);
@@ -318,27 +344,26 @@ impl Pipeline {
         }
     }
 
-    /// Enters the pair just executed into the pipelines.
-    pub(super) fn enter(&mut self, upper: &OpInfo, lower: &OpInfo) {
+    /// Enters the pair just executed into the pipelines; `writes` are the
+    /// VF fields its FMAC operations write.
+    #[inline]
+    pub(super) fn enter(&mut self, writes: FieldSet, upper: &OpInfo, lower: &OpInfo) {
         if upper.pipe == Pipe::Fmac || lower.pipe == Pipe::Fmac {
-            for info in [upper, lower] {
-                let (register, mask) = info.vf_write;
-                // VF0 is constant: never waited for.
-                if info.pipe == Pipe::Fmac && register != 0 {
-                    let ready = &mut self.vf_ready[usize::from(register & 0x1f)];
-                    for (k, at) in ready.iter_mut().enumerate() {
-                        if mask & (8 >> k) != 0 {
-                            *at = self.cycle + FMAC_LATENCY;
-                        }
-                    }
-                }
+            // Every caller writes back what is due between two pairs, so
+            // a slot is free; were it not, the oldest pair gives way.
+            debug_assert!(self.fmac_len < FMAC_SLOTS, "FMAC pipeline overflow");
+            if self.fmac_len == FMAC_SLOTS {
+                self.fmac_head = (self.fmac_head + 1) % FMAC_SLOTS;
+                self.fmac_len -= 1;
             }
-            self.fmac.push_back(Fmac {
+            self.fmac[(self.fmac_head + self.fmac_len) % FMAC_SLOTS] = Fmac {
                 start: self.cycle,
+                writes,
                 writes_clip: upper.writes_clip || lower.writes_clip,
                 writes_status: lower.writes_status,
                 flags: self.pending,
-            });
+            };
+            self.fmac_len += 1;
         }
         if lower.starts {
             let timed = |value: u32| Timed {
@@ -367,12 +392,12 @@ impl Pipeline {
         if let Some(efu) = self.efu.take() {
             *visible.p = efu.value;
         }
-        for entry in self.fmac.drain(..) {
-            apply_flags(&entry, visible);
+        for n in 0..self.fmac_len {
+            apply_flags(&self.fmac[(self.fmac_head + n) % FMAC_SLOTS], visible);
         }
+        self.fmac_len = 0;
         self.loads.clear();
         self.vi_backup = None;
-        self.vf_ready = [[0; 4]; 32];
     }
 
     /// Remembers `register`'s `value` before a write that the next

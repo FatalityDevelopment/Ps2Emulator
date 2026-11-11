@@ -166,13 +166,35 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 |---|---|
 | Hazard checks from a per-register ready-cycle table instead of scanning the in-flight deque; timing info cached per micro address (keyed by the words, so `MPG` writes need no invalidation); second FMAC operand chosen once per op | 101.4 → 75.8 |
 
-What remains per pair (rdtsc around each part, Nov 2026): upper op
-execution, pipeline begin/write-back and the lower op are similar
-shares, plus ~8 ns of fetch and loop control. The next step is a
-dispatch that is decided once per micro address (handlers chosen at
-decode, as the GS pixel loops are per primitive), not per pair.
+| Recompiler stage 1: upper ops decoded once into handlers compiled per arithmetic/operand/destination (`upper::fmac` const parameters); FMAC pipeline as a 4-slot ring with hazards as one 128-bit field-set test per pair in flight (sets computed at decode); decoded pair used in place | 74.3 → 51.1 |
+
+Where a pair's time went before stage 1 (sampling profiler, callees
+un-inlined): timing model 38% (`begin` 16, `write_back` 12, `enter` 10),
+step bookkeeping 20%, upper handlers + commit 22%, lower decode and
+execution 17%. After it the step is ~42% (of which the stall check ~12%
+and the cache lookup ~8%), lower ~20%, upper ~20%, `enter` ~7%.
+
+VU rules learned:
+- Decide per micro address, not per pair executed: anything that only
+  depends on the instruction words belongs in `Decoded`.
+- The timing model is data-independent: which results are visible when
+  depends only on the sequence of operations. That is what makes the
+  next stage (static timing per block) possible.
+- Keep an independent oracle for arithmetic
+  (`specialised_fmac_handlers_match_the_reference_arithmetic`).
 
 GS rules learned:
+- Check which pixel loop a game actually runs before tuning anything.
+  SOCOM II draws its whole mission into a `CT32` frame with a `Z16S`
+  depth buffer, which the compiled loops did not cover, so every 3D pixel
+  went through `shaded_span<Row, GENERAL>` (34% of host time on its own).
+  Its state mix by pixels: 79% depth test/write + blend, 21% the same
+  with an alpha test that drops pixels (`AFAIL` = `KEEP`), nearly all
+  textured, most fogged. Loops now exist per frame/depth layout
+  (`Rows`: word/word, word/16-bit depth) and for that alpha test
+  (`mode::ALPHA_TEST`). To get the mix for another game, count pixels
+  per `Ops` state in the span functions for one run (a `Mutex<HashMap>`
+  keyed by the `Ops` fields is enough; do not commit it).
 - A pixel loop that decides its operations per pixel from runtime state
   costs ~8 ns a pixel; the same loop compiled for one combination costs
   under 1 ns. Specialise with const generics and pick the instance once
@@ -215,6 +237,25 @@ loop placement inside functions still varies).
 
 ## Profiling
 
+On Windows (no admin rights, nothing to install) there is a sampling
+profiler that resolves to functions and source lines:
+
+```sh
+cargo build --release -p ps2
+python scripts/sample-profile.py -- C:/full/path/target/release/ps2.exe bench-vu --steps 20000
+# a running emulator (e.g. a replay that has reached gameplay), for 20 s:
+python scripts/sample-profile.py --pid <PID> --seconds 20 --exe C:/full/path/ps2.exe
+```
+
+It samples the main thread's instruction pointer, so a copy of the exe
+needs its `ps2.pdb` beside it. Inlined code is charged to the outermost
+call that was not inlined: to split a hot function, mark its callees
+`#[inline(never)]` for the measurement only. Use it before optimising
+anything; guesses about this code have been wrong more often than right
+(the VU's cost was its timing model, not its arithmetic).
+
+With valgrind (Linux):
+
 ```sh
 cargo build --release -p ps2          # release profile keeps debug info
 valgrind --tool=callgrind target/release/ps2 bench --steps 2000000
@@ -224,6 +265,32 @@ callgrind_annotate callgrind.out.*    # where the host instructions go
 
 ## Roadmap
 
-The interpreter is the reference. Planned speedups, each validated against
-it: decoded-instruction cache per page, block-based cached interpreter, then
-an x86-64/AArch64 recompiler.
+The interpreter is the reference; each stage is validated against it.
+Where the time is decides the order (sampling profiles, Nov 2026):
+loading and menus are EE-bound (~80% EE interpreter, ~15% IOP); 3D
+gameplay is VU1- and GS-bound.
+
+Recompiler stages, per processor (VU1 first, then EE, then IOP):
+
+1. **Decode once** into handlers and operand data per address. Done for
+   VU upper operations and timing information; lower operations and the
+   EE still decode on every execution.
+2. **Blocks**: straight-line runs ending at a branch's delay slot. A
+   block is validated once (its words compared with memory) instead of
+   per instruction, and for the VU the timing model runs at compile time:
+   stalls and the pair whose flags/Q/P are visible at each read become
+   constants, keyed by the pipeline state on entry (as PCSX2's microVU
+   does). Flags nobody reads are then never computed.
+3. **Native code** for blocks (x86-64 first), in `crates/jit`: the one
+   crate allowed `unsafe` (only its `memory.rs`), with a safe API. A
+   `Block` is compiled from a small register-machine IR (`Op`) whose only
+   effect is on a `&mut [u64]` state, slots checked at compile time, so a
+   wrong block computes wrong values but cannot touch other memory. Today
+   it has integer operations, shifts, labels and conditional jumps. Still
+   to add before a front end can target it: calls back into the emulator
+   (memory, devices), 32-bit and 128-bit values, floats and SSE for the
+   VU. Stages 1 and 2 are the front end that lowers to it, and stay as
+   the portable fallback and the oracle for differential tests.
+
+GS: threads (rasterize on a worker, bands across cores) come before any
+recompilation there.
