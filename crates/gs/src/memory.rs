@@ -9,6 +9,10 @@
 /// Local memory size in 32-bit words (4 MiB).
 pub const WORDS: usize = 1 << 20;
 
+/// The words of local memory. The fixed size lets masked indices skip
+/// their bounds checks in pixel loops.
+pub(crate) type Words = [u32; WORDS];
+
 /// Pixel storage formats (`PSM`).
 pub mod psm {
     /// 32-bit RGBA.
@@ -200,87 +204,349 @@ const COLUMN_TABLE_4: [[u16; 32]; 16] = [
 /// XOR applied to block numbers of the Z formats.
 const Z_BLOCK_XOR: u32 = 0x18;
 
-/// [`Z_BLOCK_XOR`] applied to a PSMZ32 word address (64 words per block).
-const Z32_XOR: usize = Z_BLOCK_XOR as usize * 64;
+/// Word offset of every pixel inside a PSMCT32 page (64×32 pixels): the
+/// block and column swizzles combined, so an address is one lookup.
+static PAGE_32_TABLE: [[u16; 64]; 32] = {
+    let mut table = [[0; 64]; 32];
+    let mut y = 0;
+    while y < 32 {
+        let mut x = 0;
+        while x < 64 {
+            let block = BLOCK_TABLE_32[y >> 3][x >> 3] as u16;
+            table[y][x] = block * 64 + COLUMN_TABLE_32[y & 7][x & 7] as u16;
+            x += 1;
+        }
+        y += 1;
+    }
+    table
+};
+
+/// Halfword offsets inside a 16-bit page (64×64 pixels) with block order
+/// `blocks`.
+const fn page_16(blocks: &[[u8; 4]; 8]) -> [[u16; 64]; 64] {
+    let mut table = [[0; 64]; 64];
+    let mut y = 0;
+    while y < 64 {
+        let mut x = 0;
+        while x < 64 {
+            let block = blocks[y >> 3][x >> 4] as u16;
+            table[y][x] = block * 128 + COLUMN_TABLE_16[y & 7][x & 15] as u16;
+            x += 1;
+        }
+        y += 1;
+    }
+    table
+}
+
+static PAGE_16_TABLE: [[u16; 64]; 64] = page_16(&BLOCK_TABLE_16);
+static PAGE_16S_TABLE: [[u16; 64]; 64] = page_16(&BLOCK_TABLE_16S);
+
+/// Byte offsets inside a PSMT8 page (128×64 pixels).
+static PAGE_8_TABLE: [[u16; 128]; 64] = {
+    let mut table = [[0; 128]; 64];
+    let mut y = 0;
+    while y < 64 {
+        let mut x = 0;
+        while x < 128 {
+            let block = BLOCK_TABLE_32[y >> 4][x >> 4] as u16;
+            table[y][x] = block * 256 + COLUMN_TABLE_8[y & 15][x & 15] as u16;
+            x += 1;
+        }
+        y += 1;
+    }
+    table
+};
+
+/// Nibble offsets inside a PSMT4 page (128×128 pixels).
+static PAGE_4_TABLE: [[u16; 128]; 128] = {
+    let mut table = [[0; 128]; 128];
+    let mut y = 0;
+    while y < 128 {
+        let mut x = 0;
+        while x < 128 {
+            let block = BLOCK_TABLE_16[y >> 4][x >> 5] as u16;
+            table[y][x] = block * 512 + COLUMN_TABLE_4[y & 15][x & 31];
+            x += 1;
+        }
+        y += 1;
+    }
+    table
+};
 
 /// Word address of PSMCT32 pixel (`x`, `y`) in a buffer at block `base`
 /// (256-byte units) that is `width` × 64 pixels wide.
-#[inline]
+#[inline(always)]
 pub fn address_32(base: u32, width: u32, x: u32, y: u32) -> usize {
     let page = (y >> 5) * width + (x >> 6);
-    let block = u32::from(BLOCK_TABLE_32[((y >> 3) & 3) as usize][((x >> 3) & 7) as usize]);
-    let column = u32::from(COLUMN_TABLE_32[(y & 7) as usize][(x & 7) as usize]);
-    ((base + page * 32 + block) * 64 + column) as usize & (WORDS - 1)
+    let offset = u32::from(PAGE_32_TABLE[(y & 31) as usize][(x & 63) as usize]);
+    ((base + page * 32) * 64 + offset) as usize & (WORDS - 1)
 }
 
-/// Halfword address of a 16-bit pixel; `blocks` is the format's block order.
-#[inline]
-fn address_16(blocks: &[[u8; 4]; 8], base: u32, width: u32, x: u32, y: u32) -> usize {
+/// Halfword address of a 16-bit pixel; `table` is the format's page table.
+#[inline(always)]
+fn address_16(table: &[[u16; 64]; 64], base: u32, width: u32, x: u32, y: u32) -> usize {
     let page = (y >> 6) * width + (x >> 6);
-    let block = u32::from(blocks[((y >> 3) & 7) as usize][((x >> 4) & 3) as usize]);
-    let column = u32::from(COLUMN_TABLE_16[(y & 7) as usize][(x & 15) as usize]);
-    ((base + page * 32 + block) * 128 + column) as usize & (WORDS * 2 - 1)
+    let offset = u32::from(table[(y & 63) as usize][(x & 63) as usize]);
+    ((base + page * 32) * 128 + offset) as usize & (WORDS * 2 - 1)
 }
 
 /// Byte address of a PSMT8 pixel (pages are two width units wide).
-#[inline]
+#[inline(always)]
 fn address_8(base: u32, width: u32, x: u32, y: u32) -> usize {
     let page = (y >> 6) * (width >> 1) + (x >> 7);
-    let block = u32::from(BLOCK_TABLE_32[((y >> 4) & 3) as usize][((x >> 4) & 7) as usize]);
-    let column = u32::from(COLUMN_TABLE_8[(y & 15) as usize][(x & 15) as usize]);
-    ((base + page * 32 + block) * 256 + column) as usize & (WORDS * 4 - 1)
+    let offset = u32::from(PAGE_8_TABLE[(y & 63) as usize][(x & 127) as usize]);
+    ((base + page * 32) * 256 + offset) as usize & (WORDS * 4 - 1)
 }
 
 /// Nibble address of a PSMT4 pixel (pages are two width units wide).
-#[inline]
+#[inline(always)]
 fn address_4(base: u32, width: u32, x: u32, y: u32) -> usize {
     let page = (y >> 7) * (width >> 1) + (x >> 7);
-    let block = u32::from(BLOCK_TABLE_16[((y >> 4) & 7) as usize][((x >> 5) & 3) as usize]);
-    let column = u32::from(COLUMN_TABLE_4[(y & 15) as usize][(x & 31) as usize]);
-    ((base + page * 32 + block) * 512 + column) as usize & (WORDS * 8 - 1)
+    let offset = u32::from(PAGE_4_TABLE[(y & 127) as usize][(x & 127) as usize]);
+    ((base + page * 32) * 512 + offset) as usize & (WORDS * 8 - 1)
 }
 
-/// Where a pixel lives: word index, bit shift and field mask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Location {
-    word: usize,
-    shift: u32,
+/// The pixels of one scanline of a buffer. Pixel loops create one per
+/// line, which does the page arithmetic once, and are generic over the
+/// implementation so that each compiles to code for its formats only.
+pub(crate) trait Scanline: Copy {
+    /// Line `y` of `buffer`.
+    fn new(buffer: Buffer, y: u32) -> Self;
+
+    /// Reads pixel `x` in the buffer's storage format.
+    fn read(&self, words: &Words, x: u32) -> u32;
+
+    /// Writes pixel `x`, leaving the bits set in `keep` (and everything
+    /// outside the format's field) unchanged.
+    fn write(&self, words: &mut Words, x: u32, value: u32, keep: u32);
+}
+
+/// A scanline of a buffer that stores one pixel per word: `CT32`, `CT24`,
+/// `Z32` and `Z24`, the usual frame and depth formats. Knowing the layout
+/// at compile time makes a pixel access a table lookup and a mask.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WordRow {
+    /// Word offsets of the line's pixels inside a page.
+    offsets: &'static [u16; 64],
+    /// Word address of the line's first page.
+    base: u32,
+    /// Block XOR of the Z formats, in words.
+    xor: usize,
+    /// Bits of the word that belong to the pixel.
     mask: u32,
 }
 
-impl Location {
-    /// Locates pixel (`x`, `y`) of `buffer`. Unknown formats behave as `CT32`.
-    #[inline]
-    fn of(buffer: Buffer, x: u32, y: u32) -> Self {
+impl WordRow {
+    /// Whether buffers of format `psm` can be accessed through word rows.
+    pub(crate) fn supports(psm: u8) -> bool {
+        matches!(psm, psm::CT32 | psm::CT24 | psm::Z32 | psm::Z24)
+    }
+
+    #[inline(always)]
+    fn locate(&self, x: u32) -> usize {
+        let offset = u32::from(self.offsets[(x & 63) as usize]);
+        // A page is 64 pixels wide and 2048 words long.
+        ((self.base + ((x >> 6) << 11) + offset) as usize & (WORDS - 1)) ^ self.xor
+    }
+}
+
+impl Scanline for WordRow {
+    #[inline(always)]
+    fn new(buffer: Buffer, y: u32) -> Self {
         let Buffer { base, width, psm } = buffer;
-        let z = |unit: usize| (Z_BLOCK_XOR as usize) * unit;
-        let half = |halfword: usize| Self {
-            word: halfword >> 1,
-            shift: (halfword as u32 & 1) * 16,
-            mask: 0xffff,
-        };
-        let full = |word: usize, mask: u32| Self { word, shift: 0, mask };
+        Self {
+            offsets: &PAGE_32_TABLE[(y & 31) as usize],
+            base: (base + (y >> 5) * width * 32) * 64,
+            xor: if matches!(psm, psm::Z32 | psm::Z24) { Z_BLOCK_XOR as usize * 64 } else { 0 },
+            mask: if matches!(psm, psm::CT24 | psm::Z24) { 0x00ff_ffff } else { u32::MAX },
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self, words: &Words, x: u32) -> u32 {
+        words[self.locate(x)] & self.mask
+    }
+
+    #[inline(always)]
+    fn write(&self, words: &mut Words, x: u32, value: u32, keep: u32) {
+        let field = self.mask & !keep;
+        let word = &mut words[self.locate(x)];
+        *word = (*word & !field) | (value & field);
+    }
+}
+
+/// How a texture format stores its texels, for fetches at arbitrary
+/// coordinates (one match instead of the general [`Row`] arithmetic).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Texels {
+    /// A field of a word: `CT32`, `CT24`, `T8H`, `T4HL`, `T4HH`.
+    Word { shift: u32, mask: u32 },
+    /// 16-bit colours with this page table.
+    Half(&'static [[u16; 64]; 64]),
+    /// `T8`.
+    Byte,
+    /// `T4`.
+    Nibble,
+    /// Anything else (depth formats used as textures).
+    Other,
+}
+
+impl Texels {
+    /// The layout of format `psm`.
+    pub(crate) fn of(psm: u8) -> Self {
         match psm {
-            psm::CT24 => full(address_32(base, width, x, y), 0x00ff_ffff),
-            psm::CT16 => half(address_16(&BLOCK_TABLE_16, base, width, x, y)),
-            psm::CT16S => half(address_16(&BLOCK_TABLE_16S, base, width, x, y)),
-            psm::T8 => {
+            psm::CT32 => Self::Word { shift: 0, mask: u32::MAX },
+            psm::CT24 => Self::Word { shift: 0, mask: 0x00ff_ffff },
+            psm::T8H => Self::Word { shift: 24, mask: 0xff },
+            psm::T4HL => Self::Word { shift: 24, mask: 0xf },
+            psm::T4HH => Self::Word { shift: 28, mask: 0xf },
+            psm::CT16 => Self::Half(&PAGE_16_TABLE),
+            psm::CT16S => Self::Half(&PAGE_16S_TABLE),
+            psm::T8 => Self::Byte,
+            psm::T4 => Self::Nibble,
+            _ => Self::Other,
+        }
+    }
+
+    /// Reads texel (`x`, `y`) of `buffer`, whose format this layout is.
+    #[inline(always)]
+    pub(crate) fn read(self, words: &Words, buffer: Buffer, x: u32, y: u32) -> u32 {
+        let Buffer { base, width, .. } = buffer;
+        match self {
+            Self::Word { shift, mask } => (words[address_32(base, width, x, y)] >> shift) & mask,
+            Self::Half(table) => {
+                let half = address_16(table, base, width, x, y);
+                (words[half >> 1] >> ((half & 1) * 16)) & 0xffff
+            }
+            Self::Byte => {
                 let byte = address_8(base, width, x, y);
-                Self { word: byte >> 2, shift: (byte as u32 & 3) * 8, mask: 0xff }
+                (words[byte >> 2] >> ((byte & 3) * 8)) & 0xff
+            }
+            Self::Nibble => {
+                let nibble = address_4(base, width, x, y);
+                (words[nibble >> 3] >> ((nibble & 7) * 4)) & 0xf
+            }
+            Self::Other => Row::new(buffer, y).read(words, x),
+        }
+    }
+}
+
+/// A scanline of a buffer of any format. Addresses are in the format's
+/// storage unit (words, halfwords, bytes or nibbles). Unknown formats
+/// behave as `CT32`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Row {
+    /// Offsets of the line's pixels inside a page, in storage units.
+    offsets: &'static [u16],
+    /// Address of the line's first page, in storage units.
+    base: u32,
+    /// log2 of the page width in pixels (6 or 7).
+    page_shift: u32,
+    /// log2 of the storage units per word (0 = words ... 3 = nibbles).
+    unit_shift: u32,
+    /// Block XOR of the Z formats, in storage units.
+    xor: u32,
+    /// Bit position of the field in its storage unit (`T8H`, `T4HL`, `T4HH`).
+    shift: u32,
+    /// Field mask.
+    mask: u32,
+}
+
+impl Scanline for Row {
+    #[inline(always)]
+    fn new(buffer: Buffer, y: u32) -> Self {
+        let Buffer { base, width, psm } = buffer;
+        // (page table row, page width shift, page height shift, unit
+        // shift, page columns per width unit shift)
+        let words = |shift: u32, mask: u32, z: bool| {
+            let offsets: &'static [u16] = &PAGE_32_TABLE[(y & 31) as usize];
+            Self {
+                offsets,
+                base: (base + (y >> 5) * width * 32) * 64,
+                page_shift: 6,
+                unit_shift: 0,
+                xor: if z { Z_BLOCK_XOR * 64 } else { 0 },
+                shift,
+                mask,
+            }
+        };
+        let halfwords = |table: &'static [[u16; 64]; 64], z: bool| {
+            let offsets: &'static [u16] = &table[(y & 63) as usize];
+            Self {
+                offsets,
+                base: (base + (y >> 6) * width * 32) * 128,
+                page_shift: 6,
+                unit_shift: 1,
+                xor: if z { Z_BLOCK_XOR * 128 } else { 0 },
+                shift: 0,
+                mask: 0xffff,
+            }
+        };
+        match psm {
+            psm::CT24 => words(0, 0x00ff_ffff, false),
+            psm::CT16 => halfwords(&PAGE_16_TABLE, false),
+            psm::CT16S => halfwords(&PAGE_16S_TABLE, false),
+            psm::T8 => {
+                let offsets: &'static [u16] = &PAGE_8_TABLE[(y & 63) as usize];
+                Self {
+                    offsets,
+                    base: (base + (y >> 6) * (width >> 1) * 32) * 256,
+                    page_shift: 7,
+                    unit_shift: 2,
+                    xor: 0,
+                    shift: 0,
+                    mask: 0xff,
+                }
             }
             psm::T4 => {
-                let nibble = address_4(base, width, x, y);
-                Self { word: nibble >> 3, shift: (nibble as u32 & 7) * 4, mask: 0xf }
+                let offsets: &'static [u16] = &PAGE_4_TABLE[(y & 127) as usize];
+                Self {
+                    offsets,
+                    base: (base + (y >> 7) * (width >> 1) * 32) * 512,
+                    page_shift: 7,
+                    unit_shift: 3,
+                    xor: 0,
+                    shift: 0,
+                    mask: 0xf,
+                }
             }
-            psm::T8H => Self { shift: 24, mask: 0xff, ..full(address_32(base, width, x, y), 0) },
-            psm::T4HL => Self { shift: 24, mask: 0xf, ..full(address_32(base, width, x, y), 0) },
-            psm::T4HH => Self { shift: 28, mask: 0xf, ..full(address_32(base, width, x, y), 0) },
-            psm::Z32 => full(address_32(base, width, x, y) ^ z(64), u32::MAX),
-            psm::Z24 => full(address_32(base, width, x, y) ^ z(64), 0x00ff_ffff),
-            psm::Z16 => half(address_16(&BLOCK_TABLE_16, base, width, x, y) ^ z(128)),
-            psm::Z16S => half(address_16(&BLOCK_TABLE_16S, base, width, x, y) ^ z(128)),
-            _ => full(address_32(base, width, x, y), u32::MAX),
+            psm::T8H => words(24, 0xff, false),
+            psm::T4HL => words(24, 0xf, false),
+            psm::T4HH => words(28, 0xf, false),
+            psm::Z32 => words(0, u32::MAX, true),
+            psm::Z24 => words(0, 0x00ff_ffff, true),
+            psm::Z16 => halfwords(&PAGE_16_TABLE, true),
+            psm::Z16S => halfwords(&PAGE_16S_TABLE, true),
+            _ => words(0, u32::MAX, false),
         }
+    }
+
+    #[inline(always)]
+    fn read(&self, words: &Words, x: u32) -> u32 {
+        let (word, shift) = self.locate(x);
+        (words[word & (WORDS - 1)] >> shift) & self.mask
+    }
+
+    #[inline(always)]
+    fn write(&self, words: &mut Words, x: u32, value: u32, keep: u32) {
+        let (word, shift) = self.locate(x);
+        let field = (self.mask & !keep) << shift;
+        let word = &mut words[word & (WORDS - 1)];
+        *word = (*word & !field) | ((value << shift) & field);
+    }
+}
+
+impl Row {
+    /// The word index and bit shift of pixel `x`.
+    #[inline(always)]
+    fn locate(&self, x: u32) -> (usize, u32) {
+        let page = x >> self.page_shift;
+        let column = (x as usize) & (self.offsets.len() - 1);
+        // A page is 2048 words.
+        let unit = self.base + (page << (11 + self.unit_shift)) + u32::from(self.offsets[column]);
+        let unit = (unit & ((WORDS as u32) << self.unit_shift).wrapping_sub(1)) ^ self.xor;
+        let sub_unit = unit & ((1 << self.unit_shift) - 1);
+        ((unit >> self.unit_shift) as usize, (sub_unit << (5 - self.unit_shift)) + self.shift)
     }
 }
 
@@ -298,12 +564,13 @@ pub struct Buffer {
 /// The GS local memory.
 #[derive(Clone)]
 pub struct LocalMemory {
-    words: Box<[u32]>,
+    words: Box<Words>,
 }
 
 impl Default for LocalMemory {
     fn default() -> Self {
-        Self { words: vec![0; WORDS].into_boxed_slice() }
+        let words = vec![0; WORDS].into_boxed_slice();
+        Self { words: words.try_into().expect("the vector has WORDS elements") }
     }
 }
 
@@ -315,50 +582,41 @@ impl std::fmt::Debug for LocalMemory {
 
 impl LocalMemory {
     /// Reads a PSMCT32 pixel.
-    #[inline]
+    #[inline(always)]
     pub fn read_32(&self, base: u32, width: u32, x: u32, y: u32) -> u32 {
         self.words[address_32(base, width, x, y)]
     }
 
     /// Reads a pixel of `buffer` in its storage format (e.g. a 16-bit
     /// 5:5:5:1 colour, a 4-bit index, 24 bits for `CT24`).
-    #[inline]
+    #[inline(always)]
     pub fn read(&self, buffer: Buffer, x: u32, y: u32) -> u32 {
-        // Full-word formats (most frame and depth buffers) skip the
-        // generic field extraction.
-        if buffer.psm == psm::CT32 {
-            return self.read_32(buffer.base, buffer.width, x, y);
-        }
-        if buffer.psm == psm::Z32 {
-            return self.words[address_32(buffer.base, buffer.width, x, y) ^ Z32_XOR];
-        }
-        let at = Location::of(buffer, x, y);
-        (self.words[at.word] >> at.shift) & at.mask
+        Texels::of(buffer.psm).read(&self.words, buffer, x, y)
     }
 
     /// Writes a pixel of `buffer` in its storage format, leaving bits set
     /// in `keep` unchanged (`FBMSK`/`ZMSK`). Bits outside the format (the
     /// upper byte of `CT24`, the other pixels of a word) are never touched.
-    #[inline]
+    #[inline(always)]
     pub fn write(&mut self, buffer: Buffer, x: u32, y: u32, value: u32, keep: u32) {
-        if buffer.psm == psm::CT32 || buffer.psm == psm::Z32 {
-            let mut word = address_32(buffer.base, buffer.width, x, y);
-            if buffer.psm == psm::Z32 {
-                word ^= Z32_XOR;
-            }
-            let word = &mut self.words[word];
-            *word = (*word & keep) | (value & !keep);
-            return;
-        }
-        let at = Location::of(buffer, x, y);
-        let field = (at.mask & !keep) << at.shift;
-        let word = &mut self.words[at.word];
-        *word = (*word & !field) | ((value << at.shift) & field);
+        Row::new(buffer, y).write(&mut self.words, x, value, keep);
+    }
+
+    /// The words, for pixel loops that address them through [`Scanline`]s.
+    #[inline(always)]
+    pub(crate) fn words_mut(&mut self) -> &mut Words {
+        &mut self.words
+    }
+
+    /// The words at their fixed size, as texture sampling takes them.
+    #[cfg(test)]
+    pub(crate) fn as_words(&self) -> &Words {
+        &self.words
     }
 
     /// Raw words (debuggers, save states).
     pub fn words(&self) -> &[u32] {
-        &self.words
+        &self.words[..]
     }
 }
 
@@ -418,9 +676,9 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for y in 0..h {
             for x in 0..w {
-                let at = Location::of(buffer, x, y);
-                assert!(at.word < 2048, "{psm:#x} ({x}, {y}) leaves the page");
-                assert!(seen.insert((at.word, at.shift)), "{psm:#x} ({x}, {y}) collides");
+                let (word, shift) = Row::new(buffer, y).locate(x);
+                assert!(word < 2048, "{psm:#x} ({x}, {y}) leaves the page");
+                assert!(seen.insert((word, shift)), "{psm:#x} ({x}, {y}) collides");
             }
         }
     }
@@ -437,12 +695,12 @@ mod tests {
     #[test]
     fn small_formats_follow_pcsx2_addresses() {
         // Halfword/byte/nibble addresses from PCSX2's PixelAddress16/8/4.
-        assert_eq!(address_16(&BLOCK_TABLE_16, 0, 1, 0, 0), 0);
-        assert_eq!(address_16(&BLOCK_TABLE_16, 0, 1, 1, 0), 2);
-        assert_eq!(address_16(&BLOCK_TABLE_16, 0, 1, 8, 0), 1);
-        assert_eq!(address_16(&BLOCK_TABLE_16, 0, 1, 16, 0), 2 * 128, "block 2");
-        assert_eq!(address_16(&BLOCK_TABLE_16S, 0, 1, 32, 0), 16 * 128, "16S block 16");
-        assert_eq!(address_16(&BLOCK_TABLE_16, 0, 1, 0, 64), 32 * 128, "next page row");
+        assert_eq!(address_16(&PAGE_16_TABLE, 0, 1, 0, 0), 0);
+        assert_eq!(address_16(&PAGE_16_TABLE, 0, 1, 1, 0), 2);
+        assert_eq!(address_16(&PAGE_16_TABLE, 0, 1, 8, 0), 1);
+        assert_eq!(address_16(&PAGE_16_TABLE, 0, 1, 16, 0), 2 * 128, "block 2");
+        assert_eq!(address_16(&PAGE_16S_TABLE, 0, 1, 32, 0), 16 * 128, "16S block 16");
+        assert_eq!(address_16(&PAGE_16_TABLE, 0, 1, 0, 64), 32 * 128, "next page row");
         assert_eq!(address_8(0, 2, 1, 0), 4);
         assert_eq!(address_8(0, 2, 0, 2), 33);
         assert_eq!(address_8(0, 2, 8, 0), 2);
@@ -451,12 +709,64 @@ mod tests {
         assert_eq!(address_4(0, 2, 0, 128), 32 * 512, "pages are 128 high");
     }
 
+    /// Rows must agree with the per-format address functions everywhere,
+    /// including across pages and for wrapped addresses.
+    #[test]
+    fn rows_match_the_address_functions() {
+        let units = |psm: u8, x: u32, y: u32| {
+            let buffer = Buffer { base: 0x3f00, width: 10, psm };
+            let (word, shift) = Row::new(buffer, y).locate(x);
+            (word, shift)
+        };
+        for (x, y) in [(0, 0), (1, 0), (63, 31), (64, 32), (129, 77), (640, 447), (1023, 1023)] {
+            let word = address_32(0x3f00, 10, x, y);
+            assert_eq!(units(psm::CT32, x, y), (word, 0));
+            assert_eq!(units(psm::T4HH, x, y), (word, 28));
+            assert_eq!(units(psm::Z24, x, y), (word ^ (0x18 * 64), 0));
+            let half = address_16(&PAGE_16S_TABLE, 0x3f00, 10, x, y);
+            assert_eq!(units(psm::CT16S, x, y), (half >> 1, (half as u32 & 1) * 16));
+            let half = address_16(&PAGE_16_TABLE, 0x3f00, 10, x, y) ^ (0x18 * 128);
+            assert_eq!(units(psm::Z16, x, y), (half >> 1, (half as u32 & 1) * 16));
+            let byte = address_8(0x3f00, 10, x, y);
+            assert_eq!(units(psm::T8, x, y), (byte >> 2, (byte as u32 & 3) * 8));
+            let nibble = address_4(0x3f00, 10, x, y);
+            assert_eq!(units(psm::T4, x, y), (nibble >> 3, (nibble as u32 & 7) * 4));
+        }
+    }
+
+    #[test]
+    fn word_rows_and_texel_layouts_match_rows() {
+        let mut memory = LocalMemory::default();
+        for (n, word) in memory.words_mut().iter_mut().enumerate() {
+            *word = (n as u32).wrapping_mul(0x9e37_79b9);
+        }
+        let formats = [psm::CT32, psm::CT24, psm::Z32, psm::Z24];
+        let textures = [psm::CT16, psm::CT16S, psm::T8, psm::T4, psm::T8H, psm::T4HL, psm::T4HH];
+        for (x, y) in [(0, 0), (63, 31), (64, 32), (129, 77), (639, 447), (1023, 1023)] {
+            for psm in formats.into_iter().chain(textures).chain([psm::Z16]) {
+                let buffer = Buffer { base: 0x2f40, width: 10, psm };
+                let expected = Row::new(buffer, y).read(memory.as_words(), x);
+                assert_eq!(Texels::of(psm).read(memory.as_words(), buffer, x, y), expected);
+                if WordRow::supports(psm) {
+                    assert_eq!(WordRow::new(buffer, y).read(memory.as_words(), x), expected);
+                }
+            }
+        }
+        // Writes keep the masked bits and the byte outside 24-bit formats.
+        let z24 = Buffer { base: 0, width: 1, psm: psm::Z24 };
+        let before = Row::new(z24, 3).read(memory.as_words(), 5);
+        let upper = memory.words()[Row::new(z24, 3).locate(5).0] & 0xff00_0000;
+        WordRow::new(z24, 3).write(memory.words_mut(), 5, 0xffff_ffff, 0x0000_ff00);
+        assert_eq!(memory.read(z24, 5, 3), 0x00ff_00ff | (before & 0xff00));
+        assert_eq!(memory.words()[Row::new(z24, 3).locate(5).0] & 0xff00_0000, upper);
+    }
+
     #[test]
     fn z_formats_xor_the_block_number() {
         let z32 = Buffer { base: 0, width: 1, psm: psm::Z32 };
-        assert_eq!(Location::of(z32, 0, 0).word, 0x18 * 64);
+        assert_eq!(Row::new(z32, 0).locate(0).0, 0x18 * 64);
         let z16 = Buffer { psm: psm::Z16, ..z32 };
-        assert_eq!(Location::of(z16, 0, 0).word, 0x18 * 64);
+        assert_eq!(Row::new(z16, 0).locate(0).0, 0x18 * 64);
     }
 
     #[test]
