@@ -20,9 +20,16 @@ reason is documented on the same line.
 
 ## Language rules
 
-- Edition 2024, `unsafe_code = "forbid"`. If a future hot path truly needs
-  `unsafe`, it requires a `// SAFETY:` comment and a crate-level exception
-  reviewed separately.
+- Edition 2024, `unsafe_code = "forbid"` for the whole workspace, with one
+  exception the owner approved (Nov 2026): `crates/jit`, the native code
+  backend, which must map executable memory and call into it. There
+  `unsafe` is denied crate-wide and allowed only in `memory.rs`; every
+  block and impl carries a `// SAFETY:` comment (clippy's
+  `undocumented_unsafe_blocks` is denied). The crate's public API is safe
+  and must stay sound: generated code may only touch the state slice it is
+  handed, at slots checked when the block is compiled (see the crate
+  docs). Do not add `unsafe` anywhere else, and do not add a `ps2-jit`
+  operation without the argument for why it keeps that property.
 - No global mutable state. Components own their state and communicate through
   traits (`Bus`) or explicit method calls.
 - Prefer static dispatch (`fn step<B: Bus>(&mut self, bus: &mut B)`) on hot

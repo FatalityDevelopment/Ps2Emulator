@@ -71,8 +71,10 @@ crates/spu2      ps2-spu2 — SPU2 sound processor
 crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/ipu       ps2-ipu — image processing unit (MPEG decoder)
+crates/jit       ps2-jit — native code backend (x86-64); the only crate with unsafe code
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
+                 sample-profile.py — sampling profiler for Windows
 .claude/    AI assistant skills describing architecture and conventions
 ```
 
