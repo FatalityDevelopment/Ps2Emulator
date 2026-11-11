@@ -3,7 +3,8 @@
 //!
 //! When `D_CTRL.MFD` selects a drain channel, it reads tags and data from
 //! the ring buffer that `SPR_FROM` fills (following PCSX2's
-//! `Vif1_MFIFO.cpp` and `Gif.cpp`): it always runs as a source chain,
+//! `Vif1_MFIFO.cpp` and `Gif.cpp`): it runs as a source chain (a normal-mode
+//! transfer is still one plain block from `MADR`),
 //! `TADR` and ring-resident data addresses wrap into the ring, and it never
 //! reads past `SPR_FROM.MADR`. Catching up raises `D_STAT.MEIS` once and
 //! pauses the channel; it is retried at every event batch (after the
@@ -27,8 +28,14 @@ const SPR_FROM: usize = 8;
 pub(crate) struct ChainState {
     /// A transfer is under way (set at the first run after `STR`).
     pub(crate) active: bool,
+    /// The channel's start count when this transfer began: a different
+    /// count means software stopped the channel and started another
+    /// transfer, so this state is stale.
+    start: u64,
     /// The current block is the last one (normal mode, or an end tag).
     pub(crate) last_block: bool,
+    /// The transfer is one normal-mode block, which never uses the MFIFO.
+    pub(crate) plain: bool,
     /// The current block came from an `END` tag (MFIFO: `TADR` then
     /// follows its data, so a drained ring ends with `TADR == SPR_FROM.MADR`).
     end_tag: bool,
@@ -39,9 +46,18 @@ pub(crate) struct ChainState {
 }
 
 impl ChainState {
-    /// State at the first run after `STR`; `last_block` for normal mode.
-    pub(crate) fn start(last_block: bool) -> Self {
-        Self { active: true, last_block, ..Self::default() }
+    /// State at the first run after `STR`, the channel's `start`-th
+    /// transfer; `last_block` for normal mode.
+    pub(crate) fn start(last_block: bool, start: u64) -> Self {
+        Self { active: true, last_block, start, ..Self::default() }
+    }
+
+    /// Whether this state belongs to the channel's `start`-th transfer,
+    /// still under way. Software can abort a paused transfer (an MFIFO
+    /// drain waiting for data, a stalled VIF) by clearing `STR` and then
+    /// start an unrelated one, which must not inherit the old chain.
+    pub(crate) fn continues(&self, start: u64) -> bool {
+        self.active && self.start == start
     }
 }
 

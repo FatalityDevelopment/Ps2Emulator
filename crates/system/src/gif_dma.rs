@@ -38,10 +38,17 @@ impl System {
     #[cold]
     #[inline(never)]
     fn transfer_gif_dma(&mut self) {
-        let ring = self.mfifo_ring(GIF);
-        if !self.bus.gif_dma.active {
-            let last_block = ring.is_none() && !is_chain(&self.bus.dmac.channels[GIF]);
-            self.bus.gif_dma = ChainState::start(last_block);
+        let mut ring = self.mfifo_ring(GIF);
+        let start = self.bus.dmac.starts[GIF];
+        if !self.bus.gif_dma.continues(start) {
+            // Normal mode is one plain block even while the MFIFO is enabled
+            // (PCSX2's `dmaGIF` sets `gspath3done`).
+            let last_block = !is_chain(&self.bus.dmac.channels[GIF]);
+            self.bus.gif_dma = ChainState::start(last_block, start);
+            self.bus.gif_dma.plain = last_block;
+        }
+        if self.bus.gif_dma.plain {
+            ring = None;
         }
         let finished = self.send_gif_chain(ring);
         if self.bus.gs.take_interrupt() {
@@ -58,7 +65,7 @@ impl System {
         for _ in 0..MAX_TAGS {
             while self.bus.dmac.channels[GIF].qwc > 0 {
                 let Some(qword) = self.next_chain_data(GIF, ring) else { return false };
-                self.bus.gs.write_gif(qword);
+                self.bus.gs.write_gif(ps2_gs::GifPath::Path3, qword);
             }
             if self.bus.gif_dma.last_block || self.next_chain_tag(GIF, ring).is_none() {
                 return self.bus.gif_dma.last_block;

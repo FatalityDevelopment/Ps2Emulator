@@ -3,9 +3,11 @@
 mod args;
 mod bench;
 mod bench_gs;
+mod bench_vu;
 mod console;
 mod controller;
 mod input;
+mod repl;
 mod window;
 
 use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
@@ -38,6 +40,10 @@ fn run(args: &Args) -> Result<(), String> {
         bench_gs(args.steps);
         return Ok(());
     }
+    if args.command == Command::BenchVu {
+        bench_vu(args.steps);
+        return Ok(());
+    }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
         Command::Elf { path, bios } => {
@@ -52,7 +58,7 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
-        Command::BenchGs => unreachable!("handled above"),
+        Command::BenchGs | Command::BenchVu => unreachable!("handled above"),
     };
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);
@@ -75,7 +81,7 @@ fn run(args: &Args) -> Result<(), String> {
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs => None,
+            Command::Bench | Command::BenchGs | Command::BenchVu => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name)?;
@@ -112,6 +118,20 @@ fn bench_gs(frames: u64) {
         "drew {frames} frames in {seconds:.3}s ({:.1} frames/s, {:.1} ns/pixel)",
         frames as f64 / seconds,
         seconds * 1e9 / pixels as f64
+    );
+}
+
+/// Runs the VU benchmark program `runs` times and prints the interpreter
+/// throughput.
+fn bench_vu(runs: u64) {
+    let (mut vu, mut memory) = bench_vu::setup();
+    let started = Instant::now();
+    let pairs: u64 = (0..runs).map(|_| bench_vu::run(&mut vu, &mut memory)).sum();
+    let seconds = started.elapsed().as_secs_f64().max(f64::EPSILON);
+    println!(
+        "ran {runs} programs ({pairs} instruction pairs) in {seconds:.3}s ({:.1} M pairs/s, {:.2} ns/pair)",
+        pairs as f64 / seconds / 1e6,
+        seconds * 1e9 / pairs as f64
     );
 }
 
@@ -194,8 +214,12 @@ fn execute(system: &mut System, args: &Args) {
     let start_cycles = system.ee.cycles();
     let started = Instant::now();
 
-    let result = if args.trace == 0 {
+    let result = if args.interactive {
+        repl::run(system)
+    } else if args.trace == 0 && args.presses.is_empty() && args.screenshot_every.is_none() {
         system.run(args.steps)
+    } else if args.trace == 0 {
+        run_scripted(system, args)
     } else {
         (0..args.steps).try_for_each(|_| {
             if trace.len() == args.trace {
@@ -210,15 +234,48 @@ fn execute(system: &mut System, args: &Args) {
     let elapsed = started.elapsed();
     let executed = system.ee.cycles() - start_cycles;
     report(system, executed, elapsed.as_secs_f64(), &trace);
+    if args.command == Command::Bench {
+        // The benchmark loop never idles: every cycle is an instruction.
+        let mips = executed as f64 / elapsed.as_secs_f64().max(f64::EPSILON) / 1e6;
+        println!("{mips:.1} MIPS");
+    }
     if let Err(error) = result {
         println!("stopped: {error}");
     }
 }
 
+/// Runs field by field, applying the `--press` script to controller port 1
+/// and writing the `--screenshot-every` frames.
+fn run_scripted(system: &mut System, args: &Args) -> Result<(), ps2_ee::EeError> {
+    let field = system.timing().field_cycles;
+    let every = args.screenshot_every.unwrap_or(u64::MAX);
+    let (mut executed, mut shots) = (0, 0);
+    while executed < args.steps {
+        let pressed = input::scripted_buttons(&args.presses, executed, field);
+        if let Some(port) = system.bus.sio2.pad_mut(0) {
+            port.input = input::pad_input(pressed, input::STICKS_CENTERED);
+        }
+        let chunk = field.min(args.steps - executed);
+        system.run(chunk)?;
+        executed += chunk;
+        if executed / every > shots {
+            shots = executed / every;
+            if let Some(path) = &args.screenshot {
+                let name = format!("{}-{shots}.ppm", path.with_extension("").display());
+                if let Err(message) = save_screenshot(system, Path::new(&name)) {
+                    println!("{message}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads an instruction word for tracing without side effects on MMIO.
 fn fetch(system: &mut System, pc: u32) -> u32 {
     let phys = pc & 0x1fff_ffff;
-    if (phys as usize) < ps2_system::bus::RAM_SIZE || phys >= 0x1fc0_0000 {
+    let iop_ram = (0x1c00_0000..0x1c20_0000).contains(&phys);
+    if (phys as usize) < ps2_system::bus::RAM_SIZE || iop_ram || phys >= 0x1fc0_0000 {
         system.bus.read32(phys)
     } else {
         0
@@ -272,10 +329,11 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
         println!("(* transfers on this channel are not emulated)");
     }
 
-    let mips = executed as f64 / seconds.max(f64::EPSILON) / 1e6;
+    let mhz = executed as f64 / seconds.max(f64::EPSILON) / 1e6;
     println!(
-        "executed {executed} EE instructions in {seconds:.3}s ({mips:.1} MIPS), \
+        "ran {executed} EE cycles in {seconds:.3}s ({mhz:.1} MHz, {:.0}% of console speed), \
          EE pc = {:#010x}, IOP pc = {:#010x}",
+        100.0 * mhz * 1e6 / ps2_cdvd::EE_CLOCK_HZ as f64,
         system.ee.pc(),
         system.iop.pc()
     );

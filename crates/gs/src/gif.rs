@@ -46,13 +46,17 @@ mod packed {
     pub(super) const NOP: u8 = 0xf;
 }
 
+/// 1.0 as `f32` bits: `Q` at the start of a tag.
+const ONE: u32 = 0x3f80_0000;
+
 /// Parser state carried across quadwords.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Gif {
     tag: Option<Tag>,
     /// Register index within the current loop.
     index: u32,
-    /// `Q` from the last PACKED ST, folded into RGBAQ.
+    /// `Q` from the last PACKED ST, folded into RGBAQ; 1.0 from the start
+    /// of each tag until then.
     q: u32,
     /// The current (or last) tag had `EOP` set.
     eop: bool,
@@ -100,14 +104,20 @@ impl Gif {
         let low = qword as u64;
         self.eop = (low >> 15) & 1 != 0;
         let loops = (low & 0x7fff) as u32;
-        if (low >> 46) & 1 != 0 {
-            out.push(GifOutput::Register(reg::PRIM, (low >> 47) & 0x7ff));
-        }
         let format = match (low >> 58) & 3 {
             0 => Format::Packed,
             1 => Format::Reglist,
             _ => Format::Image,
         };
+        // A tag without data outputs nothing, and only PACKED tags carry
+        // a PRIM value (PCSX2 `GSState::Transfer`; the GS manual says the
+        // same of NLOOP = 0).
+        if loops > 0 {
+            self.q = ONE;
+            if (low >> 46) & 1 != 0 && format == Format::Packed {
+                out.push(GifOutput::Register(reg::PRIM, (low >> 47) & 0x7ff));
+            }
+        }
         let count = match ((low >> 60) & 0xf) as u32 {
             0 => 16,
             n => n,
@@ -213,7 +223,7 @@ pub(crate) mod tests {
         let xyz = 0x100u128 | (0x200 << 32) | (0x1234 << 64);
         let out = run(&[tag(1, true, Some(6), 0, &[packed::RGBAQ, packed::XYZ2]), rgba, xyz]);
         assert_eq!(out[0], GifOutput::Register(reg::PRIM, 6));
-        assert_eq!(out[1], GifOutput::Register(reg::RGBAQ, 0x8030_2010));
+        assert_eq!(out[1], GifOutput::Register(reg::RGBAQ, 0x3f80_0000_8030_2010), "Q = 1.0");
         assert_eq!(out[2], GifOutput::Register(reg::XYZ2, 0x1234_0200_0100));
     }
 
@@ -225,6 +235,32 @@ pub(crate) mod tests {
         assert_eq!(
             out,
             [GifOutput::Register(reg::XYZ3, 0), GifOutput::Register(reg::FRAME_1, 0xabcd)]
+        );
+    }
+
+    #[test]
+    fn q_restarts_at_one_and_prim_needs_a_packed_tag_with_data() {
+        let st = 0x1111u128 | (u128::from(2.0f32.to_bits()) << 64);
+        let out = run(&[
+            tag(1, false, None, 0, &[packed::ST, packed::RGBAQ]),
+            st,
+            0,
+            // Q from the tag above does not carry over.
+            tag(1, false, None, 0, &[packed::RGBAQ]),
+            0,
+            // PRE is ignored without data and in REGLIST tags.
+            tag(0, false, Some(3), 0, &[packed::RGBAQ]),
+            tag(1, true, Some(4), 1, &[reg::RGBAQ]),
+            7,
+        ]);
+        assert_eq!(
+            out,
+            [
+                GifOutput::Register(reg::ST, 0x1111),
+                GifOutput::Register(reg::RGBAQ, u64::from(2.0f32.to_bits()) << 32),
+                GifOutput::Register(reg::RGBAQ, u64::from(ONE) << 32),
+                GifOutput::Register(reg::RGBAQ, 7),
+            ]
         );
     }
 

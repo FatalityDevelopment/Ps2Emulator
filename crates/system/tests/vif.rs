@@ -207,6 +207,59 @@ fn vif1_mfifo_reads_tags_and_data_across_the_ring_end() {
 }
 
 #[test]
+fn vif1_normal_dma_is_one_block_while_the_mfifo_is_enabled() {
+    let mut system = system();
+    system.bus.write32(D_RBOR, 0x10_0000);
+    system.bus.write32(D_RBSR, 0x0ff0);
+    system.bus.write32(D_CTRL, 1 | (2 << 2)); // DMAE, MFD = VIF1
+    // The ring holds what looks like queued tags; a normal transfer with
+    // a count must not go on to read them.
+    store(&mut system, 0x10_0000, &[qword([(1 << 28) | 0xffff, 0, NOP, NOP]); 4]);
+    system.bus.write32(SPR_FROM_MADR, 0x10_0040);
+    system.bus.write32(VIF1_TADR, 0x10_0000);
+
+    let packet = sprite_packet(0xff); // red
+    let mut data = vec![qword([NOP, NOP, NOP, direct(packet.len() as u32)])];
+    data.extend(&packet);
+    store(&mut system, 0x30000, &data);
+    system.bus.write32(VIF1_MADR, 0x30000);
+    system.bus.write32(VIF1_QWC, data.len() as u32);
+    system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
+    system.run(10).unwrap();
+    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
+    assert_eq!(system.bus.read32(VIF1_TADR), 0x10_0000, "ring untouched");
+    assert_eq!(system.bus.read32(D_STAT) & D_STAT_MEIS, 0);
+}
+
+#[test]
+fn a_new_transfer_does_not_inherit_an_aborted_mfifo_drain() {
+    let mut system = system();
+    // The drain finds the ring empty and waits.
+    start_vif1_mfifo(&mut system, 0x10_0000);
+    system.run(10).unwrap();
+    assert_ne!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "waiting for a tag");
+    // Stale quadwords past the fill pointer look like endless CNT tags.
+    store(&mut system, 0x10_0000, &[qword([(1 << 28) | 0xffff, 0, NOP, NOP]); 4]);
+
+    // Software gives up on the drain, turns the MFIFO off and sends a
+    // normal packet (SOCOM II does this when a mission starts).
+    system.bus.write32(VIF1_CHCR, 0);
+    system.bus.write32(D_CTRL, 1);
+    let packet = sprite_packet(0xff << 32); // green
+    let mut data = vec![qword([NOP, NOP, NOP, direct(packet.len() as u32)])];
+    data.extend(&packet);
+    store(&mut system, 0x30000, &data);
+    system.bus.write32(VIF1_MADR, 0x30000);
+    system.bus.write32(VIF1_QWC, data.len() as u32);
+    system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
+    system.run(10).unwrap();
+    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "one block, then done");
+    assert_eq!(system.bus.read32(VIF1_TADR), 0x10_0000, "no tag was read");
+}
+
+#[test]
 fn vif0_normal_dma_unpacks_into_vu0() {
     let mut system = system();
     let data = [qword([NOP, NOP, STCYCL_1_1, unpack_v4_32(1, 3)]), qword([1, 2, 3, 4])];

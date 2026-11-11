@@ -1,7 +1,7 @@
 //! Lower operations: integer, load/store, flags, branches, FDIV, random
 //! numbers, EFU and `XGKICK`.
 
-use super::{Vu, VuOutput, f, field_mask, write_masked};
+use super::{Vu, f, field_mask, write_masked};
 use crate::{VuMemory, float};
 
 /// Instruction fields.
@@ -83,13 +83,7 @@ pub(super) fn writes_clip(op: u32) -> bool {
 
 impl Vu {
     /// Executes a lower operation at `pc`.
-    pub(super) fn lower(
-        &mut self,
-        op: u32,
-        pc: u32,
-        memory: &mut VuMemory,
-        out: &mut Vec<VuOutput>,
-    ) {
+    pub(super) fn lower(&mut self, op: u32, pc: u32, memory: &mut VuMemory) {
         let x = Fields::decode(op);
         let mask = field_mask(op);
         let vi = |vu: &Self, r: usize| vu.vi[r & 0xf];
@@ -116,14 +110,17 @@ impl Vu {
                 let at = address(vi(self, x.s), x.imm11());
                 store(memory, at, mask, [u32::from(vi(self, x.t)); 4]);
             }
-            0x08 => self.set_vi(x.t, vi(self, x.s).wrapping_add(x.imm15())),
-            0x09 => self.set_vi(x.t, vi(self, x.s).wrapping_sub(x.imm15())),
+            0x08 => self.set_vi_late(x.t, vi(self, x.s).wrapping_add(x.imm15())),
+            0x09 => self.set_vi_late(x.t, vi(self, x.s).wrapping_sub(x.imm15())),
             0x10 => self.set_vi(1, u16::from(self.clip & 0xff_ffff == x.imm24())),
-            0x11 => self.clip = x.imm24(),
+            0x11 => self.pipeline.pending.clip = x.imm24(),
             0x12 => self.set_vi(1, u16::from(self.clip & x.imm24() != 0)),
             0x13 => self.set_vi(1, u16::from((self.clip | x.imm24()) & 0xff_ffff == 0xff_ffff)),
             0x14 => self.set_vi(x.t, u16::from(self.status & 0xfff == x.imm12())),
-            0x15 => self.status = (self.status & 0x3f) | (x.imm12() & 0xfc0),
+            0x15 => {
+                let pending = &mut self.pipeline.pending;
+                pending.status = (pending.status & 0x3f) | (x.imm12() & 0xfc0);
+            }
             0x16 => self.set_vi(x.t, self.status & x.imm12()),
             0x17 => self.set_vi(x.t, (self.status | x.imm12()) & 0xfff),
             0x18 => self.set_vi(x.t, u16::from(self.mac == vi(self, x.s))),
@@ -141,14 +138,14 @@ impl Vu {
                 self.set_vi(x.t, ((pc + 16) / 8) as u16);
                 self.delayed_branch = Some(target);
             }
-            0x28 => branch_offset(self, vi(self, x.t) == vi(self, x.s)),
-            0x29 => branch_offset(self, vi(self, x.t) != vi(self, x.s)),
-            0x2c => branch_offset(self, (vi(self, x.s) as i16) < 0),
-            0x2d => branch_offset(self, (vi(self, x.s) as i16) > 0),
-            0x2e => branch_offset(self, (vi(self, x.s) as i16) <= 0),
-            0x2f => branch_offset(self, (vi(self, x.s) as i16) >= 0),
+            0x28 => branch_offset(self, self.branch_vi(x.t) == self.branch_vi(x.s)),
+            0x29 => branch_offset(self, self.branch_vi(x.t) != self.branch_vi(x.s)),
+            0x2c => branch_offset(self, (self.branch_vi(x.s) as i16) < 0),
+            0x2d => branch_offset(self, (self.branch_vi(x.s) as i16) > 0),
+            0x2e => branch_offset(self, (self.branch_vi(x.s) as i16) <= 0),
+            0x2f => branch_offset(self, (self.branch_vi(x.s) as i16) >= 0),
             0x40 => match special(op) {
-                Some(function) => self.lower_special(function, x, mask, memory, out),
+                Some(function) => self.lower_special(function, x, mask, memory),
                 None => self.integer_arithmetic(x),
             },
             // Undefined: nothing.
@@ -160,11 +157,11 @@ impl Vu {
     pub(super) fn integer_arithmetic(&mut self, x: Fields) {
         let (s, t) = (self.vi[x.s & 0xf], self.vi[x.t & 0xf]);
         match x.op & 0x3f {
-            0x30 => self.set_vi(x.d, s.wrapping_add(t)),
-            0x31 => self.set_vi(x.d, s.wrapping_sub(t)),
-            0x32 => self.set_vi(x.t, s.wrapping_add(x.imm5() as u16)),
-            0x34 => self.set_vi(x.d, s & t),
-            0x35 => self.set_vi(x.d, s | t),
+            0x30 => self.set_vi_late(x.d, s.wrapping_add(t)),
+            0x31 => self.set_vi_late(x.d, s.wrapping_sub(t)),
+            0x32 => self.set_vi_late(x.t, s.wrapping_add(x.imm5() as u16)),
+            0x34 => self.set_vi_late(x.d, s & t),
+            0x35 => self.set_vi_late(x.d, s | t),
             _ => {}
         }
     }
@@ -175,7 +172,6 @@ impl Vu {
         x: Fields,
         mask: u8,
         memory: &mut VuMemory,
-        out: &mut Vec<VuOutput>,
     ) {
         let fs = self.vf[x.s];
         let (is, it) = (x.s & 0xf, x.t & 0xf);
@@ -185,31 +181,31 @@ impl Vu {
             0x34 => {
                 let value = memory.read_qword(usize::from(self.vi[is]));
                 write_masked(&mut self.vf[x.t], mask, value);
-                self.set_vi(is, self.vi[is].wrapping_add(1));
+                self.set_vi_late(is, self.vi[is].wrapping_add(1));
             }
             0x35 => {
                 store(memory, usize::from(self.vi[it]), mask, fs);
-                self.set_vi(it, self.vi[it].wrapping_add(1));
+                self.set_vi_late(it, self.vi[it].wrapping_add(1));
             }
             0x36 => {
-                self.set_vi(is, self.vi[is].wrapping_sub(1));
+                self.set_vi_late(is, self.vi[is].wrapping_sub(1));
                 let value = memory.read_qword(usize::from(self.vi[is]));
                 write_masked(&mut self.vf[x.t], mask, value);
             }
             0x37 => {
-                self.set_vi(it, self.vi[it].wrapping_sub(1));
+                self.set_vi_late(it, self.vi[it].wrapping_sub(1));
                 store(memory, usize::from(self.vi[it]), mask, fs);
             }
             0x38 => self.divide(fs[x.fsf], self.vf[x.t][x.ftf], false),
             0x39 => {
                 let t = self.vf[x.t][x.ftf];
                 self.set_fdiv_flags(f(t) < 0.0, false);
-                self.q = float::clamp(f(t).abs().sqrt());
+                self.pipeline.pending.q = float::clamp(f(t).abs().sqrt());
             }
             0x3a => self.divide(fs[x.fsf], self.vf[x.t][x.ftf], true),
-            // WAITQ: results are immediate.
+            // WAITQ only stalls (see `pipeline`).
             0x3b => {}
-            0x3c => self.set_vi(it, fs[x.fsf] as u16),
+            0x3c => self.set_vi_late(it, fs[x.fsf] as u16),
             0x3d => {
                 write_masked(&mut self.vf[x.t], mask, [i32::from(self.vi[is] as i16) as u32; 4]);
             }
@@ -228,7 +224,8 @@ impl Vu {
             0x64 => write_masked(&mut self.vf[x.t], mask, [self.p; 4]),
             0x68 => self.set_vi(it, (self.top & 0x3ff) as u16),
             0x69 => self.set_vi(it, (self.itop & 0x3ff) as u16),
-            0x6c => out.push(VuOutput::Kick(u32::from(self.vi[is]))),
+            // Delivered after the next pair (see `Vu::step`).
+            0x6c => self.kick = Some(u32::from(self.vi[is])),
             0x70..=0x7e => self.efu(function, fs, x.fsf),
             _ => {}
         }
@@ -241,12 +238,12 @@ impl Vu {
         if ft == 0.0 {
             self.set_fdiv_flags(fs == 0.0, fs != 0.0);
             let sign = (s ^ t) & 0x8000_0000;
-            self.q = sign | float::MAX;
+            self.pipeline.pending.q = sign | float::MAX;
             return;
         }
         self.set_fdiv_flags(negative_root, false);
         let divisor = if root { ft.abs().sqrt() } else { ft };
-        self.q = float::clamp(fs / divisor);
+        self.pipeline.pending.q = float::clamp(fs / divisor);
     }
 
     /// The EFU (elementary function unit) operations writing `P`.
@@ -283,7 +280,7 @@ impl Vu {
             // WAITP and undefined codes.
             _ => return,
         };
-        self.p = float::clamp(p);
+        self.pipeline.pending.p = float::clamp(p);
     }
 
     /// Steps the random number generator (PCSX2's 23-bit LFSR).
