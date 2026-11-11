@@ -125,6 +125,53 @@ Next GS steps: profile `bench-gs` by kind of pixel (untextured fills are
 at 1–3 ns; the textured paths are where the remaining time should be),
 fixed-point attribute stepping instead of `f64`, then threads.
 
+### Idle time
+
+Games wait a lot: for vertical blank, for the GS, for another thread.
+SOCOM II's menus spent ~97% of their EE instructions in one 7-instruction
+loop polling `INTC_STAT` (`lw`/`andi 4`/`beq`), and waiting threads leave
+the EE in the kernel's idle thread (`0x81fc0`, NOPs and a branch back).
+A real console spends nothing on this; the interpreter spent most of its
+time there. Two skips, both after PCSX2 and both free per instruction:
+
+- **`INTC_STAT` spin** (`SystemBus::note_intc_poll`): a read more than
+  8 cycles after the last event batch wakes the scheduler and the batch
+  moves the EE clock to the next event.
+- **NOP loops** (`System::in_idle_loop`): each event batch checks whether
+  the EE sits in a NOP-only loop closed by an unconditional branch.
+
+Skipping only moves `cop0.cycle` (`Ee::skip_to`, stopping at the next
+COP0 event); everything derived from it (Count, timers, the scheduler)
+stays consistent. So "EE cycles" and "instructions executed" differ:
+`System::run`, `--steps` and the REPL's `run` count cycles. The REPL's
+`hot <count>` prints the most executed addresses — look there first when
+a game is slow. The batch cadence (an IOP sync every 256 cycles) limits a
+skip to 256 cycles, so the IOP's own work bounds idle speed.
+
+Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
+
+### Gameplay: VU1 and GS
+
+In SOCOM II's first mission (Nov 2026, timers around each component)
+host time splits roughly VU1 microprograms 30–50%, GS rasterizer
+30–50%, EE + everything else ~15%, IOP ~2%. The EE is not the
+bottleneck in 3D scenes; the VU interpreter and the GS are.
+
+`ps2 bench-vu [--steps RUNS]` runs a vertex transform microprogram
+(load, matrix multiply through ACC, CLIP, DIV/WAITQ, MULq, FTOI4, store,
+counted branch) and prints ns per instruction pair. Interleave builds
+and compare the best of ~7 runs (this laptop swings ±50%).
+
+| VU change | `bench-vu` best (ns/pair) |
+|---|---|
+| Hazard checks from a per-register ready-cycle table instead of scanning the in-flight deque; timing info cached per micro address (keyed by the words, so `MPG` writes need no invalidation); second FMAC operand chosen once per op | 101.4 → 75.8 |
+
+What remains per pair (rdtsc around each part, Nov 2026): upper op
+execution, pipeline begin/write-back and the lower op are similar
+shares, plus ~8 ns of fetch and loop control. The next step is a
+dispatch that is decided once per micro address (handlers chosen at
+decode, as the GS pixel loops are per primitive), not per pair.
+
 GS rules learned:
 - A pixel loop that decides its operations per pixel from runtime state
   costs ~8 ns a pixel; the same loop compiled for one combination costs

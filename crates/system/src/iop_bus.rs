@@ -80,7 +80,17 @@ impl IopBus<'_> {
             _ => {
                 let mut word = [0u8; 4];
                 word[..N].copy_from_slice(&bytes);
-                let value = u32::from_le_bytes(word) << ((addr & 3) * 8);
+                let shift = (addr & 3) * 8;
+                let mut value = u32::from_le_bytes(word) << shift;
+                // Drivers write halves of DMA address and count registers on
+                // their own (libsd sets the SPU2 block size and block count
+                // with two 16-bit writes to `BCR`); the rest of the register
+                // keeps its value, as in PCSX2's `psxHu(addr) = val`.
+                if N < 4 && crate::iop_dma::keeps_unwritten_bytes(addr) {
+                    let written = (u32::MAX >> (32 - 8 * N as u32)) << shift;
+                    let old = self.bus.iop_dma.read(addr & !3).unwrap_or(0);
+                    value |= old & !written;
+                }
                 self.io_write32(addr & !3, value);
             }
         }
@@ -283,6 +293,25 @@ mod tests {
         iop.write8(CDVD_BASE + 0x04, 0x00);
         let cdvd_bit = 1 << crate::iop_intc::IopInterrupt::Cdvd as u32;
         assert_eq!(system_bus.iop_intc.stat() & cdvd_bit, cdvd_bit);
+    }
+
+    #[test]
+    fn dma_count_halves_are_written_separately() {
+        let mut system_bus = bus();
+        let mut iop = IopBus { bus: &mut system_bus, now: 0 };
+        // libsd: block size, then block count, of SPU2 core 0's channel.
+        iop.write16(0x1f80_10c4, 0x0010);
+        iop.write16(0x1f80_10c6, 0x00c0);
+        assert_eq!(iop.read32(0x1f80_10c4), 0x00c0_0010);
+        iop.write16(0x1f80_10c4, 0x0020);
+        assert_eq!(iop.read32(0x1f80_10c4), 0x00c0_0020);
+        iop.write32(0x1f80_10c0, 0x0012_3456);
+        iop.write8(0x1f80_10c1, 0xab);
+        assert_eq!(iop.read32(0x1f80_10c0), 0x0012_ab56, "MADR bytes too");
+        // CHCR is written whole: a narrow write does not keep a start bit.
+        iop.write32(0x1f80_10c8, 0x0100_0201);
+        iop.write16(0x1f80_10c8, 0x0200);
+        assert_eq!(iop.read32(0x1f80_10c8), 0x0200);
     }
 
     #[test]

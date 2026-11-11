@@ -1,0 +1,421 @@
+//! VU pipeline timing: when results become visible.
+//!
+//! Microprograms are written against the hardware's latencies and many
+//! depend on them, so the interpreter follows PCSX2's model (`VUops.cpp`,
+//! `VU1microInterp.cpp`):
+//!
+//! - **Flags.** An operation in the FMAC pipeline leaves the MAC, status
+//!   and clip flags it computed in [`Pending`]; they reach the registers
+//!   that `FMAND`, `FSAND`, `FCAND`, ... read four cycles later. A vertex
+//!   loop tests the clip flags of the `CLIP` issued four instructions
+//!   earlier, not the latest one.
+//! - **`Q` and `P`.** `DIV`/`SQRT` take 7 cycles, `RSQRT` 13 and the EFU
+//!   operations 11 to 54. Until then `MULq`, `MFP`, ... still see the old
+//!   value: loops start the divide for one vertex and use the quotient of
+//!   the previous one.
+//! - **Stalls.** Reading a VF field written less than four cycles ago,
+//!   starting an FDIV/EFU operation while one runs (or `WAITQ`/`WAITP`),
+//!   and branching on a VI register loaded by `ILW`/`ILWR` less than four
+//!   cycles ago all wait, which moves every later deadline.
+//! - **Integer writes and branches.** A conditional branch right after an
+//!   instruction that wrote one of its VI operands still sees the old
+//!   value ([`ViBackup`]).
+//!
+//! Everything pending is applied when a program ends, and at once in
+//! macro mode.
+
+use std::collections::VecDeque;
+
+use super::field_mask;
+
+/// Cycles until an FMAC result (register fields and flags) is visible.
+const FMAC_LATENCY: u64 = 4;
+/// Instructions a VI write stays invisible to branches, counting the
+/// writer itself.
+const VI_BACKUP_CYCLES: u8 = 2;
+
+/// Which pipeline an operation goes through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Pipe {
+    #[default]
+    None,
+    Fmac,
+    Fdiv,
+    Efu,
+    Ialu,
+    Branch,
+}
+
+/// A VF register and the fields of it an operation touches (register 0
+/// means none: VF0 is constant and never waited for).
+type Fields = (u8, u8);
+
+/// What the timing model needs to know about one operation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OpInfo {
+    pub(super) pipe: Pipe,
+    vf_write: Fields,
+    vf_read: [Fields; 2],
+    /// The operation sets the clip flags (`CLIP`, `FCSET`).
+    writes_clip: bool,
+    /// The operation sets the sticky status flags (`FSSET`).
+    writes_status: bool,
+    /// FDIV/EFU latency, or the delay before a loaded VI register can be
+    /// branched on.
+    cycles: u8,
+    /// FDIV/EFU: starts an operation (`WAITQ`/`WAITP` only wait).
+    starts: bool,
+    /// VI registers written (IALU) or tested (branches), as a bit mask.
+    vi: u16,
+}
+
+impl OpInfo {
+    fn fmac(vf_write: Fields, vf_read: [Fields; 2]) -> Self {
+        Self { pipe: Pipe::Fmac, vf_write, vf_read, ..Self::default() }
+    }
+}
+
+/// Timing information for an upper operation.
+pub(super) fn upper_info(op: u32) -> OpInfo {
+    let mask = field_mask(op);
+    let fd = ((op >> 6) & 0x1f) as u8;
+    let fs = (((op >> 11) & 0x1f) as u8, mask);
+    let ft = ((op >> 16) & 0x1f) as u8;
+    let broadcast = (ft, 8 >> (op & 3));
+    let none = (0, 0);
+    let function = op & 0x3f;
+    if function < 0x3c {
+        return match function {
+            // ADD, SUB, MADD, MSUB, MAX, MINI, MUL with a broadcast field.
+            0x00..=0x1b => OpInfo::fmac((fd, mask), [fs, broadcast]),
+            // The Q and I forms.
+            0x1c..=0x27 => OpInfo::fmac((fd, mask), [fs, none]),
+            0x28..=0x2d | 0x2f => OpInfo::fmac((fd, mask), [fs, (ft, mask)]),
+            // OPMSUB.
+            0x2e => OpInfo::fmac((fd, 0xe), [(fs.0, 0xe), (ft, 0xe)]),
+            _ => OpInfo::default(),
+        };
+    }
+    match ((op >> 4) & 0x7c) | (op & 3) {
+        // To the accumulator, which is not waited for.
+        0x00..=0x0f | 0x18..=0x1b => OpInfo::fmac(none, [fs, broadcast]),
+        // ITOF, FTOI, ABS: ft = f(fs).
+        0x10..=0x17 | 0x1d => OpInfo::fmac((ft, mask), [fs, none]),
+        0x1c | 0x1e | 0x20..=0x27 => OpInfo::fmac(none, [fs, none]),
+        0x1f => OpInfo { writes_clip: true, ..OpInfo::fmac(none, [(fs.0, 0xe), (ft, 0x1)]) },
+        0x28..=0x2a | 0x2c | 0x2d => OpInfo::fmac(none, [fs, (ft, mask)]),
+        // OPMULA.
+        0x2e => OpInfo::fmac(none, [(fs.0, 0xe), (ft, 0xe)]),
+        // NOP and undefined codes.
+        _ => OpInfo::default(),
+    }
+}
+
+/// Timing information for a lower operation.
+pub(super) fn lower_info(op: u32) -> OpInfo {
+    let mask = field_mask(op);
+    let t = ((op >> 16) & 0x1f) as u8;
+    let s = ((op >> 11) & 0x1f) as u8;
+    let fsf = (s, 8 >> ((op >> 21) & 3));
+    let ftf = (t, 8 >> ((op >> 23) & 3));
+    let none = (0, 0);
+    let vi = |r: u8| 1u16 << (r & 0xf);
+    let flags = OpInfo::fmac(none, [none; 2]);
+    let ialu = OpInfo { pipe: Pipe::Ialu, ..OpInfo::default() };
+    let loaded = OpInfo { cycles: 4, vi: vi(t), ..ialu };
+    let branch = |vi: u16| OpInfo { pipe: Pipe::Branch, vi, ..OpInfo::default() };
+    let fdiv = |cycles: u8, vf_read: [Fields; 2]| OpInfo {
+        pipe: Pipe::Fdiv,
+        vf_read,
+        cycles,
+        starts: true,
+        ..OpInfo::default()
+    };
+    let efu = |cycles: u8, read: Fields| OpInfo {
+        pipe: Pipe::Efu,
+        vf_read: [read, none],
+        cycles,
+        starts: true,
+        ..OpInfo::default()
+    };
+    match op >> 25 {
+        0x00 => OpInfo::fmac((t, mask), [none; 2]),      // LQ
+        0x01 => OpInfo::fmac(none, [(s, mask), none]),   // SQ
+        0x04 => loaded,                                  // ILW
+        0x05 | 0x08 | 0x09 => ialu,                      // ISW, IADDIU, ISUBIU
+        0x11 => OpInfo { writes_clip: true, ..flags },   // FCSET
+        0x15 => OpInfo { writes_status: true, ..flags }, // FSSET
+        // The flag tests.
+        0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1a..=0x1c => flags,
+        0x20 | 0x21 => branch(0),             // B, BAL
+        0x24 | 0x25 => branch(vi(s)),         // JR, JALR
+        0x28 | 0x29 => branch(vi(s) | vi(t)), // IBEQ, IBNE
+        0x2c..=0x2f => branch(vi(s)),
+        0x40 if op & 0x3c != 0x3c => ialu, // IADD, ISUB, IADDI, IAND, IOR
+        0x40 => match ((op >> 4) & 0x7c) | (op & 3) {
+            0x30 if t == 0 => OpInfo::default(),
+            0x30 => OpInfo::fmac((t, mask), [(s, mask), none]), // MOVE
+            // MR32 reads each field's neighbour.
+            0x31 => OpInfo::fmac((t, mask), [(s, (mask >> 1) | ((mask << 3) & 8)), none]),
+            0x34 | 0x36 | 0x3d | 0x40 | 0x41 | 0x64 => OpInfo::fmac((t, mask), [none; 2]),
+            0x35 | 0x37 => OpInfo::fmac(none, [(s, mask), none]), // SQI, SQD
+            0x38 => fdiv(7, [fsf, ftf]),                          // DIV
+            0x39 => fdiv(7, [none, ftf]),                         // SQRT
+            0x3a => fdiv(13, [fsf, ftf]),                         // RSQRT
+            0x3b => OpInfo { pipe: Pipe::Fdiv, ..OpInfo::default() }, // WAITQ
+            0x3c | 0x42 | 0x43 => OpInfo::fmac(none, [fsf, none]), // MTIR, RINIT, RXOR
+            0x3e => loaded,                                       // ILWR
+            0x3f | 0x68 | 0x69 => ialu,                           // ISWR, XTOP, XITOP
+            0x70 => efu(11, (s, mask)),                           // ESADD
+            0x71 | 0x72 => efu(18, (s, mask)),                    // ERSADD, ELENG
+            0x73 => efu(24, (s, mask)),                           // ERLENG
+            0x74 | 0x75 => efu(54, (s, mask)),                    // EATANxy, EATANxz
+            0x76 => efu(12, (s, mask)),                           // ESUM
+            0x78 | 0x7a => efu(12, fsf),                          // ESQRT, ERCPR
+            0x79 => efu(18, fsf),                                 // ERSQRT
+            0x7b => OpInfo { pipe: Pipe::Efu, ..OpInfo::default() }, // WAITP
+            0x7c => efu(29, fsf),                                 // ESIN
+            0x7d => efu(54, fsf),                                 // EATAN
+            0x7e => efu(44, fsf),                                 // EEXP
+            // XGKICK and undefined codes.
+            _ => OpInfo::default(),
+        },
+        _ => OpInfo::default(),
+    }
+}
+
+/// Flags and `Q`/`P` as the latest operations computed them, before they
+/// are visible.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Pending {
+    pub(super) mac: u16,
+    /// Z/S/U/O of the last FMAC operation (bits 0..4), I/D of the last
+    /// FDIV (4..6) and the sticky bits of the last `FSSET` (6..12).
+    pub(super) status: u16,
+    pub(super) clip: u32,
+    pub(super) q: u32,
+    pub(super) p: u32,
+}
+
+/// One instruction pair in the FMAC pipeline, until its flags are
+/// written back.
+#[derive(Debug, Clone, Copy)]
+struct Fmac {
+    start: u64,
+    writes_clip: bool,
+    writes_status: bool,
+    flags: Pending,
+}
+
+/// An FDIV or EFU operation in flight.
+#[derive(Debug, Clone, Copy)]
+struct Timed {
+    start: u64,
+    cycles: u64,
+    value: u32,
+    status: u16,
+}
+
+/// The value a VI register had before the previous instruction wrote it.
+#[derive(Debug, Clone, Copy)]
+struct ViBackup {
+    register: usize,
+    value: u16,
+    cycles: u8,
+}
+
+/// The registers results are written back to.
+pub(super) struct Visible<'a> {
+    pub(super) mac: &'a mut u16,
+    pub(super) status: &'a mut u16,
+    pub(super) clip: &'a mut u32,
+    pub(super) q: &'a mut u32,
+    pub(super) p: &'a mut u32,
+}
+
+/// Pipeline state of one VU.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Pipeline {
+    /// Cycles executed, stalls included.
+    cycle: u64,
+    pub(super) pending: Pending,
+    fmac: VecDeque<Fmac>,
+    /// For each VF register field (x first), the cycle from which its
+    /// latest FMAC result can be read.
+    vf_ready: [[u64; 4]; 32],
+    fdiv: Option<Timed>,
+    efu: Option<Timed>,
+    /// `ILW`/`ILWR` results not yet usable by branches: (start, cycles,
+    /// VI mask).
+    loads: VecDeque<(u64, u64, u16)>,
+    vi_backup: Option<ViBackup>,
+}
+
+impl Pipeline {
+    /// Starts the cycle of the next instruction pair and waits out the
+    /// stalls of its operations. Returns the cycles the pair takes.
+    pub(super) fn begin(&mut self, upper: &OpInfo, lower: &OpInfo) -> u64 {
+        let before = self.cycle;
+        self.cycle += 1;
+        self.wait_for_fields(&upper.vf_read);
+        self.wait_for_fields(&lower.vf_read);
+        match lower.pipe {
+            Pipe::Fdiv => {
+                if let Some(fdiv) = self.fdiv {
+                    self.cycle = self.cycle.max(fdiv.start + fdiv.cycles);
+                }
+            }
+            Pipe::Efu => {
+                // The stall ends a cycle before P is written, but nothing
+                // can read P in that cycle, so PCSX2 writes it early.
+                if let Some(efu) = self.efu.as_mut() {
+                    efu.cycles -= 1;
+                    self.cycle = self.cycle.max(efu.start + efu.cycles);
+                }
+            }
+            Pipe::Branch => {
+                let tested = |load: &&(u64, u64, u16)| load.2 & lower.vi != 0;
+                if let Some(ready) = self.loads.iter().filter(tested).map(|l| l.0 + l.1).max() {
+                    self.cycle = self.cycle.max(ready);
+                }
+            }
+            Pipe::None | Pipe::Fmac | Pipe::Ialu => {}
+        }
+        let elapsed = self.cycle - before;
+        if let Some(backup) = self.vi_backup.as_mut() {
+            backup.cycles = backup.cycles.saturating_sub(elapsed.min(255) as u8);
+        }
+        elapsed
+    }
+
+    /// Waits until no FMAC operation in flight still owes one of `reads`.
+    #[inline]
+    fn wait_for_fields(&mut self, reads: &[Fields; 2]) {
+        for &(register, mask) in reads {
+            let ready = &self.vf_ready[usize::from(register & 0x1f)];
+            for (k, &at) in ready.iter().enumerate() {
+                if mask & (8 >> k) != 0 {
+                    self.cycle = self.cycle.max(at);
+                }
+            }
+        }
+    }
+
+    /// Writes back every result due by the current cycle.
+    pub(super) fn write_back(&mut self, visible: &mut Visible<'_>) {
+        while self.fmac.front().is_some_and(|e| self.cycle - e.start >= FMAC_LATENCY) {
+            let entry = self.fmac.pop_front().expect("checked above");
+            apply_flags(&entry, visible);
+        }
+        if self.fdiv.is_some_and(|e| self.cycle - e.start >= e.cycles) {
+            apply_fdiv(self.fdiv.take().expect("checked above"), visible);
+        }
+        if self.efu.is_some_and(|e| self.cycle - e.start >= e.cycles) {
+            *visible.p = self.efu.take().expect("checked above").value;
+        }
+        while self.loads.front().is_some_and(|&(start, cycles, _)| self.cycle - start >= cycles) {
+            self.loads.pop_front();
+        }
+    }
+
+    /// Enters the pair just executed into the pipelines.
+    pub(super) fn enter(&mut self, upper: &OpInfo, lower: &OpInfo) {
+        if upper.pipe == Pipe::Fmac || lower.pipe == Pipe::Fmac {
+            for info in [upper, lower] {
+                let (register, mask) = info.vf_write;
+                // VF0 is constant: never waited for.
+                if info.pipe == Pipe::Fmac && register != 0 {
+                    let ready = &mut self.vf_ready[usize::from(register & 0x1f)];
+                    for (k, at) in ready.iter_mut().enumerate() {
+                        if mask & (8 >> k) != 0 {
+                            *at = self.cycle + FMAC_LATENCY;
+                        }
+                    }
+                }
+            }
+            self.fmac.push_back(Fmac {
+                start: self.cycle,
+                writes_clip: upper.writes_clip || lower.writes_clip,
+                writes_status: lower.writes_status,
+                flags: self.pending,
+            });
+        }
+        if lower.starts {
+            let timed = |value: u32| Timed {
+                start: self.cycle,
+                cycles: u64::from(lower.cycles),
+                value,
+                status: self.pending.status,
+            };
+            match lower.pipe {
+                Pipe::Fdiv => self.fdiv = Some(timed(self.pending.q)),
+                Pipe::Efu => self.efu = Some(timed(self.pending.p)),
+                _ => {}
+            }
+        }
+        if lower.pipe == Pipe::Ialu && lower.cycles > 0 {
+            self.loads.push_back((self.cycle, u64::from(lower.cycles), lower.vi));
+        }
+    }
+
+    /// Writes back everything still in flight (end of a program, or after
+    /// a macro-mode operation).
+    pub(super) fn finish(&mut self, visible: &mut Visible<'_>) {
+        if let Some(fdiv) = self.fdiv.take() {
+            apply_fdiv(fdiv, visible);
+        }
+        if let Some(efu) = self.efu.take() {
+            *visible.p = efu.value;
+        }
+        for entry in self.fmac.drain(..) {
+            apply_flags(&entry, visible);
+        }
+        self.loads.clear();
+        self.vi_backup = None;
+        self.vf_ready = [[0; 4]; 32];
+    }
+
+    /// Remembers `register`'s `value` before a write that the next
+    /// instruction's branch must not see. Back-to-back writes keep the
+    /// value from before the first.
+    pub(super) fn backup_vi(&mut self, register: usize, value: u16) {
+        match self.vi_backup.as_mut() {
+            Some(backup) if backup.cycles > 0 && backup.register == register => {
+                backup.cycles = VI_BACKUP_CYCLES;
+            }
+            _ => {
+                self.vi_backup = Some(ViBackup { register, value, cycles: VI_BACKUP_CYCLES });
+            }
+        }
+    }
+
+    /// The value of `register` a conditional branch sees, if it is not
+    /// the current one.
+    pub(super) fn branch_vi(&self, register: usize) -> Option<u16> {
+        self.vi_backup.filter(|b| b.cycles > 0 && b.register == register).map(|b| b.value)
+    }
+}
+
+/// FMAC write-back: MAC flags, the Z/S/U/O status bits with their sticky
+/// copies (or the sticky bits of an `FSSET`), and the clip flags if the
+/// pair set them.
+fn apply_flags(entry: &Fmac, visible: &mut Visible<'_>) {
+    let flags = entry.flags;
+    if entry.writes_clip {
+        *visible.clip = flags.clip;
+    }
+    let fmac = flags.status & 0xf;
+    *visible.status = if entry.writes_status {
+        (*visible.status & 0x30) | (flags.status & 0xfc0) | fmac
+    } else {
+        (*visible.status & 0xff0) | fmac | (fmac << 6)
+    };
+    *visible.mac = flags.mac;
+}
+
+/// FDIV write-back: `Q` and the I/D status bits with their sticky copies.
+fn apply_fdiv(fdiv: Timed, visible: &mut Visible<'_>) {
+    *visible.q = fdiv.value;
+    let bits = fdiv.status & 0x30;
+    *visible.status = (*visible.status & !0x30) | bits | (bits << 6);
+}

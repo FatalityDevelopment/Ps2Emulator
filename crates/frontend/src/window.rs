@@ -7,8 +7,10 @@
 //! emulation never waits for the window and the window never waits for a
 //! slow emulator.
 //!
-//! The title shows emulated fields per second, speed relative to a real
-//! NTSC console and the EE program counter. Escape or closing the window
+//! Emulation is paced to a real NTSC console: a field that finishes early
+//! waits for its time, and one that finishes late does not make the next
+//! ones hurry to catch up. The title shows emulated fields per second,
+//! speed relative to a real console and the EE program counter. Escape or closing the window
 //! stops emulation; the caller then prints the usual report.
 //!
 //! Console text also goes to a console window ([`crate::console`]), over
@@ -42,7 +44,7 @@ use crate::{
 /// Initial window size (the OSD's display size).
 const WIDTH: usize = 640;
 const HEIGHT: usize = 448;
-/// Real NTSC field rate, for the speed percentage.
+/// Real NTSC field rate, for pacing and the speed percentage.
 const NTSC_FIELDS_PER_SECOND: f64 = 59.94;
 /// How often the title statistics refresh.
 const TITLE_INTERVAL: Duration = Duration::from_millis(500);
@@ -54,7 +56,7 @@ struct Update {
     ee_pc: u32,
     /// Fields emulated so far.
     fields: u64,
-    /// EE instructions executed so far.
+    /// EE cycles run so far.
     executed: u64,
 }
 
@@ -68,13 +70,13 @@ struct Image {
 pub(crate) struct Outcome {
     pub(crate) system: System,
     pub(crate) result: Result<(), EeError>,
-    /// EE instructions executed.
+    /// EE cycles run.
     pub(crate) executed: u64,
     /// Wall-clock time spent emulating.
     pub(crate) seconds: f64,
 }
 
-/// Runs `system` for up to `steps` EE instructions while showing its
+/// Runs `system` for up to `steps` EE cycles while showing its
 /// display in a window titled `name`.
 pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, String> {
     let options = WindowOptions {
@@ -171,9 +173,9 @@ fn show(
             if elapsed >= TITLE_INTERVAL {
                 let seconds = elapsed.as_secs_f64();
                 let rate = (update.fields - last_fields) as f64 / seconds;
-                let mips = (update.executed - last_executed) as f64 / seconds / 1e6;
+                let mhz = (update.executed - last_executed) as f64 / seconds / 1e6;
                 window.set_title(&format!(
-                    "ps2 - {name} | {rate:.1} fields/s ({:.0}% speed) | {mips:.1} MIPS | EE pc {:08x}",
+                    "ps2 - {name} | {rate:.1} fields/s ({:.0}% speed) | EE {mhz:.1} MHz | EE pc {:08x}",
                     100.0 * rate / NTSC_FIELDS_PER_SECOND,
                     update.ee_pc,
                 ));
@@ -188,7 +190,8 @@ fn show(
     Ok(())
 }
 
-/// The worker: runs one field at a time until `steps`, an error or `stop`.
+/// The worker: runs one field at a time, no faster than a real console,
+/// until `steps`, an error or `stop`.
 fn emulate(
     mut system: System,
     steps: u64,
@@ -203,6 +206,8 @@ fn emulate(
     let mut remaining = steps;
     let mut fields = 0;
     let mut result = Ok(());
+    let field_time = Duration::from_secs_f64(1.0 / NTSC_FIELDS_PER_SECOND);
+    let mut due = Instant::now();
     while remaining > 0 && result.is_ok() && !stop.load(Ordering::Relaxed) {
         let chunk = field.min(remaining);
         if let Some(port) = system.bus.sio2.pad_mut(0) {
@@ -229,6 +234,12 @@ fn emulate(
         // A full channel means the window has not shown the last frame
         // yet; drop this one rather than wait.
         let _ = sender.try_send(update);
+        due += field_time;
+        let now = Instant::now();
+        match due.checked_duration_since(now) {
+            Some(early) => thread::sleep(early),
+            None => due = now,
+        }
     }
     Outcome {
         executed: system.ee.cycles() - start,

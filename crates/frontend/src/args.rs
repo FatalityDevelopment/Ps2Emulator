@@ -2,24 +2,35 @@
 
 use std::path::PathBuf;
 
+use crate::input::Press;
+
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
-            [--steps N] [--trace N] [--window]
+            [--steps N] [--trace N] [--window | --interactive]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
   ps2 bench [--steps N]
   ps2 bench-gs [--steps N]
+  ps2 bench-vu [--steps N]
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
-                     frames to draw for bench-gs (default: 100)
+                     frames to draw for bench-gs (default: 100), programs to run for
+                     bench-vu (default: 2000)
   --trace N          print the last N executed instructions when execution stops
   --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
   --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
                      defaults if missing, saved on exit
   --disc <path>      ISO disc image to insert into the drive
   --screenshot <path> write the displayed frame as a PPM image when execution stops
+  --screenshot-every N  also write <path>-<k>.ppm every N instructions (without --window)
+  --press <list>     tap controller port 1 buttons without a window: button@step,...
+                     (cross@21g,start@25g; numbers take k, m and g suffixes)
+  --interactive      read commands from standard input instead of running --steps:
+                     run <count>, tap <button>[,<button>...], shot <path>,
+                     regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
+                     trace <count>, hot <count>, quit
   --window           show the display live; runs until the window is closed (or N steps)";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +45,8 @@ pub(crate) enum Command {
     Bench,
     /// GS rasterizer throughput; `steps` counts frames.
     BenchGs,
+    /// VU interpreter throughput; `steps` counts program runs.
+    BenchVu,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +58,13 @@ pub(crate) struct Args {
     pub(crate) nvram: Option<PathBuf>,
     pub(crate) disc: Option<PathBuf>,
     pub(crate) screenshot: Option<PathBuf>,
+    /// Instructions between periodic screenshots.
+    pub(crate) screenshot_every: Option<u64>,
+    /// Scripted button presses.
+    pub(crate) presses: Vec<Press>,
     pub(crate) window: bool,
+    /// Take commands from standard input.
+    pub(crate) interactive: bool,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -55,7 +74,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let (mut steps, mut trace, mut bios, mut memcard, mut disc) = (None, 0, None, None, None);
     let mut screenshot = None;
     let mut window = false;
+    let mut interactive = false;
     let mut nvram = None;
+    let (mut screenshot_every, mut presses) = (None, Vec::new());
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -67,7 +88,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--nvram" => nvram = Some(PathBuf::from(value("--nvram")?)),
             "--disc" => disc = Some(PathBuf::from(value("--disc")?)),
             "--screenshot" => screenshot = Some(PathBuf::from(value("--screenshot")?)),
+            "--screenshot-every" => {
+                screenshot_every = Some(number(&value("--screenshot-every")?)?.max(1));
+            }
+            "--press" => {
+                for press in value("--press")?.split(',') {
+                    presses.push(Press::parse(press, number)?);
+                }
+            }
             "--window" => window = true,
+            "--interactive" => interactive = true,
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -79,18 +109,56 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         "elf" => (Command::Elf { path: path()?, bios }, 100_000_000),
         "bench" => (Command::Bench, 200_000_000),
         "bench-gs" => (Command::BenchGs, 100),
+        "bench-vu" => (Command::BenchVu, 2000),
         other => return Err(format!("unknown command `{other}`")),
     };
-    if window && (trace > 0 || matches!(command, Command::Bench | Command::BenchGs)) {
+    if window
+        && (trace > 0 || matches!(command, Command::Bench | Command::BenchGs | Command::BenchVu))
+    {
         return Err("--window works with `bios` and `elf`, without --trace".into());
+    }
+    if window && (screenshot_every.is_some() || !presses.is_empty()) {
+        return Err("--press and --screenshot-every work without --window".into());
+    }
+    let scripted = screenshot_every.is_some() || !presses.is_empty() || trace > 0 || window;
+    if interactive && (scripted || !matches!(command, Command::Bios { .. } | Command::Elf { .. })) {
+        return Err("--interactive works with `bios` and `elf`, on its own".into());
+    }
+    if screenshot_every.is_some() && screenshot.is_none() {
+        return Err("--screenshot-every needs --screenshot <path>".into());
     }
     // A window runs until it is closed unless a step count is given.
     let steps = steps.unwrap_or(if window { u64::MAX } else { default_steps });
-    Ok(Args { command, steps, trace, memcard, nvram, disc, screenshot, window })
+    Ok(Args {
+        command,
+        steps,
+        trace,
+        memcard,
+        nvram,
+        disc,
+        screenshot,
+        screenshot_every,
+        presses,
+        window,
+        interactive,
+    })
 }
 
-fn number(text: &str) -> Result<u64, String> {
-    text.replace('_', "").parse().map_err(|_| format!("invalid number `{text}`"))
+/// A count; `_` separators and the suffixes `k`, `m` and `g` (thousands,
+/// millions, billions) are accepted.
+pub(crate) fn number(text: &str) -> Result<u64, String> {
+    let digits = text.replace('_', "").to_ascii_lowercase();
+    let (digits, scale) = match digits.chars().last() {
+        Some('k') => (&digits[..digits.len() - 1], 1_000),
+        Some('m') => (&digits[..digits.len() - 1], 1_000_000),
+        Some('g') => (&digits[..digits.len() - 1], 1_000_000_000),
+        _ => (digits.as_str(), 1),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or(format!("invalid number `{text}`"))
 }
 
 #[cfg(test)]
@@ -114,7 +182,10 @@ mod tests {
                 nvram: None,
                 disc: None,
                 screenshot: None,
+                screenshot_every: None,
+                presses: Vec::new(),
                 window: false,
+                interactive: false,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -134,6 +205,22 @@ mod tests {
         assert!(parse_str("fly").is_err());
         assert!(parse_str("bench --window").is_err());
         assert!(parse_str("bios b.bin --window --trace 5").is_err());
+        assert!(parse_str("bios b.bin --window --press cross@5").is_err());
+        assert!(parse_str("bios b.bin --screenshot-every 5").is_err());
+        assert!(parse_str("bios b.bin --interactive --window").is_err());
+        assert!(parse_str("bench --interactive").is_err());
+        assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
+    }
+
+    #[test]
+    fn parses_scripted_input_and_number_suffixes() {
+        let args = parse_str("bios b.bin --steps 2g --press cross@1500m,start@3k").unwrap();
+        assert_eq!(args.steps, 2_000_000_000);
+        assert_eq!(args.presses.len(), 2);
+        assert_eq!((args.presses[0].at, args.presses[1].at), (1_500_000_000, 3_000));
+        let args = parse_str("bios b.bin --screenshot s.ppm --screenshot-every 1g").unwrap();
+        assert_eq!(args.screenshot_every, Some(1_000_000_000));
+        assert!(parse_str("bios b.bin --steps 99999999999g").is_err());
     }
 
     #[test]

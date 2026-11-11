@@ -108,8 +108,11 @@ crates/
              system maps VU memory at 0x1100_0000, VIF registers/FIFOs, and
              runs DMA channels 0/1 in `system/src/vif_dma.rs`. `Vu` is
              the micro-mode interpreter (`micro/`: upper/lower ops, PCSX2
-             pair rules, no timing model); VIF `MSCAL` runs it to the E
-             bit at once and `XGKICK` streams PATH1 packets to the GS.
+             pair rules; `micro/pipeline.rs` models flag, Q/P and VI
+             latencies and stalls, which vertex loops rely on); VIF
+             `MSCAL` runs it to the E bit at once, pausing at each
+             `XGKICK` so the PATH1 packet is read before its buffer is
+             reused. Each GIF path has its own packet parser in the GS.
   ipu/       ps2-ipu: the IPU — registers, MSB-first checkpointed input
              bitstream (`bitstream.rs`), MPEG-2 VLC tables (`vlc/`,
              generated from PCSX2's tables), block decode/IDCT (`mpeg.rs`),
@@ -153,13 +156,25 @@ per-step work.
 
 Status: the SCPH-70012 (v2.00 USA) BIOS boots the OSD to the "PS2" logo
 (~3 billion EE instructions); the IOP console shows each module it loads.
+With a configured NVRAM (`--nvram`; a blank one stops at the BIOS's
+"Select language" screen) SOCOM II boots from disc: menus, FMVs with
+streamed audio pacing them, briefing, mission load and the first mission
+itself (in-engine intro, then player control with HUD; ~90 billion
+instructions) render correctly. Next: speed (~30 MIPS overall, far from
+full speed) and SPU2 voices (989snd logs errors, no sound output).
+
+Debugging long boots: `ps2 bios ... --interactive` keeps the emulator
+alive and takes `run`/`tap`/`shot`/`regs`/`dma`/`dis`/`mem`/`io`/`trace`
+commands on stdin (`frontend/src/repl.rs`); feed it with
+`tail -f commands.txt | ps2 ...` and append commands as you go.
+`--press` and `--screenshot-every` script a run from power-on, but input
+timing drifts between runs (the RTC starts at host time).
 
 
 1. SPU2 voices (KON/ENDX and voice IRQA hits) once drivers wait on them;
    CD audio needs BIN/CUE images (ISO has no audio tracks).
    All IOP-side register files the BIOS touches at boot now exist.
-2. VU timing (Q/P latency, flag
-   delays, concurrent VU execution) where games depend on it. GS leftovers:
+2. Concurrent VU execution where games depend on it. GS leftovers:
    mipmapping, dithering, antialiasing, local→host transfers.
    VIF0/VIF1, VU micro and macro mode (COP2), PATH1/2/3, scratchpad
    DMA (`spr_dma.rs`) and the IPU (`crates/ipu`, `ipu_dma.rs`) are done.

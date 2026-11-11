@@ -27,6 +27,10 @@ pub mod control {
     pub const CMSAR1: usize = 31;
 }
 
+/// Opcode of the micro-mode lower operations whose low 25 bits the macro
+/// encodings share (for their pipeline information).
+const MICRO_SPECIAL: u32 = 0x40 << 25;
+
 /// A VU0 control write that concerns VU1 (the caller owns VU1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vu1Request {
@@ -44,8 +48,12 @@ impl Vu {
             0x00..=0x2f => {
                 let result = self.upper(op);
                 self.commit(result);
+                self.settle_macro(op, true);
             }
-            0x30..=0x35 => self.integer_arithmetic(Fields::decode(op)),
+            0x30..=0x35 => {
+                self.integer_arithmetic(Fields::decode(op));
+                self.settle_macro(MICRO_SPECIAL | (op & 0x01ff_ffff), false);
+            }
             0x38 => self.call_microprogram(Some((op >> 6) & 0x7fff), memory),
             0x39 => self.call_microprogram(Some(u32::from(self.cmsar0)), memory),
             0x3c..=0x3f => {
@@ -53,10 +61,12 @@ impl Vu {
                 if index < 0x30 {
                     let result = self.upper(op);
                     self.commit(result);
+                    self.settle_macro(op, true);
                 } else {
-                    // VU0 has no XGKICK; any output is dropped.
-                    let mut out = Vec::new();
-                    self.lower_special(index, Fields::decode(op), field_mask(op), memory, &mut out);
+                    self.lower_special(index, Fields::decode(op), field_mask(op), memory);
+                    // VU0 has no XGKICK.
+                    self.kick = None;
+                    self.settle_macro(MICRO_SPECIAL | (op & 0x01ff_ffff), false);
                 }
             }
             _ => {}
@@ -98,11 +108,14 @@ impl Vu {
             0 | control::MAC | control::TPC | control::VPU_STAT => {}
             n @ 1..=15 => self.vi[n] = value as u16,
             // Only the sticky bits are writable.
-            control::STATUS => self.status = (self.status & 0x3f) | (value & 0xfc0) as u16,
-            control::CLIP => self.clip = value & 0xff_ffff,
+            control::STATUS => {
+                let status = (self.status & 0x3f) | (value & 0xfc0) as u16;
+                self.set_flags(status, self.clip, self.q);
+            }
+            control::CLIP => self.set_flags(self.status, value & 0xff_ffff, self.q),
             control::R => self.r = (value & 0x7f_ffff) | super::ONE,
             control::I => self.i = value,
-            control::Q => self.q = value,
+            control::Q => self.set_flags(self.status, self.clip, value),
             control::CMSAR0 => self.cmsar0 = value as u16,
             control::FBRST => {
                 if value & 2 != 0 {

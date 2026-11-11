@@ -101,6 +101,44 @@ fn polling_loop_sees_the_interrupt_before_the_handler_clears_it() {
 }
 
 #[test]
+fn spinning_on_intc_stat_skips_to_the_next_event() {
+    const ANDI: u32 = 0x0c;
+    const ADDIU: u32 = 0x09;
+    const T2: u32 = 10;
+    const T3: u32 = 11;
+    let vblank = 1 << Interrupt::VblankStart as u16;
+    let mut system = system();
+    // Interrupts stay disabled: the loop alone waits for VBLANK_START,
+    // counting its iterations in t3.
+    let program = [
+        i(LUI, 0, T0, 0xb001),
+        i(LW, T0, T2, 0xf000), // loop: poll I_STAT
+        i(ADDIU, T3, T3, 1),
+        i(ANDI, T2, T2, vblank),
+        i(BEQ, T2, 0, 0xfffc),
+        0,
+    ];
+    let mut code = program.to_vec();
+    code.extend(SPIN);
+    load(&mut system, CODE, &code);
+    system.ee.cop0_mut().write(cop0_reg::STATUS, 0x7000_0000);
+    system.ee.set_pc(CODE);
+
+    let timing = VideoTiming::NTSC;
+    let first_vblank = timing.field_cycles - timing.vblank_cycles;
+    let spin = CODE + 4 * program.len() as u32;
+    system.run(first_vblank - 20).unwrap();
+    assert!(system.ee.pc() < spin, "still waiting just before vertical blank");
+    system.run(40).unwrap();
+    assert!((spin..=spin + 4).contains(&system.ee.pc()), "left the loop at vertical blank");
+    // Without skipping the loop would run first_vblank / 5 times. With
+    // it, each event batch (an IOP sync every 256 cycles) lets through
+    // the iterations of the grace period and one more.
+    let iterations = system.ee.gpr(T3 as usize) as u64;
+    assert!(iterations < first_vblank / 5 / 20, "{iterations} iterations");
+}
+
+#[test]
 fn timer_counts_through_the_bus() {
     let mut system = system();
     // T0_MODE = CUE (bus clock), then read T0_COUNT after a delay.

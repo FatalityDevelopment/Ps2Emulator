@@ -112,6 +112,12 @@ impl Ee {
         (0..count).try_for_each(|_| self.step(bus))
     }
 
+    /// Whether the next instruction is a branch delay slot (execution
+    /// then continues at the branch target, not after [`Ee::pc`]).
+    pub fn in_branch_delay(&self) -> bool {
+        self.branch_pending
+    }
+
     /// Address of the next instruction to execute.
     pub fn pc(&self) -> u32 {
         self.pc
@@ -180,9 +186,18 @@ impl Ee {
         &mut self.scratchpad
     }
 
-    /// Number of instructions executed since reset.
+    /// EE cycles since reset: one per instruction executed, plus the
+    /// cycles idle loops skipped ([`Ee::skip_to`]).
     pub fn cycles(&self) -> u64 {
         self.cop0.cycle
+    }
+
+    /// Moves the clock forward to `cycle` without executing anything, as
+    /// if the current idle loop had run until then. Stops early at the
+    /// next COP0 event (a `Count`/`Compare` match or a pending interrupt),
+    /// which is then taken at the right time.
+    pub fn skip_to(&mut self, cycle: u64) {
+        self.cop0.cycle = self.cop0.cycle.max(cycle.min(self.cop0.next_event));
     }
 
     /// Drives the INT0 line (interrupt controller, `Cause.IP2`).
