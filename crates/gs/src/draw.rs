@@ -9,9 +9,9 @@
 //! mipmapping and other frame formats (such draws are counted in
 //! [`DrawState::skipped`]).
 
-use crate::memory::{Buffer, LocalMemory, psm};
+use crate::memory::{Buffer, LocalMemory, Row, Scanline, WordRow, Words, psm};
 use crate::pixel::{self, AlphaFail};
-use crate::texture::{Clut, Sampler, Tex0, Texture, TextureState};
+use crate::texture::{Clut, Sampler, Tap, Tex0, Texture, TextureState};
 
 /// General-purpose register addresses (A+D / REGLIST).
 pub mod reg {
@@ -112,8 +112,9 @@ struct Vertex {
 }
 
 impl Vertex {
-    fn rgba(&self) -> [u8; 4] {
-        std::array::from_fn(|k| self.values[k].clamp(0.0, 255.0) as u8)
+    /// The colour as packed RGBA (red in the low byte).
+    fn rgba(&self) -> u32 {
+        pack_colour(|k| self.values[k])
     }
 
     /// The same vertex with another vertex's colour (flat shading).
@@ -193,6 +194,8 @@ pub struct DrawState {
     queue: Vec<Vertex>,
     /// First vertex of a fan.
     fan_origin: Option<Vertex>,
+    /// Scratch space for the per-column texture taps of a sprite.
+    taps: Vec<Tap>,
     /// Draws skipped because they need unimplemented features.
     pub skipped: u64,
     /// Primitives drawn.
@@ -309,14 +312,19 @@ impl DrawState {
             return;
         }
         if kick {
-            let vertices: Vec<Vertex> = match kind {
+            let mut vertices = [Vertex::default(); 3];
+            let count = match kind {
                 prim::TRIANGLE_FAN => {
                     let origin = self.fan_origin.expect("set above");
-                    vec![origin, self.queue[0], self.queue[1]]
+                    vertices = [origin, self.queue[0], self.queue[1]];
+                    3
                 }
-                _ => self.queue.clone(),
+                _ => {
+                    vertices[..needed].copy_from_slice(&self.queue);
+                    needed
+                }
             };
-            self.draw(kind, &vertices, memory);
+            self.draw(kind, &vertices[..count], memory);
         }
         // Keep history for strips and fans, start over otherwise.
         match kind {
@@ -335,6 +343,7 @@ impl DrawState {
         }
         let attributes = self.attributes();
         let texture = (attributes & attr::TME != 0).then(|| {
+            self.clut.prepare(Tex0(context.tex0), self.texa);
             Sampler::new(TextureState {
                 tex0: Tex0(context.tex0),
                 tex1: context.tex1,
@@ -342,12 +351,15 @@ impl DrawState {
                 texa: self.texa,
             })
         });
-        let mut target = Target::new(memory, &self.clut, context, texture);
-        target.fst = attributes & attr::FST != 0;
-        target.fogcol = (attributes & attr::FGE != 0).then_some(self.fogcol);
-        target.blend = attributes & attr::ABE != 0;
-        target.pabe = self.pabe;
-        target.colclamp = self.colclamp;
+        let settings = Settings {
+            fst: attributes & attr::FST != 0,
+            fogcol: (attributes & attr::FGE != 0).then_some(self.fogcol),
+            blend: attributes & attr::ABE != 0,
+            pabe: self.pabe,
+            colclamp: self.colclamp,
+        };
+        let mut target =
+            Target::new(memory, &self.clut, context, texture, settings, &mut self.taps);
         // Flat shading takes the colour of the last vertex.
         let last = vertices[vertices.len() - 1];
         let flat = |v: Vertex| {
@@ -363,10 +375,9 @@ impl DrawState {
     }
 }
 
-/// The depth buffer of a primitive with depth testing enabled.
+/// The depth test of a primitive with `TEST.ZTE` set.
 #[derive(Debug, Clone, Copy)]
 struct Depth {
-    buffer: Buffer,
     /// Largest storable depth; interpolated Z is clamped to it.
     max: f64,
     /// `TEST.ZTST`.
@@ -383,30 +394,10 @@ struct AlphaTest {
     fail: AlphaFail,
 }
 
-/// A frame buffer being drawn into, with every register a pixel needs
-/// decoded once per primitive.
-struct Target<'a> {
-    memory: &'a mut LocalMemory,
-    clut: &'a Clut,
-    /// Inclusive scissor rectangle in pixels: (x0, x1, y0, y1).
-    scissor: (i32, i32, i32, i32),
-    frame: Buffer,
-    /// The frame holds 16-bit colours.
-    sixteen: bool,
-    /// `FBMSK`: frame bits left unchanged.
-    frame_mask: u32,
-    alpha_test: Option<AlphaTest>,
-    /// `DATE`: the stored alpha bit pixels must match (`DATM`).
-    destination_alpha: Option<bool>,
-    /// Depth test and write, when `ZTE` is set. `ZTE` = 0 is prohibited;
-    /// like PCSX2, it disables both.
-    depth: Option<Depth>,
-    /// `ALPHA`: the blend equation.
-    alpha: u64,
-    /// `FBA`: force bit 7 of the written alpha.
-    fba: bool,
-    /// The texture when `TME` is set.
-    texture: Option<Sampler>,
+/// Drawing state that comes from `PRIM`/`PRMODE` and the registers shared
+/// by both contexts.
+#[derive(Debug, Clone, Copy)]
+struct Settings {
     /// Texture coordinates are `UV` texels rather than `STQ`.
     fst: bool,
     /// `FOGCOL` when fogging (`FGE`).
@@ -419,29 +410,104 @@ struct Target<'a> {
     colclamp: bool,
 }
 
-impl<'a> Target<'a> {
-    fn new(
-        memory: &'a mut LocalMemory,
-        clut: &'a Clut,
-        context: Context,
-        texture: Option<Sampler>,
-    ) -> Self {
+/// The `MODE` parameter of the pixel loops: which operations a shaded
+/// pixel goes through, fixed at compile time.
+///
+/// Deciding these per pixel from [`Ops`] costs about 8 ns a pixel; a loop
+/// compiled for one combination writes a pixel in under 1 ns. The loops
+/// are therefore instantiated once per combination of the three common
+/// operations, plus [`mode::GENERAL`] for everything else.
+mod mode {
+    /// Compare with the stored depth (`GEQUAL` or `GREATER`).
+    pub(super) const DEPTH_TEST: u8 = 1;
+    /// Store the depth.
+    pub(super) const DEPTH_WRITE: u8 = 2;
+    /// Blend with the stored colour.
+    pub(super) const BLEND: u8 = 4;
+    /// Every operation, decided per pixel.
+    pub(super) const GENERAL: u8 = 8;
+}
+
+/// Calls pixel loop `$function` instantiated for the scanline type and
+/// operations `$ops` needs.
+macro_rules! dispatch {
+    ($ops:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        match ($ops.word_rows, $ops.mode) {
+            (true, 0) => $function::<WordRow, 0>($($argument),*),
+            (true, 1) => $function::<WordRow, 1>($($argument),*),
+            (true, 2) => $function::<WordRow, 2>($($argument),*),
+            (true, 3) => $function::<WordRow, 3>($($argument),*),
+            (true, 4) => $function::<WordRow, 4>($($argument),*),
+            (true, 5) => $function::<WordRow, 5>($($argument),*),
+            (true, 6) => $function::<WordRow, 6>($($argument),*),
+            (true, 7) => $function::<WordRow, 7>($($argument),*),
+            (true, _) => $function::<WordRow, { mode::GENERAL }>($($argument),*),
+            (false, _) => $function::<Row, { mode::GENERAL }>($($argument),*),
+        }
+    };
+}
+
+/// What happens to a shaded pixel, decoded once per primitive: fog, the
+/// tests, blending and the frame format.
+#[derive(Debug, Clone, Copy)]
+struct Ops {
+    frame: Buffer,
+    /// The depth buffer (unused unless depth testing is on).
+    depth_buffer: Buffer,
+    /// The frame holds 16-bit colours.
+    sixteen: bool,
+    /// `FBMSK`: frame bits left unchanged.
+    frame_mask: u32,
+    alpha_test: Option<AlphaTest>,
+    /// `DATE`: the stored alpha bit pixels must match (`DATM`).
+    destination_alpha: Option<bool>,
+    /// Depth test and write, when `ZTE` is set. `ZTE` = 0 is prohibited;
+    /// like PCSX2, it disables both.
+    depth: Option<Depth>,
+    /// The depth test is `GREATER` rather than `GEQUAL`.
+    depth_greater: bool,
+    /// `ALPHA`: the blend equation.
+    alpha: u64,
+    /// `FBA`: force bit 7 of the written alpha.
+    fba: bool,
+    /// `FOGCOL` when fogging (`FGE`).
+    fogcol: Option<u64>,
+    /// Alpha blending enabled (`ABE`).
+    blend: bool,
+    /// `PABE`: blend only pixels whose source alpha has bit 7 set.
+    pabe: bool,
+    /// `COLCLAMP`: clamp blended colours rather than wrap them.
+    colclamp: bool,
+    /// The [`mode`] bits of the pixel loop to run.
+    mode: u8,
+    /// Frame and depth buffer both store one pixel per word.
+    word_rows: bool,
+}
+
+/// The frame and depth buffer lines a pixel loop is writing to.
+#[derive(Debug, Clone, Copy)]
+struct Lines<R> {
+    frame: R,
+    /// Only read or written when depth testing is on.
+    depth: R,
+}
+
+impl Ops {
+    fn new(context: Context, settings: Settings) -> Self {
         let test = context.test;
         let frame = context.frame_buffer();
+        let depth_buffer = context.depth_buffer();
         let depth = (test & (1 << 16) != 0).then(|| {
-            let buffer = context.depth_buffer();
-            let max = match psm::bits_per_pixel(buffer.psm) {
+            let max = match psm::bits_per_pixel(depth_buffer.psm) {
                 32 => f64::from(u32::MAX),
                 24 => f64::from(0xff_ffffu32),
                 _ => f64::from(0xffffu32),
             };
-            Depth { buffer, max, method: test >> 17, write: !context.depth_masked() }
+            Depth { max, method: (test >> 17) & 3, write: !context.depth_masked() }
         });
-        Self {
-            memory,
-            clut,
-            scissor: context.scissor(),
+        let mut ops = Self {
             frame,
+            depth_buffer,
             sixteen: psm::bits_per_pixel(frame.psm) == 16,
             frame_mask: context.frame_mask(),
             alpha_test: (test & 1 != 0).then(|| AlphaTest {
@@ -453,49 +519,120 @@ impl<'a> Target<'a> {
             destination_alpha: (test & (1 << 14) != 0 && frame.psm != psm::CT24)
                 .then_some(test & (1 << 15) != 0),
             depth,
+            depth_greater: depth.is_some_and(|depth| depth.method == 3),
             alpha: context.alpha,
             fba: context.fba,
-            texture,
-            fst: false,
-            fogcol: None,
-            blend: false,
-            pabe: false,
-            colclamp: false,
+            fogcol: settings.fogcol,
+            blend: settings.blend,
+            pabe: settings.pabe,
+            colclamp: settings.colclamp,
+            mode: mode::GENERAL,
+            word_rows: WordRow::supports(frame.psm) && WordRow::supports(depth_buffer.psm),
+        };
+        ops.mode = ops.select_mode();
+        ops
+    }
+
+    /// The [`mode`] bits for these operations: the specialised loops cover
+    /// an optional `GEQUAL`/`GREATER` depth test, depth writes and
+    /// blending into a frame of whole-word pixels.
+    fn select_mode(&self) -> u8 {
+        let plain = self.alpha_test.is_none()
+            && self.destination_alpha.is_none()
+            && !self.fba
+            && self.frame_mask == 0
+            && !(self.blend && self.pabe);
+        let depth = match self.depth {
+            None => Some(0),
+            Some(depth) => {
+                let write = if depth.write { mode::DEPTH_WRITE } else { 0 };
+                match depth.method {
+                    1 => Some(write),
+                    2 | 3 => Some(mode::DEPTH_TEST | write),
+                    // NEVER draws nothing; not worth a loop of its own.
+                    _ => None,
+                }
+            }
+        };
+        match depth {
+            Some(depth) if plain && self.word_rows => {
+                depth | if self.blend { mode::BLEND } else { 0 }
+            }
+            _ => mode::GENERAL,
         }
     }
 
-    /// Shades and writes one pixel with interpolated `values`.
-    #[inline]
-    fn plot(&mut self, x: i32, y: i32, values: &[f64; value::COUNT]) {
-        // The scissor's minimum is never negative, so this also rejects
-        // pixels left of or above the frame.
-        let (x0, x1, y0, y1) = self.scissor;
-        if x < x0 || x > x1 || y < y0 || y > y1 {
-            return;
-        }
-        let vertex = Vertex { x, y, values: *values }.rgba();
-        let rgba = match self.texture {
-            Some(sampler) => {
-                let (s, t, q) = (values[value::S], values[value::T], values[value::Q]);
-                let (u, v) = if self.fst {
-                    (s, t)
-                } else {
-                    let (width, height) = sampler.size();
-                    (s / q * width, t / q * height)
-                };
-                let texture = Texture { memory: self.memory, clut: self.clut, sampler };
-                texture.shade(u, v, q, vertex)
-            }
-            None => vertex,
-        };
-        let mut rgba = match self.fogcol {
-            Some(fogcol) => pixel::fog(rgba, values[value::F] as u8, fogcol),
+    /// The buffer lines of scanline `y`.
+    #[inline(always)]
+    fn lines<R: Scanline>(&self, y: i32) -> Lines<R> {
+        Lines { frame: R::new(self.frame, y as u32), depth: R::new(self.depth_buffer, y as u32) }
+    }
+
+    /// Applies fog with coefficient `f`, if fogging is on.
+    #[inline(always)]
+    fn fogged(&self, rgba: u32, f: u8) -> u32 {
+        match self.fogcol {
+            Some(fogcol) => pixel::fog(rgba, f, fogcol),
             None => rgba,
-        };
+        }
+    }
+
+    /// An interpolated Z as stored in the depth buffer (0 without one).
+    #[inline(always)]
+    fn depth_value(&self, z: f64) -> u32 {
+        match self.depth {
+            Some(depth) => z.clamp(0.0, depth.max) as u32,
+            None => 0,
+        }
+    }
+
+    /// Runs the per-pixel operations selected by `MODE` on shaded pixel
+    /// `x` of `lines` (inside the scissor) and writes it. `colour` is
+    /// packed RGBA; `z` comes from [`Ops::depth_value`].
+    #[inline(always)]
+    fn write<R: Scanline, const MODE: u8>(
+        &self,
+        words: &mut Words,
+        lines: &Lines<R>,
+        x: u32,
+        mut colour: u32,
+        z: u32,
+    ) {
+        if MODE & mode::GENERAL != 0 {
+            return self.write_general(words, lines, x, colour, z);
+        }
+        if MODE & mode::DEPTH_TEST != 0 {
+            let stored = lines.depth.read(words, x);
+            if z < stored || (self.depth_greater && z == stored) {
+                return;
+            }
+        }
+        if MODE & mode::DEPTH_WRITE != 0 {
+            lines.depth.write(words, x, z, 0);
+        }
+        if MODE & mode::BLEND != 0 {
+            let destination = expand_frame(lines.frame.read(words, x), self.frame.psm);
+            colour = pixel::blend(colour, destination, self.alpha, self.colclamp);
+        }
+        lines.frame.write(words, x, colour, 0);
+    }
+
+    /// Every per-pixel operation in hardware order: alpha test,
+    /// destination alpha test, depth test, alpha blending and `FBA`.
+    #[inline(always)]
+    fn write_general<R: Scanline>(
+        &self,
+        words: &mut Words,
+        lines: &Lines<R>,
+        x: u32,
+        mut colour: u32,
+        z: u32,
+    ) {
+        let alpha = (colour >> 24) as u8;
         let (mut write_frame, mut write_depth) = (true, true);
         let mut keep = self.frame_mask;
         if let Some(test) = self.alpha_test
-            && !pixel::alpha_test(test.method, rgba[3], test.reference)
+            && !pixel::alpha_test(test.method, alpha, test.reference)
         {
             match test.fail {
                 AlphaFail::Keep => return,
@@ -508,12 +645,10 @@ impl<'a> Target<'a> {
             }
         }
 
-        let (x, y) = (x as u32, y as u32);
-        let frame = self.frame;
-        let blend = self.blend && !(self.pabe && rgba[3] < 0x80);
+        let blend = self.blend && !(self.pabe && alpha < 0x80);
         // The stored pixel is only needed for DATE and blending.
         let stored = if self.destination_alpha.is_some() || (write_frame && blend) {
-            self.memory.read(frame, x, y)
+            lines.frame.read(words, x)
         } else {
             0
         };
@@ -525,12 +660,13 @@ impl<'a> Target<'a> {
             }
         }
         if let Some(depth) = self.depth {
-            let z = values[value::Z].clamp(0.0, depth.max) as u32;
-            if !pixel::depth_test(depth.method, z, self.memory.read(depth.buffer, x, y)) {
+            // ALWAYS needs no stored depth; the others read it.
+            if depth.method != 1 && !pixel::depth_test(depth.method, z, lines.depth.read(words, x))
+            {
                 return;
             }
             if write_depth && depth.write {
-                self.memory.write(depth.buffer, x, y, z, 0);
+                lines.depth.write(words, x, z, 0);
             }
         }
         if !write_frame {
@@ -538,18 +674,211 @@ impl<'a> Target<'a> {
         }
 
         if blend {
-            let destination = expand_frame(stored, frame.psm);
-            rgba = pixel::blend(rgba, destination, self.alpha, self.colclamp);
+            let destination = expand_frame(stored, self.frame.psm);
+            colour = pixel::blend(colour, destination, self.alpha, self.colclamp);
         }
         if self.fba {
-            rgba[3] |= 0x80;
+            colour |= 0x8000_0000;
         }
-        let (colour, keep) = if self.sixteen {
-            (to_16(u32::from_le_bytes(rgba)), to_16(keep))
+        let (colour, keep) =
+            if self.sixteen { (to_16(colour), to_16(keep)) } else { (colour, keep) };
+        lines.frame.write(words, x, colour, keep);
+    }
+}
+
+/// How a primitive's pixels get their colour before [`Ops`]: the vertex
+/// colour alone or combined with a texture.
+#[derive(Clone, Copy)]
+struct Shading<'a> {
+    clut: &'a Clut,
+    /// The texture when `TME` is set.
+    sampler: Option<&'a Sampler>,
+    /// Texture coordinates are `UV` texels rather than `STQ`.
+    fst: bool,
+}
+
+impl Shading<'_> {
+    /// The vertex colour combined with the texture at `S`/`T`/`Q` (or `UV`
+    /// texels with `FST`), if texturing is on.
+    #[inline(always)]
+    fn shade(&self, words: &Words, vertex: u32, s: f64, t: f64, q: f64) -> u32 {
+        let Some(sampler) = self.sampler else { return vertex };
+        let (u, v) = if self.fst {
+            (s, t)
         } else {
-            (u32::from_le_bytes(rgba), keep)
+            let (width, height) = sampler.size();
+            let scale = 1.0 / q;
+            (s * scale * width, t * scale * height)
         };
-        self.memory.write(frame, x, y, colour, keep);
+        Texture { words, clut: self.clut, sampler }.shade(u, v, q, vertex)
+    }
+}
+
+/// A run of pixels on one line whose attributes change linearly.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    /// Scanline, first pixel and number of pixels.
+    y: i32,
+    x: i32,
+    count: i32,
+    /// Attributes at the first pixel and their change per pixel.
+    first: [f64; value::COUNT],
+    step: [f64; value::COUNT],
+    /// Colour, depth and fog coefficient when they are the same for every
+    /// pixel, so they are not interpolated.
+    colour: Option<u32>,
+    z: Option<u32>,
+    fog: Option<u8>,
+}
+
+/// One line of a sprite textured with `UV` coordinates.
+#[derive(Clone, Copy)]
+struct SpriteLine<'a> {
+    y: i32,
+    /// First pixel; `taps` holds the texels of each column from there on.
+    x: i32,
+    taps: &'a [Tap],
+    /// The texels of the line.
+    v: Tap,
+    /// Bilinear rather than nearest filtering.
+    linear: bool,
+    /// Vertex colour, fog coefficient and depth of the sprite.
+    vertex: u32,
+    fog: u8,
+    z: u32,
+}
+
+// The pixel loops are never inlined: each is compiled once per `MODE` on
+// its own, where the compiler has registers to spare. Inlined into their
+// callers they shared one huge stack frame and every pixel shuffled its
+// state through memory.
+
+/// Writes one colour and depth to pixels `columns` of scanline `y`.
+#[inline(never)]
+fn fill_span<R: Scanline, const MODE: u8>(
+    ops: &Ops,
+    words: &mut Words,
+    y: i32,
+    columns: std::ops::Range<i32>,
+    colour: u32,
+    z: u32,
+) {
+    let lines = ops.lines::<R>(y);
+    for x in columns {
+        ops.write::<R, MODE>(words, &lines, x as u32, colour, z);
+    }
+}
+
+/// Draws a line of a sprite textured with `UV` coordinates.
+#[inline(never)]
+fn sprite_span<R: Scanline, const MODE: u8>(
+    ops: &Ops,
+    clut: &Clut,
+    sampler: &Sampler,
+    words: &mut Words,
+    line: &SpriteLine,
+) {
+    let lines = ops.lines::<R>(line.y);
+    let SpriteLine { v, linear, vertex, fog, z, .. } = *line;
+    for (x, &u) in (line.x..).zip(line.taps) {
+        let texture = Texture { words, clut, sampler };
+        let texel = if linear { texture.bilinear(u, v) } else { texture.fetch(u.first, v.first) };
+        let rgba = ops.fogged(texture.apply(texel, vertex), fog);
+        ops.write::<R, MODE>(words, &lines, x as u32, rgba, z);
+    }
+}
+
+/// Shades and writes the pixels of `span`.
+#[inline(never)]
+fn shaded_span<R: Scanline, const MODE: u8>(
+    ops: &Ops,
+    shading: &Shading,
+    words: &mut Words,
+    span: &Span,
+) {
+    let lines = ops.lines::<R>(span.y);
+    let Span { first, step, .. } = *span;
+    let fogging = ops.fogcol.is_some();
+    let mut n = 0.0;
+    for x in span.x..span.x + span.count {
+        let at = |k: usize| first[k] + step[k] * n;
+        let mut rgba = match span.colour {
+            Some(rgba) => rgba,
+            None => pack_colour(at),
+        };
+        rgba = shading.shade(words, rgba, at(value::S), at(value::T), at(value::Q));
+        if fogging {
+            rgba = ops.fogged(rgba, span.fog.unwrap_or_else(|| at(value::F) as u8));
+        }
+        let z = span.z.unwrap_or_else(|| ops.depth_value(at(value::Z)));
+        ops.write::<R, MODE>(words, &lines, x as u32, rgba, z);
+        n += 1.0;
+    }
+}
+
+/// A frame buffer being drawn into, with every register a pixel needs
+/// decoded once per primitive.
+struct Target<'a> {
+    memory: &'a mut LocalMemory,
+    clut: &'a Clut,
+    /// Inclusive scissor rectangle in pixels: (x0, x1, y0, y1).
+    scissor: (i32, i32, i32, i32),
+    ops: Ops,
+    /// The texture when `TME` is set.
+    texture: Option<Sampler>,
+    /// Texture coordinates are `UV` texels rather than `STQ`.
+    fst: bool,
+    /// Scratch space for the per-column texture taps of a sprite.
+    taps: &'a mut Vec<Tap>,
+}
+
+impl<'a> Target<'a> {
+    fn new(
+        memory: &'a mut LocalMemory,
+        clut: &'a Clut,
+        context: Context,
+        texture: Option<Sampler>,
+        settings: Settings,
+        taps: &'a mut Vec<Tap>,
+    ) -> Self {
+        Self {
+            memory,
+            clut,
+            scissor: context.scissor(),
+            ops: Ops::new(context, settings),
+            texture,
+            fst: settings.fst,
+            taps,
+        }
+    }
+
+    /// Shades and writes the pixels of `span`.
+    fn draw_span(&mut self, span: &Span) {
+        let shading = Shading { clut: self.clut, sampler: self.texture.as_ref(), fst: self.fst };
+        let words = self.memory.words_mut();
+        dispatch!(self.ops, shaded_span(&self.ops, &shading, words, span));
+    }
+
+    /// Shades and writes one pixel with attributes `values` (points and
+    /// lines).
+    fn plot(&mut self, x: i32, y: i32, values: &[f64; value::COUNT]) {
+        // The scissor's minimum is never negative, so this also rejects
+        // pixels left of or above the frame.
+        let (x0, x1, y0, y1) = self.scissor;
+        if x < x0 || x > x1 || y < y0 || y > y1 {
+            return;
+        }
+        let step = [0.0; value::COUNT];
+        self.draw_span(&Span {
+            y,
+            x,
+            count: 1,
+            first: *values,
+            step,
+            colour: None,
+            z: None,
+            fog: None,
+        });
     }
 
     fn point(&mut self, v: Vertex) {
@@ -565,17 +894,64 @@ impl<'a> Target<'a> {
         let (sx0, sx1, sy0, sy1) = self.scissor;
         let columns = ceil(x0).max(sx0)..ceil(x1).min(sx1 + 1);
         let rows = ceil(y0).max(sy0)..ceil(y1).min(sy1 + 1);
-        let mut values = b.values;
-        for y in rows {
-            let ty = f64::from(y * 16 - a.y) / f64::from(b.y - a.y);
-            values[value::T] = a.values[value::T] + (b.values[value::T] - a.values[value::T]) * ty;
-            for x in columns.clone() {
-                let tx = f64::from(x * 16 - a.x) / f64::from(b.x - a.x);
-                for k in [value::S, value::Q] {
-                    values[k] = a.values[k] + (b.values[k] - a.values[k]) * tx;
-                }
-                self.plot(x, y, &values);
+        if columns.is_empty() || rows.is_empty() {
+            return;
+        }
+        let across = |x: i32| f64::from(x * 16 - a.x) / f64::from(b.x - a.x);
+        let down = |y: i32| f64::from(y * 16 - a.y) / f64::from(b.y - a.y);
+        let lerp = |k: usize, t: f64| a.values[k] + (b.values[k] - a.values[k]) * t;
+        let ops = self.ops;
+        let vertex = b.rgba();
+        let fog = b.values[value::F] as u8;
+        let z = ops.depth_value(b.values[value::Z]);
+
+        let Some(sampler) = self.texture else {
+            let rgba = ops.fogged(vertex, fog);
+            let words = self.memory.words_mut();
+            for y in rows {
+                dispatch!(ops, fill_span(&ops, words, y, columns.clone(), rgba, z));
             }
+            return;
+        };
+        if !self.fst {
+            // Perspective coordinates: S and Q change along a line, T
+            // from line to line.
+            let mut span = Span {
+                y: 0,
+                x: columns.start,
+                count: columns.len() as i32,
+                first: b.values,
+                step: [0.0; value::COUNT],
+                colour: Some(vertex),
+                z: Some(z),
+                fog: Some(fog),
+            };
+            for k in [value::S, value::Q] {
+                span.first[k] = lerp(k, across(columns.start));
+                span.step[k] = (b.values[k] - a.values[k]) * 16.0 / f64::from(b.x - a.x);
+            }
+            for y in rows {
+                span.y = y;
+                span.first[value::T] = lerp(value::T, down(y));
+                self.draw_span(&span);
+            }
+            return;
+        }
+        // Texel coordinates (`UV`): U depends on the column only and V on
+        // the line only, so each is resolved to texels once.
+        let linear = sampler.linear(1.0);
+        let clut = self.clut;
+        let words = self.memory.words_mut();
+        let texture = Texture { words, clut, sampler: &sampler };
+        self.taps.clear();
+        let taps_of = |x: i32| texture.tap(0, lerp(value::S, across(x)), linear);
+        self.taps.extend(columns.clone().map(taps_of));
+        for y in rows {
+            let v =
+                Texture { words, clut, sampler: &sampler }.tap(1, lerp(value::T, down(y)), linear);
+            let line =
+                SpriteLine { y, x: columns.start, taps: self.taps, v, linear, vertex, fog, z };
+            dispatch!(ops, sprite_span(&ops, clut, &sampler, words, &line));
         }
     }
 
@@ -592,8 +968,11 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// Edge-function rasterizer sampling pixel centres (top-left rule),
-    /// interpolating every attribute barycentrically.
+    /// Edge-function rasterizer sampling pixel centres (top-left rule).
+    ///
+    /// Attributes are affine in window space, so each line evaluates them
+    /// barycentrically at its first covered pixel and steps from there by
+    /// the constant per-pixel gradient.
     fn triangle(&mut self, a: Vertex, b: Vertex, c: Vertex) {
         let area = edge(a, b, c.x, c.y);
         if area == 0 {
@@ -611,49 +990,90 @@ impl<'a> Target<'a> {
         }
         let edges = [Edge::new(b, c), Edge::new(c, a), Edge::new(a, b)];
         let area = area as f64;
-        // Edge values at the first pixel of the row, stepped exactly.
+        // Attributes as offsets from `a`, which keeps flat values exact,
+        // and their change per pixel to the right.
+        let base = a.values;
+        let to_b: [f64; value::COUNT] = std::array::from_fn(|k| b.values[k] - base[k]);
+        let to_c: [f64; value::COUNT] = std::array::from_fn(|k| c.values[k] - base[k]);
+        let (step_b, step_c) = (edges[1].step_x as f64 / area, edges[2].step_x as f64 / area);
+        // Attributes equal at all three vertices need no interpolation.
+        let constant = |k: usize| to_b[k] == 0.0 && to_c[k] == 0.0;
+        let mut span = Span {
+            y: 0,
+            x: 0,
+            count: 0,
+            first: base,
+            step: std::array::from_fn(|k| to_b[k] * step_b + to_c[k] * step_c),
+            colour: (0..=value::A).all(constant).then(|| a.rgba()),
+            z: constant(value::Z).then(|| self.ops.depth_value(base[value::Z])),
+            fog: constant(value::F).then(|| base[value::F] as u8),
+        };
+
+        let covered =
+            |w: &[i64; 3]| edges[0].covers(w[0]) && edges[1].covers(w[1]) && edges[2].covers(w[2]);
+        let advance = |w: &mut [i64; 3]| {
+            for (w, e) in w.iter_mut().zip(&edges) {
+                *w += e.step_x;
+            }
+        };
+        // Edge values at the first pixel of the line, stepped exactly.
         let mut row = edges.map(|e| e.at(left * 16, top * 16));
         for y in top..=bottom {
             let mut w = row;
-            for x in left..=right {
-                if edges[0].covers(w[0]) && edges[1].covers(w[1]) && edges[2].covers(w[2]) {
-                    // Offsets from `a` keep flat values exact.
-                    let (l1, l2) = (w[1] as f64 / area, w[2] as f64 / area);
-                    let values = std::array::from_fn(|k| {
-                        let base = a.values[k];
-                        base + (b.values[k] - base) * l1 + (c.values[k] - base) * l2
-                    });
-                    self.plot(x, y, &values);
-                }
-                for (w, e) in w.iter_mut().zip(&edges) {
-                    *w += e.step_x;
-                }
-            }
             for (w, e) in row.iter_mut().zip(&edges) {
                 *w += e.step_y;
             }
+            // A line of a triangle is one run of pixels: find its ends.
+            let mut x = left;
+            while x <= right && !covered(&w) {
+                advance(&mut w);
+                x += 1;
+            }
+            if x > right {
+                continue;
+            }
+            let (l1, l2) = (w[1] as f64 / area, w[2] as f64 / area);
+            span.x = x;
+            while x <= right && covered(&w) {
+                advance(&mut w);
+                x += 1;
+            }
+            span.y = y;
+            span.count = x - span.x;
+            span.first = std::array::from_fn(|k| base[k] + to_b[k] * l1 + to_c[k] * l2);
+            self.draw_span(&span);
         }
     }
 }
 
-/// A stored frame-buffer pixel as RGBA for blending: 16-bit colours expand
-/// with zero low bits and alpha 0 or 0x80; 24-bit frames read alpha 0x80.
-fn expand_frame(stored: u32, format: u8) -> [u8; 4] {
+/// Packs the four colour channels given by `channel` (R, G, B, A as
+/// 0..=255 values; out-of-range ones clamp) into an RGBA word.
+#[inline(always)]
+fn pack_colour(channel: impl Fn(usize) -> f64) -> u32 {
+    let byte = |k: usize| u32::from(channel(k).clamp(0.0, 255.0) as u8);
+    byte(0) | (byte(1) << 8) | (byte(2) << 16) | (byte(3) << 24)
+}
+
+/// A stored frame-buffer pixel as packed RGBA for blending: 16-bit
+/// colours expand with zero low bits and alpha 0 or 0x80; 24-bit frames
+/// read alpha 0x80.
+#[inline(always)]
+fn expand_frame(stored: u32, format: u8) -> u32 {
     match format {
-        psm::CT24 => {
-            let [r, g, b, _] = stored.to_le_bytes();
-            [r, g, b, 0x80]
-        }
+        psm::CT32 => stored,
+        psm::CT24 => (stored & 0x00ff_ffff) | 0x8000_0000,
         _ if psm::bits_per_pixel(format) == 16 => {
-            let channel = |shift: u32| (((stored >> shift) & 0x1f) << 3) as u8;
-            let alpha = if stored & 0x8000 != 0 { 0x80 } else { 0 };
-            [channel(0), channel(5), channel(10), alpha]
+            ((stored & 0x1f) << 3)
+                | ((stored & 0x3e0) << 6)
+                | ((stored & 0x7c00) << 9)
+                | ((stored & 0x8000) << 16)
         }
-        _ => stored.to_le_bytes(),
+        _ => stored,
     }
 }
 
 /// Converts a 32-bit RGBA colour (or `FBMSK`) to 5:5:5:1.
+#[inline(always)]
 fn to_16(colour: u32) -> u32 {
     ((colour >> 3) & 0x1f)
         | ((colour >> 6) & 0x3e0)
@@ -700,7 +1120,7 @@ impl Edge {
     }
 
     /// Whether a pixel with edge value `w` is on the inner side.
-    #[inline]
+    #[inline(always)]
     fn covers(&self, w: i64) -> bool {
         w > 0 || (w == 0 && self.top_left)
     }
@@ -1099,6 +1519,6 @@ mod tests {
         let memory = scene();
         let written = memory.words().iter().filter(|&&word| word != 0).count();
         assert!(written > 200_000, "the scene covers most of the frame ({written} words)");
-        assert_eq!(checksum(&memory), 6_587_464_666_638_115_407);
+        assert_eq!(checksum(&memory), 7_600_288_849_354_633_043);
     }
 }

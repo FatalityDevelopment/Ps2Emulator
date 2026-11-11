@@ -114,10 +114,30 @@ and the median of ~9 short runs each.
 | GS change | `bench-gs` best / median (ns/pixel) |
 |---|---|
 | Scissor-clipped sprites, per-primitive state decoding, incremental edge functions, fixed texture filter, CT32/Z32 memory fast path (output bit-identical) | 123.3 → 81.3 / 209.9 → 159.3 |
+| Span rasterizer (attributes stepped along a line), packed `u32` colours, page offset tables, pixel loops compiled per mode (`draw.rs` `mode`, `dispatch!`) over `WordRow` scanlines, `Texels` texture layouts | 92.2 → 24.0 / 106.3 → 30.5 |
 
-Next GS steps: fixed-point span stepping instead of per-pixel `f64`
-barycentrics (matches the hardware DDA; changes rounding), row/column
-swizzle offset tables, per-state specialised pixel loops, then threads.
+The same change took the 1.5 G-instruction BIOS boot from 13.0 to 26.7
+MIPS with a byte-identical final frame. Span stepping rounds differently
+from per-pixel barycentrics: the pinned test scene changed in 46 of its
+words, each by 1 in a colour or alpha byte of an interpolated triangle.
+
+Next GS steps: profile `bench-gs` by kind of pixel (untextured fills are
+at 1–3 ns; the textured paths are where the remaining time should be),
+fixed-point attribute stepping instead of `f64`, then threads.
+
+GS rules learned:
+- A pixel loop that decides its operations per pixel from runtime state
+  costs ~8 ns a pixel; the same loop compiled for one combination costs
+  under 1 ns. Specialise with const generics and pick the instance once
+  per primitive (`dispatch!`); keep a general instance as the reference.
+- Pixel loops are `#[inline(never)]`. Inlined into the primitive setup
+  they share one stack frame, run out of registers and spill their state
+  every pixel (15 ns for a plain fill instead of 2).
+- Local memory is a fixed-size array (`Words`), so masked indices need no
+  bounds checks.
+- Check a GS change against `draw::tests::rasterizer_output_is_unchanged`.
+  If the checksum moves, dump the scene from both builds and diff the
+  words before re-pinning it, and say in the commit what changed.
 
 Rules learned from this round:
 - Hot paths must not return `Result` when they cannot fail: it blocked
