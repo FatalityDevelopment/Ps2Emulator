@@ -36,6 +36,11 @@ const SP: usize = 29;
 /// instruction, 8 cycles let a poll loop of up to 8 instructions read the
 /// bit once before the exception.
 const INT0_DELAY: u64 = 8;
+/// Longest idle loop body (in instructions, branch and delay slot
+/// excluded) that [`System::in_idle_loop`] recognises; PCSX2 uses 10.
+const IDLE_LOOP_MAX: u32 = 10;
+/// `BEQ zero, zero, offset` (`B offset`), offset in the low 16 bits.
+const BRANCH_ALWAYS: u32 = 0x1000_0000;
 
 /// A PlayStation 2.
 #[derive(Debug)]
@@ -80,9 +85,9 @@ impl System {
     /// pending input-line changes (both signalled through the scheduler).
     #[inline]
     pub fn step(&mut self) -> Result<(), EeError> {
-        let now = self.ee.cycles();
+        let mut now = self.ee.cycles();
         if now >= self.bus.scheduler.next_deadline() {
-            self.run_events(now);
+            now = self.run_events(now);
         }
         self.bus.now = now;
         self.ee.step(&mut self.bus)
@@ -93,9 +98,11 @@ impl System {
         self.timing
     }
 
-    /// Executes up to `count` EE instructions, stopping at the first error.
+    /// Runs for `count` EE cycles (fewer instructions when idle loops are
+    /// skipped), stopping at the first error.
     pub fn run(&mut self, count: u64) -> Result<(), EeError> {
-        for _ in 0..count {
+        let end = self.ee.cycles().saturating_add(count);
+        while self.ee.cycles() < end {
             self.step()?;
         }
         Ok(())
@@ -128,9 +135,17 @@ impl System {
     }
 
     /// Delivers every event due at `now`, then runs EE DMA started since
-    /// the last batch (a `CHCR` start wakes the scheduler).
+    /// the last batch (a `CHCR` start wakes the scheduler). An EE spinning
+    /// on `INTC_STAT` first skips ahead to the next event. Returns the
+    /// (possibly later) current cycle.
     #[cold]
-    fn run_events(&mut self, now: u64) {
+    fn run_events(&mut self, now: u64) -> u64 {
+        let now = if std::mem::take(&mut self.bus.idle) || self.in_idle_loop() {
+            self.ee.skip_to(self.bus.scheduler.earliest());
+            self.ee.cycles()
+        } else {
+            now
+        };
         // VIF first: it may mask PATH3 or feed PATH2 ahead of the GIF DMA.
         self.run_spr_dma();
         self.run_ipu_dma();
@@ -181,6 +196,45 @@ impl System {
             }
         }
         self.sync_lines(now);
+        self.bus.last_events = now;
+        now
+    }
+
+    /// Whether the EE is in a loop of `NOP`s closed by an unconditional
+    /// branch, such as the kernel's idle thread (`0x81fc0`), which only an
+    /// interrupt can leave. Like PCSX2's wait loop detection, time in it
+    /// can be skipped up to the next event. Checked once per event batch:
+    /// the first batch in the loop sees it and the rest skip.
+    fn in_idle_loop(&self) -> bool {
+        // In a delay slot the words after `pc` are not what runs next.
+        if self.ee.in_branch_delay() {
+            return false;
+        }
+        let pc = self.ee.pc() & 0x1fff_ffff;
+        let ram = self.bus.ram.as_slice();
+        let word = |addr: u32| {
+            let at = addr as usize;
+            ram.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+        };
+        for n in 0..=IDLE_LOOP_MAX {
+            let at = pc + 4 * n;
+            match word(at) {
+                Some(0) => continue,
+                Some(op) if op & 0xffff_0000 == BRANCH_ALWAYS && word(at + 4) == Some(0) => {
+                    // The loop runs from the target to the branch, all NOPs
+                    // (those before `pc` too).
+                    let back = (i32::from(op as u16 as i16) + 1) * -4;
+                    let target = at.wrapping_sub(back as u32);
+                    let body = at.wrapping_sub(target) / 4;
+                    return back >= 0
+                        && body <= IDLE_LOOP_MAX
+                        && target <= pc
+                        && (target..pc).step_by(4).all(|addr| word(addr) == Some(0));
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Runs the IOP until it has caught up with EE cycle `now`.
@@ -213,5 +267,41 @@ impl System {
         }
         self.ee.set_int1(bus.dmac.int1());
         self.ee.set_cpcond0(bus.dmac.cpcond0());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BIOS_SIZE;
+
+    fn system_running(code: &[u32], pc: u32) -> System {
+        let mut system = System::new(Bios::new(vec![0; BIOS_SIZE]).unwrap());
+        for (n, &word) in code.iter().enumerate() {
+            let at = 0x1000 + 4 * n;
+            system.bus.ram.as_mut_slice()[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        system.ee.set_pc(0x8000_1000 + 4 * pc);
+        system
+    }
+
+    #[test]
+    fn recognises_loops_only_an_interrupt_can_leave() {
+        // The kernel's idle thread: six NOPs, `B` back to the first, NOP.
+        let kernel = [0, 0, 0, 0, 0, 0, BRANCH_ALWAYS | 0xfff9, 0];
+        assert!(system_running(&kernel, 0).in_idle_loop());
+        assert!(system_running(&kernel, 4).in_idle_loop(), "from inside the body");
+        assert!(system_running(&[BRANCH_ALWAYS | 0xffff, 0], 0).in_idle_loop(), "B to itself");
+
+        let mut counting = kernel;
+        counting[2] = 0x2508_0001; // ADDIU t0, t0, 1
+        assert!(!system_running(&counting, 3).in_idle_loop(), "the body does work");
+        let mut conditional = kernel;
+        conditional[6] = 0x1100_fff9; // BEQ t0, zero
+        assert!(!system_running(&conditional, 0).in_idle_loop(), "the branch can fall through");
+        let mut slot = kernel;
+        slot[7] = 0x2508_0001;
+        assert!(!system_running(&slot, 0).in_idle_loop(), "the delay slot does work");
+        assert!(!system_running(&[BRANCH_ALWAYS | 0x0002, 0, 0, 0], 0).in_idle_loop(), "forward");
     }
 }

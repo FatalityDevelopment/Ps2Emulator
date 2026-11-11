@@ -341,6 +341,7 @@ dependencies = [
  "ps2-gs",
  "ps2-sio2",
  "ps2-system",
+ "ps2-vu",
 ]
 
 [[package]]

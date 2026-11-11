@@ -44,7 +44,11 @@ fn run(vu: &mut Vu, memory: &mut VuMemory, program: &[(u32, u32)]) -> Vec<VuOutp
     }
     let mut out = Vec::new();
     vu.start(Some(0));
-    vu.run(memory, 10_000, &mut out);
+    for _ in 0..100 {
+        let mut produced = Vec::new();
+        vu.run(memory, 10_000, &mut produced);
+        out.extend(produced);
+    }
     assert!(!vu.running(), "program ended");
     out
 }
@@ -129,7 +133,8 @@ fn branches_have_a_delay_slot_and_e_runs_one_more_pair() {
         &[
             (NOP_UPPER, lo(0x08, 0, 2, 0, 3)), // IADDIU vi2 = vi0 + 3
             (NOP_UPPER, lo(0x40, 0, 1, 1, (1 << 6) | 0x32)), // IADDI vi1 = vi1 + 1
-            (NOP_UPPER, lo(0x29, 0, 2, 1, (-2i32) as u32)), // IBNE vi1, vi2, back to pair 1
+            (NOP_UPPER, NOP_LOWER),
+            (NOP_UPPER, lo(0x29, 0, 2, 1, (-3i32) as u32)), // IBNE vi1, vi2, back to pair 1
             (NOP_UPPER, lo(0x40, 0, 3, 3, (1 << 6) | 0x32)), // delay slot: vi3 += 1
         ],
     );
@@ -151,6 +156,24 @@ fn branches_have_a_delay_slot_and_e_runs_one_more_pair() {
     vu.start(Some(0));
     vu.run(&mut memory, 100, &mut Vec::new());
     assert_eq!((vu.vi[5], vu.vi[6], vu.running()), (7, 0, false));
+}
+
+#[test]
+fn a_branch_right_after_a_vi_write_tests_the_old_value() {
+    let (mut vu, mut memory) = setup();
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, lo(0x08, 0, 2, 0, 3)), // IADDIU vi2 = vi0 + 3
+            (NOP_UPPER, lo(0x40, 0, 1, 1, (1 << 6) | 0x32)), // IADDI vi1 = vi1 + 1
+            (NOP_UPPER, lo(0x29, 0, 2, 1, (-2i32) as u32)), // IBNE vi1, vi2, back to pair 1
+            (NOP_UPPER, lo(0x40, 0, 3, 3, (1 << 6) | 0x32)), // delay slot: vi3 += 1
+        ],
+    );
+    // The branch compares vi1 from before the IADDI, so the loop runs
+    // once more than the register values suggest.
+    assert_eq!((vu.vi[1], vu.vi[3]), (4, 4));
 }
 
 #[test]
@@ -258,12 +281,15 @@ fn clip_judgements_shift_and_fc_tests_read_them() {
         &mut memory,
         &[
             (up2(0x1f, 0b1110, 1, 1), NOP_LOWER),   // CLIP vf1.xyz, vf1.w
-            (NOP_UPPER, lo(0x12, 0, 0, 0, 0b0001)), // FCAND vi1 = clip & +x
+            (NOP_UPPER, lo(0x12, 0, 0, 0, 0b0001)), // FCAND vi1 = clip & +x: not yet
+            (NOP_UPPER, lo(0x08, 0, 3, 1, 0)),      // IADDIU vi3 = vi1
+            (NOP_UPPER, NOP_LOWER),
+            (NOP_UPPER, lo(0x12, 0, 0, 0, 0b0001)), // FCAND, four cycles after the CLIP
             (NOP_UPPER, lo(0x1c, 0, 2, 0, 0)),      // FCGET vi2
         ],
     );
     assert_eq!(vu.clip, 0b00_10_01);
-    assert_eq!((vu.vi[1], vu.vi[2]), (1, 0b1001));
+    assert_eq!((vu.vi[3], vu.vi[1], vu.vi[2]), (0, 1, 0b1001));
     run(&mut vu, &mut memory, &[(up2(0x1f, 0b1110, 1, 1), NOP_LOWER)]);
     assert_eq!(vu.clip, 0b1001_001001, "previous judgement shifted up");
 }
@@ -310,6 +336,8 @@ fn integer_ops_flags_random_efu_and_xgkick() {
             (NOP_UPPER, lo(0x40, 0, 2, 1, (5 << 6) | 0x31)), // ISUB vi5 = vi1 - vi2
             (NOP_UPPER, lo(0x09, 0, 6, 0, 1)),               // ISUBIU vi6 = 0 - 1
             (NOP_UPPER, lo2(0x72, 0b1110, 0, 1)),            // ELENG P = |vf1.xyz|
+            (NOP_UPPER, lo2(0x64, XYZW, 10, 0)),             // MFP vf10: P is not ready
+            (NOP_UPPER, lo2(0x7b, 0, 0, 0)),                 // WAITP
             (NOP_UPPER, lo2(0x64, XYZW, 7, 0)),              // MFP vf7
             (NOP_UPPER, lo2(0x3d, XYZW, 8, 6)),              // MFIR vf8 = vi6 sign-extended
             (NOP_UPPER, lo2(0x40, XYZW, 9, 0)),              // RNEXT vf9
@@ -317,8 +345,100 @@ fn integer_ops_flags_random_efu_and_xgkick() {
         ],
     );
     assert_eq!((vu.vi[3], vu.vi[4], vu.vi[5], vu.vi[6]), (0x0000, 0x0fff, 0xf1e1, 0xffff));
-    assert_eq!(floats(vu.vf[7]), [5.0; 4]);
+    assert_eq!((floats(vu.vf[10]), floats(vu.vf[7])), ([0.0; 4], [5.0; 4]));
     assert_eq!(vu.vf[8], [u32::MAX; 4]);
     assert_eq!(vu.vf[9][0] & 0xff80_0000, 0x3f80_0000, "random in [1, 2)");
     assert_eq!(out, [VuOutput::Kick(0xf0)]);
+}
+
+#[test]
+fn q_keeps_its_old_value_until_the_divide_finishes() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [6.0, 3.0, 2.0, 1.0].map(bits);
+    let div = |fsf: u32, ftf: u32| lo2(0x38, (ftf << 2) | fsf, 1, 1);
+    run(&mut vu, &mut memory, &[(NOP_UPPER, div(0, 1))]); // Q = 6 / 3
+    assert_eq!(f32::from_bits(vu.q), 2.0);
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, div(0, 2)),                     // Q = 6 / 2, seven cycles from now
+            (up(0x1c, X, 0, 1, 2), NOP_LOWER),          // MULq vf2.x = vf1.x * Q: still 2
+            (up(0x1c, X, 0, 1, 3), lo2(0x3b, 0, 0, 0)), // MULq vf3.x | WAITQ: the new Q
+        ],
+    );
+    assert_eq!((floats(vu.vf[2])[0], floats(vu.vf[3])[0]), (12.0, 18.0));
+
+    // A second divide waits for the first, which is then visible.
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (NOP_UPPER, div(0, 1)),            // Q = 2
+            (NOP_UPPER, div(0, 3)),            // Q = 6, after the first completes
+            (up(0x1c, X, 0, 1, 4), NOP_LOWER), // MULq vf4.x: the first quotient
+        ],
+    );
+    assert_eq!(floats(vu.vf[4])[0], 12.0);
+}
+
+#[test]
+fn flags_arrive_four_cycles_late_and_hazards_stall() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1.0; 4].map(bits);
+    vu.vi[5] = 0xffff;
+    let fmand = |t: u32| lo(0x1a, 0, t, 5, 0); // FMAND vi<t> = MAC & vi5
+    let zero = up(0x2c, XYZW, 1, 1, 2); // SUB vf2 = vf1 - vf1: all four Z flags
+    run(
+        &mut vu,
+        &mut memory,
+        &[
+            (zero, NOP_LOWER),
+            (NOP_UPPER, fmand(1)),
+            (NOP_UPPER, fmand(2)),
+            (NOP_UPPER, fmand(3)),
+            (NOP_UPPER, fmand(4)),
+        ],
+    );
+    assert_eq!((vu.vi[1], vu.vi[2], vu.vi[3], vu.vi[4]), (0, 0, 0, 0xf));
+
+    // Reading vf2 right after it is written stalls the pair until the
+    // result is there, by which time its flags are too.
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1.0; 4].map(bits);
+    vu.vi[5] = 0xffff;
+    let max = up(0x2b, XYZW, 2, 2, 3); // MAX vf3 = max(vf2, vf2): no flags of its own
+    run(&mut vu, &mut memory, &[(zero, NOP_LOWER), (max, fmand(1))]);
+    assert_eq!(vu.vi[1], 0xf);
+}
+
+#[test]
+fn xgkick_is_handed_over_after_the_next_pair_and_before_later_stores() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[1] = [1; 4];
+    vu.vf[2] = [2; 4];
+    let store = |fs: u32| lo(0x01, XYZW, 0, fs, 0); // SQ vf<fs>, 0(vi0)
+    for (n, (upper, lower)) in [
+        (NOP_UPPER, lo2(0x6c, 0, 0, 0)), // XGKICK vi0
+        (NOP_UPPER, store(1)),           // still part of the packet
+        (NOP_UPPER, store(2)),           // the next packet being built
+        (NOP_UPPER | E_BIT, NOP_LOWER),
+        (NOP_UPPER, NOP_LOWER),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        memory.write_micro_word(n * 8, lower);
+        memory.write_micro_word(n * 8 + 4, upper);
+    }
+    vu.start(Some(0));
+    let mut out = Vec::new();
+    vu.run(&mut memory, 100, &mut out);
+    assert_eq!(out, [VuOutput::Kick(0)]);
+    assert!(vu.running(), "the program waits for the packet to be read");
+    assert_eq!(memory.read_qword(0), [1; 4]);
+    out.clear();
+    vu.run(&mut memory, 100, &mut out);
+    assert!(out.is_empty() && !vu.running());
+    assert_eq!(memory.read_qword(0), [2; 4]);
 }

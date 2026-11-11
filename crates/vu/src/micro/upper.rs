@@ -117,11 +117,11 @@ impl Vu {
         let mask = field_mask(op);
         let fs = self.vf[((op >> 11) & 0x1f) as usize];
         let ft = self.vf[((op >> 16) & 0x1f) as usize];
-        let second = |k: usize| match operand {
-            Operand::Vector => ft[k],
-            Operand::Broadcast(field) => ft[field],
-            Operand::Q => self.q,
-            Operand::I => self.i,
+        let second = match operand {
+            Operand::Vector => ft,
+            Operand::Broadcast(field) => [ft[field]; 4],
+            Operand::Q => [self.q; 4],
+            Operand::I => [self.i; 4],
         };
         let mut value = [0; 4];
         let mut mac = 0;
@@ -129,7 +129,7 @@ impl Vu {
             if mask & (8 >> k) == 0 {
                 continue;
             }
-            let (a, b) = (fs[k], second(k));
+            let (a, b) = (fs[k], second[k]);
             let exact = match arith {
                 Arith::Max | Arith::Min => {
                     let a_wins =
@@ -184,16 +184,22 @@ impl Vu {
     }
 
     /// `CLIP`: judges fs.xyz against ±|ft.w|, shifting six new bits into
-    /// the clip flags (+x, -x, +y, -y, +z, -z).
+    /// the clip flags (+x, -x, +y, -y, +z, -z). The new judgement joins
+    /// the latest ones, including those still in the pipeline.
+    ///
+    /// Like PCSX2 this compares the bit patterns as sign-magnitude
+    /// integers, with a denormal `w` counting as the largest denormal.
     fn clip(&self, op: u32) -> UpperResult {
         let fs = self.vf[((op >> 11) & 0x1f) as usize];
-        let w = f(self.vf[((op >> 16) & 0x1f) as usize][3]).abs();
+        let w = self.vf[((op >> 16) & 0x1f) as usize][3];
+        let limit = if w & 0x7f80_0000 != 0 { (w & 0x7fff_ffff) as i32 } else { 0x007f_ffff };
         let mut judgement = 0;
         for (k, &bits) in fs.iter().take(3).enumerate() {
-            let value = f(bits);
-            judgement |= (u32::from(value > w) | (u32::from(value < -w) << 1)) << (2 * k);
+            let above = bits as i32 > limit;
+            let below = (bits ^ 0x8000_0000) as i32 > limit;
+            judgement |= (u32::from(above) | (u32::from(below) << 1)) << (2 * k);
         }
-        let clip = ((self.clip << 6) | judgement) & 0xff_ffff;
+        let clip = ((self.pipeline.pending.clip << 6) | judgement) & 0xff_ffff;
         UpperResult { clip: Some(clip), ..UpperResult::default() }
     }
 }

@@ -914,8 +914,11 @@ impl<'a> Target<'a> {
             return;
         };
         if !self.fst {
-            // Perspective coordinates: S and Q change along a line, T
-            // from line to line.
+            // S changes along a line and T from line to line. A sprite has
+            // no perspective: only the second vertex's Q is valid and it
+            // divides the coordinates of both corners (PCSX2's
+            // `ConvertVertexBuffer`: "q(n) isn't valid, you need to take
+            // q(n+1)"), so Q is constant (`first` starts as `b`'s values).
             let mut span = Span {
                 y: 0,
                 x: columns.start,
@@ -926,10 +929,9 @@ impl<'a> Target<'a> {
                 z: Some(z),
                 fog: Some(fog),
             };
-            for k in [value::S, value::Q] {
-                span.first[k] = lerp(k, across(columns.start));
-                span.step[k] = (b.values[k] - a.values[k]) * 16.0 / f64::from(b.x - a.x);
-            }
+            span.first[value::S] = lerp(value::S, across(columns.start));
+            span.step[value::S] =
+                (b.values[value::S] - a.values[value::S]) * 16.0 / f64::from(b.x - a.x);
             for y in rows {
                 span.y = y;
                 span.first[value::T] = lerp(value::T, down(y));
@@ -1305,6 +1307,26 @@ mod tests {
         state.write(reg::RGBAQ, u64::from(2.0f32.to_bits()) << 32, &mut memory);
         state.write(reg::XYZ2, xyz(0, 0), &mut memory);
         assert_eq!(pixel(&memory, 0, 0), 0x8000_0303);
+    }
+
+    #[test]
+    fn stq_sprites_use_the_second_vertex_q_for_both_corners() {
+        let (mut state, mut memory) = state();
+        checker(&mut memory, &mut state);
+        state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::TME, &mut memory);
+        let st = |s: f32, t: f32| u64::from(s.to_bits()) | (u64::from(t.to_bits()) << 32);
+        let q = |q: f32| u64::from(q.to_bits()) << 32;
+        // The first corner's Q (here 0, as games leave it) is ignored:
+        // S, T run 0..2 over the sprite and Q = 2 maps that to 4 texels.
+        state.write(reg::ST, st(0.0, 0.0), &mut memory);
+        state.write(reg::RGBAQ, q(0.0), &mut memory);
+        state.write(reg::XYZ2, xyz(10, 10), &mut memory);
+        state.write(reg::ST, st(2.0, 2.0), &mut memory);
+        state.write(reg::RGBAQ, q(2.0), &mut memory);
+        state.write(reg::XYZ2, xyz(14, 14), &mut memory);
+        assert_eq!(pixel(&memory, 10, 10), 0x8000_0000);
+        assert_eq!(pixel(&memory, 13, 11), 0x8000_0103);
+        assert_eq!(pixel(&memory, 12, 13), 0x8000_0302);
     }
 
     #[test]

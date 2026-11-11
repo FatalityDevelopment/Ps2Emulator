@@ -149,7 +149,8 @@ pub struct Dmac {
     ext: [u32; 16],
     /// Channel registers.
     pub channels: [Channel; 10],
-    /// Number of times each channel was started (transfers not emulated).
+    /// Number of times each channel was started (`STR` going from 0 to 1).
+    /// Also tells a paused transfer from a new one (see `mfifo::ChainState`).
     pub starts: [u64; 10],
 }
 

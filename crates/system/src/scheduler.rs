@@ -94,6 +94,12 @@ impl Scheduler {
         self.next
     }
 
+    /// Cycle of the earliest pending event, even while woken early
+    /// (`u64::MAX` if none).
+    pub fn earliest(&self) -> u64 {
+        self.deadlines.iter().copied().min().unwrap_or(u64::MAX)
+    }
+
     /// Makes the next deadline check succeed immediately, so the owner
     /// runs its event handling (e.g. to propagate a changed signal) without
     /// adding a separate per-step check.

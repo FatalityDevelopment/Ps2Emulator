@@ -9,7 +9,8 @@
 //! GS local→host transfer to `MADR`, as PCSX2's `_VIF1chain` does.
 //!
 //! VIF1 can drain the MFIFO (see [`crate::mfifo`]); it then also pauses
-//! when the ring runs dry.
+//! when the ring runs dry. A normal-mode transfer with a count bypasses the
+//! ring.
 
 use crate::{
     System,
@@ -39,10 +40,19 @@ impl System {
     #[inline(never)]
     fn transfer_vif_dma(&mut self, unit: usize) {
         let channel = self.bus.dmac.channels[unit];
-        let ring = self.mfifo_ring(unit);
-        if !self.bus.vif_dma[unit].active {
-            let last_block = ring.is_none() && !is_chain(&channel);
-            self.bus.vif_dma[unit] = ChainState::start(last_block);
+        let mut ring = self.mfifo_ring(unit);
+        let start = self.bus.dmac.starts[unit];
+        if !self.bus.vif_dma[unit].continues(start) {
+            // A normal-mode transfer with a count is one plain block even
+            // while the MFIFO is enabled (PCSX2's `dmaVIF1` sets `done`):
+            // SOCOM II sends VIF1 packets this way between MFIFO frames.
+            // With no count the MFIFO drain starts from the ring's tags.
+            let last_block = !is_chain(&channel) && (ring.is_none() || channel.qwc > 0);
+            self.bus.vif_dma[unit] = ChainState::start(last_block, start);
+            self.bus.vif_dma[unit].plain = last_block;
+        }
+        if self.bus.vif_dma[unit].plain {
+            ring = None;
         }
         if channel.chcr & DIR_FROM_MEMORY == 0 {
             if unit == 1 {
