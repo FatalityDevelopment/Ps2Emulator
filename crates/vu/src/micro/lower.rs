@@ -17,6 +17,8 @@ pub(super) struct Fields {
     /// Field selectors for FDIV, `MTIR`, `RINIT`, EFU (`fsf`, `ftf`).
     fsf: usize,
     ftf: usize,
+    /// Destination field mask (x = bit 3).
+    mask: u8,
 }
 
 impl Fields {
@@ -28,7 +30,13 @@ impl Fields {
             d: ((op >> 6) & 0x1f) as usize,
             fsf: ((op >> 21) & 3) as usize,
             ftf: ((op >> 23) & 3) as usize,
+            mask: field_mask(op),
         }
+    }
+
+    /// Special function index (opcode 0x40 with bits 2..6 all set).
+    fn function(self) -> u32 {
+        ((self.op >> 4) & 0x7c) | (self.op & 3)
     }
 
     /// Signed 11-bit offset.
@@ -81,154 +89,185 @@ pub(super) fn writes_clip(op: u32) -> bool {
     op >> 25 == 0x11
 }
 
+/// Executes one decoded lower operation: the unit, the operation's fields,
+/// its byte address (for branches) and the unit's memory.
+pub(super) type Handler = fn(&mut Vu, &Fields, u32, &mut VuMemory);
+
+/// Data memory quadword `base + offset` (wrapped by the memory).
+fn address(base: u16, offset: i32) -> usize {
+    (i32::from(base) + offset) as u32 as usize
+}
+
+/// Takes the branch at `pc` to its offset target if `taken`.
+fn branch(vu: &mut Vu, x: &Fields, pc: u32, taken: bool) {
+    if taken {
+        vu.delayed_branch = Some((pc as i32 + 8 + x.imm11() * 8) as u32);
+    }
+}
+
+/// The handler for lower operation `op` (not used with the I bit, where
+/// the lower word is an immediate). Operations are decoded once per micro
+/// address, like the upper ones (see `upper`).
+pub(super) fn handler(op: u32) -> Handler {
+    match op >> 25 {
+        0x00 => |vu, x, _, memory| {
+            let value = memory.read_qword(address(vu.vi[x.s & 0xf], x.imm11()));
+            write_masked(&mut vu.vf[x.t], x.mask, value);
+        },
+        0x01 => |vu, x, _, memory| {
+            let at = address(vu.vi[x.t & 0xf], x.imm11());
+            store(memory, at, x.mask, vu.vf[x.s]);
+        },
+        0x04 => |vu, x, _, memory| {
+            let word = memory.read_qword(address(vu.vi[x.s & 0xf], x.imm11()));
+            vu.set_vi(x.t, first_field(word, x.mask) as u16);
+        },
+        0x05 => |vu, x, _, memory| {
+            let at = address(vu.vi[x.s & 0xf], x.imm11());
+            store(memory, at, x.mask, [u32::from(vu.vi[x.t & 0xf]); 4]);
+        },
+        0x08 => |vu, x, _, _| vu.set_vi_late(x.t, vu.vi[x.s & 0xf].wrapping_add(x.imm15())),
+        0x09 => |vu, x, _, _| vu.set_vi_late(x.t, vu.vi[x.s & 0xf].wrapping_sub(x.imm15())),
+        0x10 => |vu, x, _, _| vu.set_vi(1, u16::from(vu.clip & 0xff_ffff == x.imm24())),
+        0x11 => |vu, x, _, _| vu.pipeline.pending.clip = x.imm24(),
+        0x12 => |vu, x, _, _| vu.set_vi(1, u16::from(vu.clip & x.imm24() != 0)),
+        0x13 => |vu, x, _, _| {
+            vu.set_vi(1, u16::from((vu.clip | x.imm24()) & 0xff_ffff == 0xff_ffff));
+        },
+        0x14 => |vu, x, _, _| vu.set_vi(x.t, u16::from(vu.status & 0xfff == x.imm12())),
+        0x15 => |vu, x, _, _| {
+            let pending = &mut vu.pipeline.pending;
+            pending.status = (pending.status & 0x3f) | (x.imm12() & 0xfc0);
+        },
+        0x16 => |vu, x, _, _| vu.set_vi(x.t, vu.status & x.imm12()),
+        0x17 => |vu, x, _, _| vu.set_vi(x.t, (vu.status | x.imm12()) & 0xfff),
+        0x18 => |vu, x, _, _| vu.set_vi(x.t, u16::from(vu.mac == vu.vi[x.s & 0xf])),
+        0x1a => |vu, x, _, _| vu.set_vi(x.t, vu.mac & vu.vi[x.s & 0xf]),
+        0x1b => |vu, x, _, _| vu.set_vi(x.t, vu.mac | vu.vi[x.s & 0xf]),
+        0x1c => |vu, x, _, _| vu.set_vi(x.t, (vu.clip & 0xfff) as u16),
+        0x20 => |vu, x, pc, _| branch(vu, x, pc, true),
+        0x21 => |vu, x, pc, _| {
+            vu.set_vi(x.t, ((pc + 16) / 8) as u16);
+            branch(vu, x, pc, true);
+        },
+        0x24 => |vu, x, _, _| vu.delayed_branch = Some(u32::from(vu.vi[x.s & 0xf]) * 8),
+        0x25 => |vu, x, pc, _| {
+            let target = u32::from(vu.vi[x.s & 0xf]) * 8;
+            vu.set_vi(x.t, ((pc + 16) / 8) as u16);
+            vu.delayed_branch = Some(target);
+        },
+        0x28 => |vu, x, pc, _| branch(vu, x, pc, vu.branch_vi(x.t) == vu.branch_vi(x.s)),
+        0x29 => |vu, x, pc, _| branch(vu, x, pc, vu.branch_vi(x.t) != vu.branch_vi(x.s)),
+        0x2c => |vu, x, pc, _| branch(vu, x, pc, (vu.branch_vi(x.s) as i16) < 0),
+        0x2d => |vu, x, pc, _| branch(vu, x, pc, (vu.branch_vi(x.s) as i16) > 0),
+        0x2e => |vu, x, pc, _| branch(vu, x, pc, (vu.branch_vi(x.s) as i16) <= 0),
+        0x2f => |vu, x, pc, _| branch(vu, x, pc, (vu.branch_vi(x.s) as i16) >= 0),
+        0x40 => match special(op) {
+            Some(function) => special_handler(function),
+            None => integer_handler(op),
+        },
+        // Undefined: nothing.
+        _ => nop,
+    }
+}
+
+fn nop(_: &mut Vu, _: &Fields, _: u32, _: &mut VuMemory) {}
+
+/// `IADD`, `ISUB`, `IADDI`, `IAND`, `IOR`.
+fn integer_handler(op: u32) -> Handler {
+    match op & 0x3f {
+        0x30 => |vu, x, _, _| {
+            vu.set_vi_late(x.d, vu.vi[x.s & 0xf].wrapping_add(vu.vi[x.t & 0xf]));
+        },
+        0x31 => |vu, x, _, _| {
+            vu.set_vi_late(x.d, vu.vi[x.s & 0xf].wrapping_sub(vu.vi[x.t & 0xf]));
+        },
+        0x32 => |vu, x, _, _| {
+            vu.set_vi_late(x.t, vu.vi[x.s & 0xf].wrapping_add(x.imm5() as u16));
+        },
+        0x34 => |vu, x, _, _| vu.set_vi_late(x.d, vu.vi[x.s & 0xf] & vu.vi[x.t & 0xf]),
+        0x35 => |vu, x, _, _| vu.set_vi_late(x.d, vu.vi[x.s & 0xf] | vu.vi[x.t & 0xf]),
+        _ => nop,
+    }
+}
+
+/// The special lower operations (opcode 0x40, by function index).
+fn special_handler(function: u32) -> Handler {
+    match function {
+        0x30 => |vu, x, _, _| {
+            let fs = vu.vf[x.s];
+            write_masked(&mut vu.vf[x.t], x.mask, fs);
+        },
+        0x31 => |vu, x, _, _| {
+            let fs = vu.vf[x.s];
+            write_masked(&mut vu.vf[x.t], x.mask, [fs[1], fs[2], fs[3], fs[0]]);
+        },
+        0x34 => |vu, x, _, memory| {
+            let is = x.s & 0xf;
+            let value = memory.read_qword(usize::from(vu.vi[is]));
+            write_masked(&mut vu.vf[x.t], x.mask, value);
+            vu.set_vi_late(is, vu.vi[is].wrapping_add(1));
+        },
+        0x35 => |vu, x, _, memory| {
+            let it = x.t & 0xf;
+            store(memory, usize::from(vu.vi[it]), x.mask, vu.vf[x.s]);
+            vu.set_vi_late(it, vu.vi[it].wrapping_add(1));
+        },
+        0x36 => |vu, x, _, memory| {
+            let is = x.s & 0xf;
+            vu.set_vi_late(is, vu.vi[is].wrapping_sub(1));
+            let value = memory.read_qword(usize::from(vu.vi[is]));
+            write_masked(&mut vu.vf[x.t], x.mask, value);
+        },
+        0x37 => |vu, x, _, memory| {
+            let it = x.t & 0xf;
+            vu.set_vi_late(it, vu.vi[it].wrapping_sub(1));
+            store(memory, usize::from(vu.vi[it]), x.mask, vu.vf[x.s]);
+        },
+        0x38 => |vu, x, _, _| vu.divide(vu.vf[x.s][x.fsf], vu.vf[x.t][x.ftf], false),
+        0x39 => |vu, x, _, _| {
+            let t = vu.vf[x.t][x.ftf];
+            vu.set_fdiv_flags(f(t) < 0.0, false);
+            vu.pipeline.pending.q = float::clamp(f(t).abs().sqrt());
+        },
+        0x3a => |vu, x, _, _| vu.divide(vu.vf[x.s][x.fsf], vu.vf[x.t][x.ftf], true),
+        // WAITQ only stalls (see `pipeline`).
+        0x3b => nop,
+        0x3c => |vu, x, _, _| vu.set_vi_late(x.t & 0xf, vu.vf[x.s][x.fsf] as u16),
+        0x3d => |vu, x, _, _| {
+            let value = i32::from(vu.vi[x.s & 0xf] as i16) as u32;
+            write_masked(&mut vu.vf[x.t], x.mask, [value; 4]);
+        },
+        0x3e => |vu, x, _, memory| {
+            let word = memory.read_qword(usize::from(vu.vi[x.s & 0xf]));
+            vu.set_vi(x.t & 0xf, first_field(word, x.mask) as u16);
+        },
+        0x3f => |vu, x, _, memory| {
+            let value = [u32::from(vu.vi[x.t & 0xf]); 4];
+            store(memory, usize::from(vu.vi[x.s & 0xf]), x.mask, value);
+        },
+        0x40 => |vu, x, _, _| {
+            vu.advance_random();
+            write_masked(&mut vu.vf[x.t], x.mask, [vu.r; 4]);
+        },
+        0x41 => |vu, x, _, _| write_masked(&mut vu.vf[x.t], x.mask, [vu.r; 4]),
+        0x42 => |vu, x, _, _| vu.r = 0x3f80_0000 | (vu.vf[x.s][x.fsf] & 0x7f_ffff),
+        0x43 => |vu, x, _, _| vu.r = 0x3f80_0000 | ((vu.r ^ vu.vf[x.s][x.fsf]) & 0x7f_ffff),
+        0x64 => |vu, x, _, _| write_masked(&mut vu.vf[x.t], x.mask, [vu.p; 4]),
+        0x68 => |vu, x, _, _| vu.set_vi(x.t & 0xf, (vu.top & 0x3ff) as u16),
+        0x69 => |vu, x, _, _| vu.set_vi(x.t & 0xf, (vu.itop & 0x3ff) as u16),
+        // Delivered after the next pair (see `Vu::step`).
+        0x6c => |vu, x, _, _| vu.kick = Some(u32::from(vu.vi[x.s & 0xf])),
+        0x70..=0x7e => |vu, x, _, _| vu.efu(x.function(), vu.vf[x.s], x.fsf),
+        _ => nop,
+    }
+}
+
 impl Vu {
-    /// Executes a lower operation at `pc`.
+    /// Executes lower operation `op` at `pc`, decoding it first (macro
+    /// mode; microprograms call the handler they cached).
     pub(super) fn lower(&mut self, op: u32, pc: u32, memory: &mut VuMemory) {
-        let x = Fields::decode(op);
-        let mask = field_mask(op);
-        let vi = |vu: &Self, r: usize| vu.vi[r & 0xf];
-        let branch_offset = |vu: &mut Self, taken: bool| {
-            if taken {
-                vu.delayed_branch = Some((pc as i32 + 8 + x.imm11() * 8) as u32);
-            }
-        };
-        let address = |base: u16, offset: i32| (i32::from(base) + offset) as u32 as usize;
-        match op >> 25 {
-            0x00 => {
-                let value = memory.read_qword(address(vi(self, x.s), x.imm11()));
-                write_masked(&mut self.vf[x.t], mask, value);
-            }
-            0x01 => {
-                let at = address(vi(self, x.t), x.imm11());
-                store(memory, at, mask, self.vf[x.s]);
-            }
-            0x04 => {
-                let word = memory.read_qword(address(vi(self, x.s), x.imm11()));
-                self.set_vi(x.t, first_field(word, mask) as u16);
-            }
-            0x05 => {
-                let at = address(vi(self, x.s), x.imm11());
-                store(memory, at, mask, [u32::from(vi(self, x.t)); 4]);
-            }
-            0x08 => self.set_vi_late(x.t, vi(self, x.s).wrapping_add(x.imm15())),
-            0x09 => self.set_vi_late(x.t, vi(self, x.s).wrapping_sub(x.imm15())),
-            0x10 => self.set_vi(1, u16::from(self.clip & 0xff_ffff == x.imm24())),
-            0x11 => self.pipeline.pending.clip = x.imm24(),
-            0x12 => self.set_vi(1, u16::from(self.clip & x.imm24() != 0)),
-            0x13 => self.set_vi(1, u16::from((self.clip | x.imm24()) & 0xff_ffff == 0xff_ffff)),
-            0x14 => self.set_vi(x.t, u16::from(self.status & 0xfff == x.imm12())),
-            0x15 => {
-                let pending = &mut self.pipeline.pending;
-                pending.status = (pending.status & 0x3f) | (x.imm12() & 0xfc0);
-            }
-            0x16 => self.set_vi(x.t, self.status & x.imm12()),
-            0x17 => self.set_vi(x.t, (self.status | x.imm12()) & 0xfff),
-            0x18 => self.set_vi(x.t, u16::from(self.mac == vi(self, x.s))),
-            0x1a => self.set_vi(x.t, self.mac & vi(self, x.s)),
-            0x1b => self.set_vi(x.t, self.mac | vi(self, x.s)),
-            0x1c => self.set_vi(x.t, (self.clip & 0xfff) as u16),
-            0x20 => branch_offset(self, true),
-            0x21 => {
-                self.set_vi(x.t, ((pc + 16) / 8) as u16);
-                branch_offset(self, true);
-            }
-            0x24 => self.delayed_branch = Some(u32::from(vi(self, x.s)) * 8),
-            0x25 => {
-                let target = u32::from(vi(self, x.s)) * 8;
-                self.set_vi(x.t, ((pc + 16) / 8) as u16);
-                self.delayed_branch = Some(target);
-            }
-            0x28 => branch_offset(self, self.branch_vi(x.t) == self.branch_vi(x.s)),
-            0x29 => branch_offset(self, self.branch_vi(x.t) != self.branch_vi(x.s)),
-            0x2c => branch_offset(self, (self.branch_vi(x.s) as i16) < 0),
-            0x2d => branch_offset(self, (self.branch_vi(x.s) as i16) > 0),
-            0x2e => branch_offset(self, (self.branch_vi(x.s) as i16) <= 0),
-            0x2f => branch_offset(self, (self.branch_vi(x.s) as i16) >= 0),
-            0x40 => match special(op) {
-                Some(function) => self.lower_special(function, x, mask, memory),
-                None => self.integer_arithmetic(x),
-            },
-            // Undefined: nothing.
-            _ => {}
-        }
-    }
-
-    /// `IADD`, `ISUB`, `IADDI`, `IAND`, `IOR`.
-    pub(super) fn integer_arithmetic(&mut self, x: Fields) {
-        let (s, t) = (self.vi[x.s & 0xf], self.vi[x.t & 0xf]);
-        match x.op & 0x3f {
-            0x30 => self.set_vi_late(x.d, s.wrapping_add(t)),
-            0x31 => self.set_vi_late(x.d, s.wrapping_sub(t)),
-            0x32 => self.set_vi_late(x.t, s.wrapping_add(x.imm5() as u16)),
-            0x34 => self.set_vi_late(x.d, s & t),
-            0x35 => self.set_vi_late(x.d, s | t),
-            _ => {}
-        }
-    }
-
-    pub(super) fn lower_special(
-        &mut self,
-        function: u32,
-        x: Fields,
-        mask: u8,
-        memory: &mut VuMemory,
-    ) {
-        let fs = self.vf[x.s];
-        let (is, it) = (x.s & 0xf, x.t & 0xf);
-        match function {
-            0x30 => write_masked(&mut self.vf[x.t], mask, fs),
-            0x31 => write_masked(&mut self.vf[x.t], mask, [fs[1], fs[2], fs[3], fs[0]]),
-            0x34 => {
-                let value = memory.read_qword(usize::from(self.vi[is]));
-                write_masked(&mut self.vf[x.t], mask, value);
-                self.set_vi_late(is, self.vi[is].wrapping_add(1));
-            }
-            0x35 => {
-                store(memory, usize::from(self.vi[it]), mask, fs);
-                self.set_vi_late(it, self.vi[it].wrapping_add(1));
-            }
-            0x36 => {
-                self.set_vi_late(is, self.vi[is].wrapping_sub(1));
-                let value = memory.read_qword(usize::from(self.vi[is]));
-                write_masked(&mut self.vf[x.t], mask, value);
-            }
-            0x37 => {
-                self.set_vi_late(it, self.vi[it].wrapping_sub(1));
-                store(memory, usize::from(self.vi[it]), mask, fs);
-            }
-            0x38 => self.divide(fs[x.fsf], self.vf[x.t][x.ftf], false),
-            0x39 => {
-                let t = self.vf[x.t][x.ftf];
-                self.set_fdiv_flags(f(t) < 0.0, false);
-                self.pipeline.pending.q = float::clamp(f(t).abs().sqrt());
-            }
-            0x3a => self.divide(fs[x.fsf], self.vf[x.t][x.ftf], true),
-            // WAITQ only stalls (see `pipeline`).
-            0x3b => {}
-            0x3c => self.set_vi_late(it, fs[x.fsf] as u16),
-            0x3d => {
-                write_masked(&mut self.vf[x.t], mask, [i32::from(self.vi[is] as i16) as u32; 4]);
-            }
-            0x3e => {
-                let word = memory.read_qword(usize::from(self.vi[is]));
-                self.set_vi(it, first_field(word, mask) as u16);
-            }
-            0x3f => store(memory, usize::from(self.vi[is]), mask, [u32::from(self.vi[it]); 4]),
-            0x40 => {
-                self.advance_random();
-                write_masked(&mut self.vf[x.t], mask, [self.r; 4]);
-            }
-            0x41 => write_masked(&mut self.vf[x.t], mask, [self.r; 4]),
-            0x42 => self.r = 0x3f80_0000 | (fs[x.fsf] & 0x7f_ffff),
-            0x43 => self.r = 0x3f80_0000 | ((self.r ^ fs[x.fsf]) & 0x7f_ffff),
-            0x64 => write_masked(&mut self.vf[x.t], mask, [self.p; 4]),
-            0x68 => self.set_vi(it, (self.top & 0x3ff) as u16),
-            0x69 => self.set_vi(it, (self.itop & 0x3ff) as u16),
-            // Delivered after the next pair (see `Vu::step`).
-            0x6c => self.kick = Some(u32::from(self.vi[is])),
-            0x70..=0x7e => self.efu(function, fs, x.fsf),
-            _ => {}
-        }
+        handler(op)(self, &Fields::decode(op), pc, memory);
     }
 
     /// `DIV` (`Q = fs / ft`) and `RSQRT` (`Q = fs / sqrt(|ft|)`).

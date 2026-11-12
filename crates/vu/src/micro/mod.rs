@@ -99,28 +99,32 @@ pub struct Vu {
     decoded: DecodeCache,
 }
 
-/// What the interpreter derives from each micro memory instruction pair,
-/// remembered with the words it was derived from: a pair rewritten since
-/// (by `MPG` or the EE) no longer matches and is decoded again, so writes
-/// need no invalidation.
-#[derive(Clone, Default)]
-struct DecodeCache(Vec<Decoded>);
-
+/// What the interpreter derives from each micro memory instruction pair:
+/// everything that depends only on its two words, so executing it decides
+/// nothing that was decided before.
 #[derive(Debug, Clone, Copy)]
 struct Decoded {
-    words: Option<(u32, u32)>,
+    lower_word: u32,
+    upper_word: u32,
     /// Executes the upper operation.
     upper_handler: upper::Handler,
+    /// Executes the lower operation, with its fields.
+    lower_handler: lower::Handler,
+    lower_fields: lower::Fields,
+    /// The lower operation runs: there is no I bit (which makes the lower
+    /// word an immediate) and it does not write what the upper operation
+    /// writes (the upper result wins and the lower operation is dropped).
+    runs_lower: bool,
+    /// The I bit.
+    immediate: bool,
+    /// The E bit: the next pair is the program's last.
+    ends: bool,
     upper: pipeline::OpInfo,
     lower: pipeline::OpInfo,
     /// The VF fields the pair reads, and those its FMAC operations write
     /// (for the stalls).
     reads: pipeline::FieldSet,
     writes: pipeline::FieldSet,
-    /// The VF register the lower operation writes, and whether it writes
-    /// the clip flags (for the pair conflict check).
-    lower_vf: Option<usize>,
-    lower_clip: bool,
 }
 
 impl Decoded {
@@ -129,22 +133,45 @@ impl Decoded {
         let upper_info = pipeline::upper_info(upper);
         let lower_info =
             if immediate { pipeline::OpInfo::default() } else { pipeline::lower_info(lower) };
+        // The upper operation's VF destination is known from its encoding
+        // (register 0 never conflicts: the lower one never targets it).
+        let upper_vf = upper_info.vf_write.0;
+        let conflict = lower::vf_destination(lower).is_some_and(|t| t == usize::from(upper_vf))
+            || (upper_info.writes_clip && lower::writes_clip(lower));
         Self {
-            words: Some((lower, upper)),
+            lower_word: lower,
+            upper_word: upper,
             upper_handler: upper::handler(upper),
+            lower_handler: lower::handler(lower),
+            lower_fields: lower::Fields::decode(lower),
+            runs_lower: !immediate && !conflict,
+            immediate,
+            ends: upper & (1 << 30) != 0,
             upper: upper_info,
             lower: lower_info,
             reads: pipeline::reads(&upper_info, &lower_info),
             writes: pipeline::writes(&upper_info, &lower_info),
-            lower_vf: lower::vf_destination(lower),
-            lower_clip: lower::writes_clip(lower),
         }
     }
+}
 
-    /// A slot nothing has been decoded into yet (it matches no pair).
-    fn empty() -> Self {
-        Self { words: None, ..Self::new(0, 0) }
-    }
+/// The decoded pairs of micro memory, one slot per pair.
+///
+/// A slot records the memory generation it was last checked in
+/// ([`VuMemory::micro_generation`]). While memory is not written, a slot
+/// of the current generation is used without looking at memory at all;
+/// after a write, a slot is checked against its words once (and decoded
+/// again only if they changed). Writes therefore need no invalidation and
+/// the run loop never reads micro memory.
+#[derive(Clone, Default)]
+struct DecodeCache(Vec<Slot>);
+
+#[derive(Clone, Copy)]
+struct Slot {
+    /// The memory generation the slot was last checked in, `None` before
+    /// anything was decoded into it.
+    generation: Option<u64>,
+    decoded: Decoded,
 }
 
 impl std::fmt::Debug for DecodeCache {
@@ -154,18 +181,33 @@ impl std::fmt::Debug for DecodeCache {
 }
 
 impl DecodeCache {
-    /// The decoded pair `(lower, upper)` at byte address `pc` of a micro
-    /// memory of `size` bytes.
+    /// The decoded pair at byte address `pc` (already wrapped to memory).
     #[inline]
-    fn get(&mut self, pc: u32, size: usize, lower: u32, upper: u32) -> &Decoded {
-        if self.0.len() != size / 8 {
-            self.0 = vec![Decoded::empty(); size / 8];
+    fn get(&mut self, pc: u32, memory: &VuMemory) -> &Decoded {
+        let pairs = memory.micro().len() / 8;
+        if self.0.len() != pairs {
+            let empty = Slot { generation: None, decoded: Decoded::new(0, 0) };
+            self.0 = vec![empty; pairs];
         }
-        let entry = &mut self.0[(pc / 8) as usize % (size / 8)];
-        if entry.words != Some((lower, upper)) {
-            *entry = Decoded::new(lower, upper);
+        let index = (pc / 8) as usize & (pairs - 1);
+        let generation = memory.micro_generation();
+        if self.0[index].generation != Some(generation) {
+            self.check(index, memory);
         }
-        entry
+        &self.0[index].decoded
+    }
+
+    /// Brings slot `index` up to date with memory.
+    #[cold]
+    #[inline(never)]
+    fn check(&mut self, index: usize, memory: &VuMemory) {
+        let (lower, upper) = memory.micro_pair(index);
+        let slot = &mut self.0[index];
+        let same = slot.decoded.lower_word == lower && slot.decoded.upper_word == upper;
+        if slot.generation.is_none() || !same {
+            slot.decoded = Decoded::new(lower, upper);
+        }
+        slot.generation = Some(memory.micro_generation());
     }
 }
 
@@ -248,39 +290,27 @@ impl Vu {
     }
 
     /// Executes one instruction pair.
+    #[inline]
     fn step(&mut self, memory: &mut VuMemory, cache: &mut DecodeCache, out: &mut Vec<VuOutput>) {
-        let pc = self.pc & (memory.micro.len() as u32 - 1);
-        let word = |at: u32| {
-            let at = at as usize;
-            u32::from_le_bytes(memory.micro[at..at + 4].try_into().expect("4 bytes"))
-        };
-        let (lower, upper) = (word(pc), word(pc + 4));
+        let pc = self.pc & (memory.micro().len() as u32 - 1);
+        let decoded = cache.get(pc, memory);
         let last = self.ending;
         let kick = self.kick.take();
-        self.ending = upper & (1 << 30) != 0;
+        self.ending = decoded.ends;
         self.pc = self.delayed_branch.take().unwrap_or(pc + 8);
 
-        let immediate = upper & (1 << 31) != 0;
-        let decoded = cache.get(pc, memory.micro.len(), lower, upper);
-        let (upper_info, lower_info) = (&decoded.upper, &decoded.lower);
-        self.pipeline.begin(decoded.reads, lower_info);
+        self.pipeline.begin(decoded.reads, &decoded.lower);
         self.write_back(false);
 
-        let result = (decoded.upper_handler)(self, upper);
-        if immediate {
-            self.commit(result);
-            self.i = lower;
-        } else {
-            let conflict = match (result.vf, decoded.lower_vf) {
-                (Some((upper_reg, ..)), Some(lower_reg)) => upper_reg == lower_reg,
-                _ => false,
-            } || (result.clip.is_some() && decoded.lower_clip);
-            if !conflict {
-                self.lower(lower, pc, memory);
-            }
-            self.commit(result);
+        let result = (decoded.upper_handler)(self, decoded.upper_word);
+        if decoded.runs_lower {
+            (decoded.lower_handler)(self, &decoded.lower_fields, pc, memory);
         }
-        self.pipeline.enter(decoded.writes, upper_info, lower_info);
+        self.commit(result);
+        if decoded.immediate {
+            self.i = decoded.lower_word;
+        }
+        self.pipeline.enter(decoded.writes, &decoded.upper, &decoded.lower);
         self.vf[0] = [0, 0, 0, ONE];
         self.vi[0] = 0;
         out.extend(kick.map(VuOutput::Kick));

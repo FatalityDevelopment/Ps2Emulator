@@ -167,12 +167,21 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 | Hazard checks from a per-register ready-cycle table instead of scanning the in-flight deque; timing info cached per micro address (keyed by the words, so `MPG` writes need no invalidation); second FMAC operand chosen once per op | 101.4 → 75.8 |
 
 | Recompiler stage 1: upper ops decoded once into handlers compiled per arithmetic/operand/destination (`upper::fmac` const parameters); FMAC pipeline as a 4-slot ring with hazards as one 128-bit field-set test per pair in flight (sets computed at decode); decoded pair used in place | 74.3 → 51.1 |
+| Lower ops decoded once into handlers (`lower::handler`, non-capturing closures per opcode, fields pre-split); the pair-conflict check and I/E bits decided at decode; decode cache validated by micro memory generation (`VuMemory::micro_generation`), so the run loop never reads micro memory | 62.1 → 49.5 (best of 15; median 70.2 → 56.8) |
 
 Where a pair's time went before stage 1 (sampling profiler, callees
 un-inlined): timing model 38% (`begin` 16, `write_back` 12, `enter` 10),
 step bookkeeping 20%, upper handlers + commit 22%, lower decode and
 execution 17%. After it the step is ~42% (of which the stall check ~12%
 and the cache lookup ~8%), lower ~20%, upper ~20%, `enter` ~7%.
+
+After that the timing model (`Pipeline::begin`, `write_back`, `enter`,
+`Vu::write_back`) is ~38% of a pair, the decode cache lookup ~6%, upper
+handlers ~25% and lower handlers ~11%. A deadline that skips write-back
+when nothing is due, plus a union of in-flight write sets to skip the
+stall scan, did not help (best 58.2 against 49.5 without it): in FMAC
+code something is due every cycle and the bookkeeping costs more than
+it saves. The timing model has to move to compile time (stage 2).
 
 VU rules learned:
 - Decide per micro address, not per pair executed: anything that only
@@ -182,6 +191,11 @@ VU rules learned:
   next stage (static timing per block) possible.
 - Keep an independent oracle for arithmetic
   (`specialised_fmac_handlers_match_the_reference_arithmetic`).
+- `crates/vu/tests/random_programs.rs` pins a hash of what random
+  programs leave (registers, flags, data memory, kicks), with programs
+  stopped and resumed at random pairs and micro memory rewritten in
+  between. A faster VU must keep it. To compare two builds over more
+  seeds, raise the seed count in a worktree of each and compare totals.
 
 GS rules learned:
 - Check which pixel loop a game actually runs before tuning anything.
@@ -273,8 +287,8 @@ gameplay is VU1- and GS-bound.
 Recompiler stages, per processor (VU1 first, then EE, then IOP):
 
 1. **Decode once** into handlers and operand data per address. Done for
-   VU upper operations and timing information; lower operations and the
-   EE still decode on every execution.
+   the VU (upper and lower operations, timing information, pair rules);
+   the EE still decodes on every execution.
 2. **Blocks**: straight-line runs ending at a branch's delay slot. A
    block is validated once (its words compared with memory) instead of
    per instruction, and for the VU the timing model runs at compile time:
