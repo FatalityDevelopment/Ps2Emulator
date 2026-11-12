@@ -58,6 +58,34 @@ mod reg {
     pub(crate) const KEY_VALID: u8 = 0x38;
     /// XOR applied to the key (always 0).
     pub(crate) const KEY_XOR: u8 = 0x39;
+    /// How the drive decrypts the sectors it reads (see [`super::Decrypt`]).
+    pub(crate) const DEC_SET: u8 = 0x3a;
+}
+
+/// Sector decryption by the drive (`DEC_SET`), as PCSX2's
+/// `mechaDecryptBytes`: every byte of a block read is XORed with key byte
+/// 4 (bit 0) and then rotated right (bit 1) by bits 4..7 of the setting.
+/// `PS2LOGO` reads the encrypted logo in sectors 0..12 this way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Decrypt(u8);
+
+impl Decrypt {
+    /// Decrypts `block` in place with disc key byte `key`.
+    fn apply(self, key: u8, block: &mut [u8]) {
+        let (xor, rotate) = (self.0 & 1 != 0, self.0 & 2 != 0);
+        let shift = u32::from((self.0 >> 4) & 7);
+        if !xor && !rotate {
+            return;
+        }
+        for byte in block {
+            if xor {
+                *byte ^= key;
+            }
+            if rotate {
+                *byte = byte.rotate_right(shift);
+            }
+        }
+    }
 }
 
 /// `NREADY` bits.
@@ -177,6 +205,8 @@ pub struct Cdvd {
     job: Option<Job>,
     /// The key from the last `CdReadKey`.
     key: [u8; 16],
+    /// Decryption applied to the sectors read.
+    decrypt: Decrypt,
 }
 
 impl Cdvd {
@@ -202,6 +232,7 @@ impl Cdvd {
             spindle: Spindle::default(),
             job: None,
             key: [0; 16],
+            decrypt: Decrypt::default(),
         }
     }
 
@@ -287,6 +318,7 @@ impl Cdvd {
                         (result.finished, result.release_dma) = (true, true);
                         return Some(result);
                     }
+                    self.decrypt.apply(self.key[4], &mut buffer);
                     sink(&buffer);
                     result.bytes += block;
                     self.status = status::READ;
@@ -326,6 +358,7 @@ impl Cdvd {
             reg::KEY_10..=0x34 => self.key[usize::from(offset - reg::KEY_10) + 10],
             reg::KEY_VALID => self.key[15],
             reg::KEY_XOR => 0,
+            reg::DEC_SET => self.decrypt.0,
             _ => return None,
         })
     }
@@ -343,6 +376,7 @@ impl Cdvd {
             }
             reg::ERROR | reg::BREAK | reg::STATUS | reg::DISC_TYPE => {}
             reg::INTR_STAT => self.interrupt_status &= !value,
+            reg::DEC_SET => self.decrypt = Decrypt(value),
             reg::SCMD => self.s_command(value, now),
             reg::SREADY => {
                 if self.scmd_params.len() < 16 {
@@ -742,6 +776,29 @@ mod tests {
         let (data, _) = drain(&mut cdvd, 4096);
         assert_eq!(data.len(), 2328);
         assert!(data[8..8 + SECTOR_SIZE].iter().all(|&b| b == 41));
+    }
+
+    #[test]
+    fn dec_set_decrypts_the_sectors_read_with_key_byte_4() {
+        let mut cdvd = cdvd();
+        cdvd.insert_disc(cd_disc(64));
+        cdvd.key[4] = 0xdd;
+        // XOR only: SOCOM II's logo background (0xdd) becomes black.
+        cdvd.write(reg::DEC_SET, 0x01, 0);
+        assert_eq!(cdvd.read(reg::DEC_SET), Some(0x01));
+        start_read(&mut cdvd, ncmd::READ, 0x40, 1, 0);
+        let (data, _) = drain(&mut cdvd, SECTOR_SIZE);
+        assert!(data.iter().all(|&b| b == 0x40 ^ 0xdd));
+        // XOR, then rotate right by 3.
+        cdvd.write(reg::DEC_SET, 0x33, 0);
+        start_read(&mut cdvd, ncmd::READ, 0x3f, 1, 0);
+        let (data, _) = drain(&mut cdvd, SECTOR_SIZE);
+        assert!(data.iter().all(|&b| b == (0x3f ^ 0xdd_u8).rotate_right(3)));
+        // Off again: sectors come through as stored.
+        cdvd.write(reg::DEC_SET, 0, 0);
+        start_read(&mut cdvd, ncmd::READ, 0x3f, 1, 0);
+        let (data, _) = drain(&mut cdvd, SECTOR_SIZE);
+        assert!(data.iter().all(|&b| b == 0x3f));
     }
 
     #[test]
