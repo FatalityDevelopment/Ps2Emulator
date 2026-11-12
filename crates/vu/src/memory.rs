@@ -3,8 +3,12 @@
 /// One vector unit's memories: VU0 has 4 KiB of each, VU1 16 KiB.
 #[derive(Clone)]
 pub struct VuMemory {
-    /// Micro (program) memory: 64-bit instruction pairs.
-    pub micro: Box<[u8]>,
+    /// Micro (program) memory: 64-bit instruction pairs. Private so every
+    /// write moves `micro_generation`.
+    micro: Box<[u8]>,
+    /// Counts the times micro memory was opened for writing, so decoded
+    /// programs know when to check their words again.
+    micro_generation: u64,
     /// Data memory: 128-bit quadwords.
     pub data: Box<[u8]>,
 }
@@ -30,7 +34,37 @@ impl VuMemory {
     }
 
     fn with_size(size: usize) -> Self {
-        Self { micro: vec![0; size].into_boxed_slice(), data: vec![0; size].into_boxed_slice() }
+        Self {
+            micro: vec![0; size].into_boxed_slice(),
+            micro_generation: 0,
+            data: vec![0; size].into_boxed_slice(),
+        }
+    }
+
+    /// Micro memory, for reading.
+    pub fn micro(&self) -> &[u8] {
+        &self.micro
+    }
+
+    /// Micro memory, for writing (moves [`Self::micro_generation`]).
+    pub fn micro_mut(&mut self) -> &mut [u8] {
+        self.micro_generation += 1;
+        &mut self.micro
+    }
+
+    /// Changes whenever micro memory may have been written: decoded
+    /// instructions from an older generation must be checked against
+    /// memory before they are used again.
+    pub fn micro_generation(&self) -> u64 {
+        self.micro_generation
+    }
+
+    /// Instruction pair `pair` (wrapping) as `(lower, upper)` words.
+    pub fn micro_pair(&self, pair: usize) -> (u32, u32) {
+        let base = (pair * 8) & (self.micro.len() - 1);
+        let word =
+            |at: usize| u32::from_le_bytes(self.micro[at..at + 4].try_into().expect("4 bytes"));
+        (word(base), word(base + 4))
     }
 
     /// Data memory size in quadwords.
@@ -58,7 +92,7 @@ impl VuMemory {
     /// Writes one word of micro memory at byte address `addr` (wrapping).
     pub fn write_micro_word(&mut self, addr: usize, word: u32) {
         let addr = addr & (self.micro.len() - 1) & !3;
-        self.micro[addr..addr + 4].copy_from_slice(&word.to_le_bytes());
+        self.micro_mut()[addr..addr + 4].copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -72,8 +106,11 @@ mod tests {
         assert_eq!((vu1.micro.len(), vu1.data_qwords()), (16 * 1024, 1024));
         vu1.write_qword(1024 + 3, [1, 2, 3, 4]);
         assert_eq!(vu1.read_qword(3), [1, 2, 3, 4]);
+        let generation = vu1.micro_generation();
         vu1.write_micro_word(16 * 1024 + 8, 0xdead_beef);
-        assert_eq!(&vu1.micro[8..12], &0xdead_beefu32.to_le_bytes());
+        assert_eq!(&vu1.micro()[8..12], &0xdead_beefu32.to_le_bytes());
+        assert_eq!(vu1.micro_pair(1 + 16 * 1024 / 8), (0xdead_beef, 0));
+        assert_ne!(vu1.micro_generation(), generation, "writes move the generation");
         assert_eq!(VuMemory::vu0().data_qwords(), 256);
     }
 }
