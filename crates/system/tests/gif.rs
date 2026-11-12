@@ -29,8 +29,9 @@ fn system() -> System {
         system.bus.write32(0x1000 + 4 * n as u32, word);
     }
     system.ee.set_pc(0x8000_1000);
-    // Display circuit 1: 640×448 CT32 framebuffer at 0; GS interrupts unmasked.
-    system.bus.write64(0x1200_0000, 1);
+    // Display circuit 1 (opaque: MMOD, ALP 0xff): 640×448 CT32 framebuffer
+    // at 0; GS interrupts unmasked.
+    system.bus.write64(0x1200_0000, 0xff21);
     system.bus.write64(0x1200_0070, 10 << 9);
     system.bus.write64(0x1200_0080, (639u64 << 32) | (447u64 << 44));
     system.bus.write64(0x1200_1010, 0);

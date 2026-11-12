@@ -83,6 +83,7 @@ const DISPFB1_INDEX: usize = 7;
 const DISPLAY1_INDEX: usize = 8;
 const DISPFB2_INDEX: usize = 9;
 const DISPLAY2_INDEX: usize = 10;
+const BGCOLOR_INDEX: usize = 14;
 const IMR_RESET: u64 = 0x7f00;
 /// `SMODE2` bits: interlaced (`INT`) and field mode (`FFMD`).
 const SMODE2_FIELD_MODE: u64 = 0b11;
@@ -267,18 +268,17 @@ impl Gs {
         std::mem::take(&mut self.interrupt)
     }
 
-    /// The frame shown by the enabled read circuit (circuit 1 first).
+    /// The frame the CRTC shows: the enabled read circuits combined by
+    /// the merge circuit (see `display`).
     pub fn frame(&self) -> Option<Frame> {
-        let pmode = self.display[PMODE_INDEX];
-        let (dispfb, display) = if pmode & 1 != 0 {
-            (DISPFB1_INDEX, DISPLAY1_INDEX)
-        } else if pmode & 2 != 0 {
-            (DISPFB2_INDEX, DISPLAY2_INDEX)
-        } else {
-            return None;
+        let output = display::Output {
+            pmode: self.display[PMODE_INDEX],
+            circuit1: (self.display[DISPFB1_INDEX], self.display[DISPLAY1_INDEX]),
+            circuit2: (self.display[DISPFB2_INDEX], self.display[DISPLAY2_INDEX]),
+            bgcolor: self.display[BGCOLOR_INDEX],
+            field_mode: self.display[SMODE2_INDEX] & SMODE2_FIELD_MODE == SMODE2_FIELD_MODE,
         };
-        let field_mode = self.display[SMODE2_INDEX] & SMODE2_FIELD_MODE == SMODE2_FIELD_MODE;
-        display::capture(&self.memory, self.display[dispfb], self.display[display], field_mode)
+        display::output(&self.memory, output)
     }
 
     fn raise(&mut self, event: u64, mask: u64) {
@@ -327,8 +327,9 @@ mod tests {
     fn gif_packet_draws_a_sprite_that_the_display_shows() {
         use crate::{draw::reg as gp, gif::tests::tag};
         let mut gs = Gs::default();
-        // PMODE: circuit 1; DISPFB1 at 0, 640 px wide, CT32; DISPLAY1 640×448.
-        gs.write64(reg::PMODE, 1);
+        // PMODE: circuit 1, opaque (MMOD, ALP 0xff); DISPFB1 at 0, 640 px
+        // wide, CT32; DISPLAY1 640×448.
+        gs.write64(reg::PMODE, 0xff21);
         gs.write64(0x0070, 10 << 9);
         gs.write64(0x0080, (639u64 << 32) | (447u64 << 44));
 
