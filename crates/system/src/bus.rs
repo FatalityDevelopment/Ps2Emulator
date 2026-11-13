@@ -646,22 +646,32 @@ impl Bus for SystemBus {
     bus_access!(read128, write128, u128);
 
     fn ram(&mut self) -> Option<&mut [u8]> {
-        Some(self.ram.uncounted())
+        Some(self.ram.untracked())
     }
 
-    /// Main RAM (its pages' writes counted by [`Ram`]) and the BIOS ROM
+    /// Main RAM (its code lines watched by [`Ram`]) and the BIOS ROM
     /// (never written) hold compilable code.
     #[inline]
-    fn code_page(&self, addr: u32) -> Option<(usize, u32)> {
+    fn code_page(&self, addr: u32) -> Option<usize> {
         const PAGE: usize = ps2_ee::CODE_PAGE_SIZE;
         if (addr as usize) < RAM_SIZE {
-            let page = addr as usize / PAGE;
-            Some((page, self.ram.writes(page)))
+            Some(addr as usize / PAGE)
         } else if (BIOS_BASE..BIOS_END).contains(&addr) {
-            Some((RAM_PAGES + (addr - BIOS_BASE) as usize / PAGE, 0))
+            Some(RAM_PAGES + (addr - BIOS_BASE) as usize / PAGE)
         } else {
             None
         }
+    }
+
+    fn watch_code_line(&mut self, line: usize) {
+        if line < RAM_SIZE / ps2_ee::CODE_LINE_SIZE {
+            self.ram.watch(line);
+        }
+    }
+
+    #[inline]
+    fn take_written_code_line(&mut self) -> Option<usize> {
+        self.ram.take_written()
     }
 
     fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {

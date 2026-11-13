@@ -129,6 +129,31 @@ impl Assembler {
         }
     }
 
+    /// `mov destination, immediate` in the long form whatever the value,
+    /// so the code's length does not depend on it.
+    pub(crate) fn mov_immediate64(&mut self, destination: Reg, value: u64) {
+        let register = destination as u8;
+        self.code.push(0x48 | (register >> 3));
+        self.code.push(0xb8 + (register & 7));
+        self.code.extend(value.to_le_bytes());
+    }
+
+    /// `jmp qword [base]`. Not for RSP, RBP, R12 or R13, whose plain forms
+    /// encode other addressing modes.
+    pub(crate) fn jump_through(&mut self, base: Reg) {
+        let base = base as u8;
+        debug_assert!(!matches!(base & 7, 4 | 5), "no plain [base] form");
+        if base >= 8 {
+            self.code.push(0x41);
+        }
+        self.code.extend([0xff, 0x20 | (base & 7)]);
+    }
+
+    /// The position the next instruction is assembled at.
+    pub(crate) fn position(&self) -> usize {
+        self.code.len()
+    }
+
     /// `mov destination, source`.
     pub(crate) fn mov(&mut self, destination: Reg, source: Reg) {
         self.register_form(0x89, source, destination);
@@ -427,6 +452,23 @@ mod tests {
             assemble(|a| a.store_indexed(Size::Half, memory, Reg::R9)),
             [0x66, 0x44, 0x89, 0x8c, 0x0e, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn indirect_jumps_and_long_immediates() {
+        assert_eq!(
+            assemble(|a| a.mov_immediate64(Reg::Rcx, 1)),
+            [0x48, 0xb9, 1, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            assemble(|a| a.mov_immediate64(Reg::R10, 1 << 40)),
+            [0x49, 0xba, 0, 0, 0, 0, 0, 1, 0, 0]
+        );
+        assert_eq!(assemble(|a| a.jump_through(Reg::Rcx)), [0xff, 0x21]);
+        assert_eq!(assemble(|a| a.jump_through(Reg::R11)), [0x41, 0xff, 0x23]);
+        let mut assembler = Assembler::default();
+        assembler.ret();
+        assert_eq!(assembler.position(), 1);
     }
 
     #[test]

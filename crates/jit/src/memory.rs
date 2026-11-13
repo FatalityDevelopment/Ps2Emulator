@@ -44,6 +44,12 @@ impl Code {
         self.mapped
     }
 
+    /// The address of the byte at `offset`, for code that jumps there.
+    pub(crate) fn address(&self, offset: usize) -> u64 {
+        debug_assert!(offset < self.mapped, "inside the region");
+        (self.start.as_ptr() as usize + offset) as u64
+    }
+
     /// Copies `bytes` to `offset`.
     ///
     /// Writing code is harmless; what makes running it sound is the
@@ -84,7 +90,10 @@ impl Code {
     /// and exactly `memory.len()` bytes of memory: a System V
     /// `fn(*mut u64, *mut u8) -> u64` that reads and writes only those
     /// slots and bytes, keeps to caller-saved registers, uses no stack and
-    /// returns.
+    /// returns. It may continue, through the arena's link table, into
+    /// other such code for the same slots and bytes: the table only ever
+    /// points at the entries of blocks compiled for the same layout or at
+    /// return stubs of the block owning the slot.
     pub(crate) fn run_verified(&self, offset: usize, state: &mut [u64], memory: &mut [u8]) -> u64 {
         assert!(offset < self.mapped, "entry inside the region");
         // SAFETY: `offset` lies in the mapping (checked above).

@@ -154,6 +154,7 @@ Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 |---|---|---|
 | Recompiler stage 1: integer, branch and RAM load/store blocks as native code (72% of EE cycles in SOCOM's boot; the rest is FPU, COP2, MMI and scratchpad code) | 122 → 148 | 60 s → 52 s (the boot is GS-bound: EE ~25% of samples) |
 | Blocks back to back in one `Recompiler::run`, through a lookup by virtual address (dispatch 25% → 18% of SOCOM samples) | 146 → 166 | 43.7 s → 42.5 s (median of 3, interleaved) |
+| Block linking: exits jump into the next block through the arena's link table; cycle budget in a state slot; writes to code reported per 128-byte line | 180 → 210 | 40.4 s → 37.8 s (median of 3, interleaved); 8 G cycles 63 s → 56 s |
 
 ### Gameplay: VU1 and GS
 
@@ -340,24 +341,29 @@ Recompiler stages, per processor (VU1 first, then EE, then IOP):
    the GPRs are `u64` slot pairs in `Ee::state` the blocks address
    directly. Other accesses (I/O, scratchpad, misaligned, stores to pages
    holding compiled code) leave the block before the instruction and the
-   interpreter does them; a block only starts when it ends before the next
-   deadline, so results are exactly the interpreter's (differential tests
-   on random programs; SOCOM II frames byte-identical over 6 G cycles).
-   Code pages count their writes (`ps2_system::ram::Ram`); a block whose
-   page was written compares its words with memory before running.
-   Blocks run back to back from one `Recompiler::run` call, found
-   through a direct-mapped lookup by virtual address (no TLB, so it never
-   goes stale on its own).
+   interpreter does them; blocks run only while each fits the cycle
+   budget, so results are exactly the interpreter's (differential tests
+   on random programs; SOCOM II frames byte-identical over 8 G cycles).
+
+   **Block linking done:** an exit to a known address jumps straight into
+   the block there (`ps2_jit::Op::Link`, through the arena's link table:
+   no code patching, and the table only ever holds checked entries of the
+   same layout). The cycle budget lives in a state slot; each block takes
+   its length on entry and early exits give back the rest. Blocks reached
+   through Rust come from a direct-mapped lookup by virtual address.
+   `ps2_system::ram::Ram` reports the first write to each 128-byte line
+   blocks came from; before anything runs, the blocks over written lines
+   are compared with memory and the changed ones dropped and unlinked.
+   Lines, not 4 KiB pages: the kernel keeps variables next to its code,
+   and page granularity re-checked page 0x1000 five million times in
+   SOCOM's boot (a third of all samples).
 
    Next, by measurement (SOCOM II boot, Nov 2026): only ~4% of EE
    instructions are still interpreted, no kind above ~1% (FPU, LQC2/COP2
-   macro, MULT/HI/LO, MFC0/MTC0 each a fraction of that), while getting
-   into and out of blocks costs about twice the native code itself
-   (blocks are short: they end at the first branch). So **block linking**
-   comes first: blocks jumping straight to their successors, with the
-   cycle budget kept in a state slot and code-page writes invalidating
-   eagerly instead of being checked per block. Then register caching, and
-   the remaining instruction kinds.
+   macro, MULT/HI/LO, MFC0/MTC0 each a fraction of that). Register jumps
+   (`JR`/`JALR`, function returns) still go back to Rust; a lookup in
+   native code would chain them too. Then register caching, and the
+   remaining instruction kinds.
    Still to add for the VU: floats and SSE. The interpreters stay as the
    portable fallback and the oracle for differential tests.
 

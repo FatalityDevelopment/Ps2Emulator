@@ -43,20 +43,32 @@ pub trait Bus {
     /// addresses `0..len`, `len` a power of two of at most 32 MiB. `None`
     /// (the default) keeps the EE on the interpreter.
     ///
-    /// Writes through this slice are not counted by
-    /// [`Bus::code_page`]; compiled code never makes them to a page it was
-    /// built from.
+    /// Writes through this slice are not reported to
+    /// [`Bus::take_written_code_line`]; compiled code never makes them to
+    /// a line it was built from.
     fn ram(&mut self) -> Option<&mut [u8]> {
         None
     }
 
     /// The code page (of [`crate::CODE_PAGE_SIZE`] bytes) holding physical
-    /// `addr` and the number of writes to it so far, if code there may be
-    /// compiled: only memory without read side effects (RAM, ROM) may say
-    /// so. RAM pages must be numbered `addr / CODE_PAGE_SIZE`; other pages
-    /// any number above them. Every write other than through
-    /// [`Bus::ram`] (stores, DMA, the host) must change the count.
-    fn code_page(&self, _addr: u32) -> Option<(usize, u32)> {
+    /// `addr`, if code there may be compiled: only memory without read side
+    /// effects (RAM, ROM) may say so. RAM pages must be numbered
+    /// `addr / CODE_PAGE_SIZE`; other pages any number above them, and
+    /// they must never change.
+    fn code_page(&self, _addr: u32) -> Option<usize> {
+        None
+    }
+
+    /// Reports the next write to RAM code line `line` (the
+    /// [`crate::CODE_LINE_SIZE`] bytes from `line * CODE_LINE_SIZE`)
+    /// through [`Bus::take_written_code_line`]: every write other than
+    /// through [`Bus::ram`] (stores, DMA, the host) counts. Lines outside
+    /// RAM are never written and need no watching.
+    fn watch_code_line(&mut self, _line: usize) {}
+
+    /// A watched code line written since it was watched, if any; it is no
+    /// longer watched. Each such write is reported exactly once.
+    fn take_written_code_line(&mut self) -> Option<usize> {
         None
     }
 }
