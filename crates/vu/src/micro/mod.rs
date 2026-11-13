@@ -18,6 +18,7 @@
 //! before the program reuses its buffer. Arithmetic rounds like the host
 //! rather than the VU's round-toward-zero.
 
+mod block;
 mod lower;
 mod macro_mode;
 mod pipeline;
@@ -97,6 +98,8 @@ pub struct Vu {
     pipeline: pipeline::Pipeline,
     /// Timing information of the instruction pairs executed so far.
     decoded: DecodeCache,
+    /// Compiled blocks (see `block`).
+    blocks: block::Blocks,
 }
 
 /// What the interpreter derives from each micro memory instruction pair:
@@ -152,6 +155,12 @@ impl Decoded {
             reads: pipeline::reads(&upper_info, &lower_info),
             writes: pipeline::writes(&upper_info, &lower_info),
         }
+    }
+
+    /// The lower operation is a branch or jump: the pair after it (its
+    /// delay slot) ends a straight run.
+    fn branches(&self) -> bool {
+        !self.immediate && (0x20..=0x2f).contains(&(self.lower_word >> 25))
     }
 }
 
@@ -238,6 +247,7 @@ impl Default for Vu {
             cycles: 0,
             pipeline: pipeline::Pipeline::default(),
             decoded: DecodeCache::default(),
+            blocks: block::Blocks::default(),
         }
     }
 }
@@ -275,32 +285,106 @@ impl Vu {
     /// Runs up to `budget` instruction pairs, stopping early when the
     /// program produces output: handle it and call again while
     /// [`Vu::running`] is true. Returns the number of pairs executed.
+    ///
+    /// Pairs run in compiled blocks (see `block`), each exactly as
+    /// [`Vu::step`] would run it.
     pub fn run(&mut self, memory: &mut VuMemory, budget: u64, out: &mut Vec<VuOutput>) -> u64 {
-        // The cache is lent to the loop so a decoded pair can be used in
+        // The caches are lent to the loop so a decoded pair can be used in
         // place while the rest of the unit is modified.
         let mut cache = std::mem::take(&mut self.decoded);
+        let mut blocks = std::mem::take(&mut self.blocks);
+        let mask = memory.micro().len() as u32 - 1;
         let mut executed = 0;
+        // The block just run to its end: the next one follows it.
+        let mut after: Option<usize> = None;
         while self.running && executed < budget && out.is_empty() {
-            self.step(memory, &mut cache, out);
-            executed += 1;
+            let pc = self.pc & mask;
+            let index = match after.take() {
+                Some(from) => blocks.successor(from, pc, &self.pipeline, memory, &mut cache),
+                None => blocks.find(pc, &self.pipeline, memory, &mut cache),
+            };
+            let Some(index) = index else {
+                self.step(memory, &mut cache, out);
+                executed += 1;
+                continue;
+            };
+            let block = blocks.get(index);
+            let last = block.pairs.len() - 1;
+            for (n, (decoded, timing)) in block.pairs.iter().enumerate() {
+                let at = block.pc + 8 * n as u32;
+                self.execute(decoded, at, memory, out, |pipeline, visible| {
+                    // The decisions made at compile time are those the
+                    // interpreter would make now.
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(
+                        pipeline.clone().schedule(
+                            decoded.reads,
+                            decoded.writes,
+                            &decoded.upper,
+                            &decoded.lower
+                        ),
+                        *timing,
+                        "pair timing at {at:#x}"
+                    );
+                    pipeline.replay(timing, visible);
+                });
+                executed += 1;
+                if n == last {
+                    // (Unless the program ended, which empties the pipeline.)
+                    #[cfg(debug_assertions)]
+                    debug_assert!(!self.running || self.pipeline.key() == block.exit());
+                    after = Some(index);
+                } else if !self.running
+                    || executed >= budget
+                    || !out.is_empty()
+                    || self.pc != at + 8
+                {
+                    break;
+                }
+            }
         }
         self.decoded = cache;
+        self.blocks = blocks;
         self.cycles += executed;
         executed
     }
 
-    /// Executes one instruction pair.
+    /// Executes one instruction pair, deciding its timing as it goes (the
+    /// reference for blocks).
     #[inline]
     fn step(&mut self, memory: &mut VuMemory, cache: &mut DecodeCache, out: &mut Vec<VuOutput>) {
         let pc = self.pc & (memory.micro().len() as u32 - 1);
         let decoded = cache.get(pc, memory);
+        self.execute(decoded, pc, memory, out, |pipeline, visible| {
+            pipeline.begin(decoded.reads, &decoded.lower);
+            pipeline.write_back(visible);
+        });
+    }
+
+    /// Executes `decoded`, the pair at byte address `pc`. `timing` starts
+    /// its cycle and writes back the results due (see `pipeline`).
+    #[inline(always)]
+    fn execute(
+        &mut self,
+        decoded: &Decoded,
+        pc: u32,
+        memory: &mut VuMemory,
+        out: &mut Vec<VuOutput>,
+        timing: impl FnOnce(&mut pipeline::Pipeline, &mut pipeline::Visible<'_>),
+    ) {
         let last = self.ending;
         let kick = self.kick.take();
         self.ending = decoded.ends;
         self.pc = self.delayed_branch.take().unwrap_or(pc + 8);
 
-        self.pipeline.begin(decoded.reads, &decoded.lower);
-        self.write_back(false);
+        let mut visible = pipeline::Visible {
+            mac: &mut self.mac,
+            status: &mut self.status,
+            clip: &mut self.clip,
+            q: &mut self.q,
+            p: &mut self.p,
+        };
+        timing(&mut self.pipeline, &mut visible);
 
         let result = (decoded.upper_handler)(self, decoded.upper_word);
         if decoded.runs_lower {

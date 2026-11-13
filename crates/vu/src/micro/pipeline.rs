@@ -252,6 +252,46 @@ struct ViBackup {
     cycles: u8,
 }
 
+/// What the timing decisions of the pairs that follow depend on: the
+/// shape of the pipeline relative to the current cycle, without the
+/// values in flight. Pipelines with the same key make the same decisions
+/// for the same instruction pairs, so a block's timing is worked out once
+/// per key (see `block`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(super) struct TimingKey {
+    /// Pairs in the FMAC pipeline, oldest first: cycles since they entered
+    /// (capped at [`FMAC_LATENCY`], where they are due) and the fields
+    /// they write.
+    fmac: [(u8, FieldSet); FMAC_SLOTS],
+    fmac_len: u8,
+    /// Cycles until the FDIV and EFU results are due.
+    fdiv: Option<u8>,
+    efu: Option<u8>,
+    /// Loaded VI registers branches wait for: cycles until usable, mask.
+    loads: [(u8, u16); MAX_LOADS],
+    loads_len: u8,
+}
+
+/// `ILW`/`ILWR` results a key can describe (each waits four cycles and at
+/// most one is issued per cycle, so four is all a program can have).
+const MAX_LOADS: usize = 4;
+
+/// The timing decisions for one instruction pair, made at block compile
+/// time: what [`Pipeline::begin`] and [`Pipeline::write_back`] decide,
+/// so [`Pipeline::replay`] only carries them out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PairTiming {
+    /// Cycles the pair takes, stalls included.
+    elapsed: u32,
+    /// The pair waits for the EFU (whose result is written a cycle early).
+    shortens_efu: bool,
+    /// Results written back before the pair executes.
+    fmac_retired: u8,
+    fdiv_retired: bool,
+    efu_retired: bool,
+    loads_retired: u8,
+}
+
 /// The registers results are written back to.
 pub(super) struct Visible<'a> {
     pub(super) mac: &'a mut u16,
@@ -380,6 +420,96 @@ impl Pipeline {
         }
         if lower.pipe == Pipe::Ialu && lower.cycles > 0 {
             self.loads.push_back((self.cycle, u64::from(lower.cycles), lower.vi));
+        }
+    }
+
+    /// The timing key of the current state, or `None` if it has more
+    /// loads in flight than a key describes (not produced by programs).
+    pub(super) fn key(&self) -> Option<TimingKey> {
+        if self.loads.len() > MAX_LOADS {
+            return None;
+        }
+        let mut key = TimingKey::default();
+        let left = |start: u64, cycles: u64| {
+            (start + cycles).saturating_sub(self.cycle).min(u64::from(u8::MAX)) as u8
+        };
+        for n in 0..self.fmac_len {
+            let entry = &self.fmac[(self.fmac_head + n) % FMAC_SLOTS];
+            key.fmac[n] = ((self.cycle - entry.start).min(FMAC_LATENCY) as u8, entry.writes);
+        }
+        key.fmac_len = self.fmac_len as u8;
+        key.fdiv = self.fdiv.map(|t| left(t.start, t.cycles));
+        key.efu = self.efu.map(|t| left(t.start, t.cycles));
+        for (slot, &(start, cycles, mask)) in key.loads.iter_mut().zip(&self.loads) {
+            *slot = (left(start, cycles), mask);
+        }
+        key.loads_len = self.loads.len() as u8;
+        Some(key)
+    }
+
+    /// Runs a pair's timing on this pipeline, as [`Vu::step`] does around
+    /// executing it, and returns the decisions it made (for a block's
+    /// schedule). The values written back go nowhere.
+    ///
+    /// [`Vu::step`]: super::Vu
+    pub(super) fn schedule(
+        &mut self,
+        reads: FieldSet,
+        writes: FieldSet,
+        upper: &OpInfo,
+        lower: &OpInfo,
+    ) -> PairTiming {
+        let shortens_efu = lower.pipe == Pipe::Efu && self.efu.is_some();
+        let elapsed = self.begin(reads, lower);
+        let before = (self.fmac_len, self.fdiv.is_some(), self.efu.is_some(), self.loads.len());
+        let (mut mac, mut status, mut clip, mut q, mut p) = (0, 0, 0, 0, 0);
+        let mut nowhere =
+            Visible { mac: &mut mac, status: &mut status, clip: &mut clip, q: &mut q, p: &mut p };
+        self.write_back(&mut nowhere);
+        let timing = PairTiming {
+            elapsed: u32::try_from(elapsed).unwrap_or(u32::MAX),
+            shortens_efu,
+            fmac_retired: (before.0 - self.fmac_len) as u8,
+            fdiv_retired: before.1 && self.fdiv.is_none(),
+            efu_retired: before.2 && self.efu.is_none(),
+            loads_retired: (before.3 - self.loads.len()) as u8,
+        };
+        self.enter(writes, upper, lower);
+        timing
+    }
+
+    /// Carries out [`Pipeline::begin`] and [`Pipeline::write_back`] for a
+    /// pair whose decisions were made in advance ([`Pipeline::schedule`]
+    /// from the same [`TimingKey`]).
+    #[inline]
+    pub(super) fn replay(&mut self, timing: &PairTiming, visible: &mut Visible<'_>) {
+        let elapsed = u64::from(timing.elapsed);
+        self.cycle += elapsed;
+        if timing.shortens_efu
+            && let Some(efu) = self.efu.as_mut()
+        {
+            efu.cycles -= 1;
+        }
+        if let Some(backup) = self.vi_backup.as_mut() {
+            backup.cycles = backup.cycles.saturating_sub(elapsed.min(255) as u8);
+        }
+        for _ in 0..timing.fmac_retired {
+            apply_flags(&self.fmac[self.fmac_head], visible);
+            self.fmac_head = (self.fmac_head + 1) % FMAC_SLOTS;
+            self.fmac_len -= 1;
+        }
+        if timing.fdiv_retired
+            && let Some(fdiv) = self.fdiv.take()
+        {
+            apply_fdiv(fdiv, visible);
+        }
+        if timing.efu_retired
+            && let Some(efu) = self.efu.take()
+        {
+            *visible.p = efu.value;
+        }
+        for _ in 0..timing.loads_retired {
+            self.loads.pop_front();
         }
     }
 
