@@ -159,6 +159,12 @@ pub enum Op {
     JumpIfNotZero(Temp, Label),
     /// Leaves the block with `temp` as its result.
     Return(Temp),
+    /// Leaves the block for the block this exit is linked to
+    /// ([`Arena::link`]), which runs on the same state and memory. While
+    /// the exit is linked to none (as when compiled), returns
+    /// `(n + 1) << 32 | value`, where `n` is the exit's link index (see
+    /// [`Arena::returned_link`]); the result's bit 63 is clear.
+    Link(u32),
 }
 
 /// Why a block could not be compiled.
@@ -221,6 +227,29 @@ pub struct BlockId {
     epoch: u32,
 }
 
+/// Names a [`Op::Link`] exit of a block of an [`Arena`], to point at
+/// another block. Like [`BlockId`]s, ids from before [`Arena::clear`] are
+/// refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkId {
+    index: u32,
+    epoch: u32,
+}
+
+/// An exit's slot in the link table.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct LinkSlot {
+    /// Address of the exit's return stub, where an unlinked exit goes.
+    stub: u64,
+    /// What the block owning the exit works on.
+    layout: Layout,
+}
+
+/// Largest link index: results keep `index + 1` in bits 32-62.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const MAX_LINKS: usize = (1 << 31) - 1;
+
 /// Where a block's code starts and what it works on.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -230,15 +259,35 @@ struct Entry {
 }
 
 /// Native code for many blocks in one region of executable memory.
-#[derive(Debug)]
+///
+/// Blocks can be linked: an [`Op::Link`] exit jumps through its slot in
+/// the arena's link table, which holds the address of the exit's own
+/// return stub or of the entry of a block with the same [`Layout`]
+/// ([`Arena::link`]). The table never moves, so code refers to its slots
+/// by address.
 pub struct Arena {
     #[cfg(target_arch = "x86_64")]
     code: crate::memory::Code,
     /// Bytes of the region in use.
     used: usize,
     blocks: Vec<Entry>,
+    /// Jump targets of the link exits, read by the native code.
+    links: Box<[u64]>,
+    /// The link slots in use.
+    link_slots: Vec<LinkSlot>,
     /// Bumped by [`Arena::clear`], so older ids are refused.
     epoch: u32,
+}
+
+impl fmt::Debug for Arena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Arena")
+            .field("used", &self.used)
+            .field("blocks", &self.blocks.len())
+            .field("links", &self.link_slots.len())
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Arena {
@@ -248,7 +297,10 @@ impl Arena {
         {
             let code =
                 crate::memory::Code::new(capacity).map_err(|error| Error::Memory(error.kind()))?;
-            Ok(Self { code, used: 0, blocks: Vec::new(), epoch: 0 })
+            // A link exit is more than 16 bytes of code, so this many
+            // slots are never what fills an arena.
+            let links = vec![0; (code.capacity() / 16).min(MAX_LINKS)].into_boxed_slice();
+            Ok(Self { code, used: 0, blocks: Vec::new(), links, link_slots: Vec::new(), epoch: 0 })
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -258,9 +310,16 @@ impl Arena {
     }
 
     /// Compiles `ops` for `layout` into the arena. Execution starts at the
-    /// first operation; running off the end returns 0.
+    /// first operation; running off the end returns 0. Its link exits
+    /// start unlinked.
     pub fn add(&mut self, ops: &[Op], layout: Layout) -> Result<BlockId, Error> {
-        let bytes = emit(ops, layout)?;
+        let first = self.link_slots.len();
+        let exits = ops.iter().filter(|op| matches!(op, Op::Link(_))).count();
+        if first + exits > self.links.len() {
+            return Err(Error::Full);
+        }
+        let table = Links { address: self.links.as_ptr() as usize as u64, first };
+        let Emitted { code: bytes, stubs } = emit(ops, layout, table)?;
         #[cfg(target_arch = "x86_64")]
         {
             // Blocks start on 16-byte boundaries, which suits the fetcher.
@@ -268,19 +327,58 @@ impl Arena {
             if offset + bytes.len() > self.code.capacity() {
                 return Err(Error::Full);
             }
+            let index = u32::try_from(self.blocks.len()).map_err(|_| Error::Full)?;
             // `emit` has checked every slot and memory access against
             // `layout`, which is what `run` relies on.
             self.code.write(offset, &bytes).map_err(|error| Error::Memory(error.kind()))?;
             self.used = offset + bytes.len();
-            let index = u32::try_from(self.blocks.len()).map_err(|_| Error::Full)?;
+            for stub in stubs {
+                let stub = self.code.address(offset + stub);
+                self.links[self.link_slots.len()] = stub;
+                self.link_slots.push(LinkSlot { stub, layout });
+            }
             self.blocks.push(Entry { offset, layout });
             Ok(BlockId { index, epoch: self.epoch })
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = bytes;
+            let _ = (bytes, stubs);
             Err(Error::UnsupportedHost)
         }
+    }
+
+    /// Points link exit `from` at block `to`: taking the exit runs `to`.
+    ///
+    /// # Panics
+    ///
+    /// If either id is not of this arena since its last clear, or the two
+    /// blocks work on different layouts.
+    pub fn link(&mut self, from: LinkId, to: BlockId) {
+        let slot = self.link_slot(from);
+        let entry = self.entry(to);
+        assert_eq!(slot.layout, entry.layout, "linked blocks work on the same layout");
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.links[from.index as usize] = self.code.address(entry.offset);
+        }
+    }
+
+    /// Makes link exit `from` return again, as when it was compiled.
+    ///
+    /// # Panics
+    ///
+    /// If `from` is not of this arena since its last clear.
+    pub fn unlink(&mut self, from: LinkId) {
+        let slot = self.link_slot(from);
+        self.links[from.index as usize] = slot.stub;
+    }
+
+    /// The unlinked exit that returned `result`, if any: blocks that link
+    /// keep bits 32-62 of their other results clear.
+    pub fn returned_link(&self, result: u64) -> Option<LinkId> {
+        let index = ((result >> 32) as u32 & 0x7fff_ffff).checked_sub(1)?;
+        let exists = (index as usize) < self.link_slots.len();
+        exists.then_some(LinkId { index, epoch: self.epoch })
     }
 
     /// What block `id` works on.
@@ -322,6 +420,9 @@ impl Arena {
     /// Drops every block, making room for new ones.
     pub fn clear(&mut self) {
         self.blocks.clear();
+        // The slots' targets are stale, but only code compiled from now on
+        // (which sets its slots first) can reach them.
+        self.link_slots.clear();
         self.used = 0;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -345,6 +446,11 @@ impl Arena {
         let entry = self.blocks.get(id.index as usize).filter(|_| id.epoch == self.epoch);
         *entry.expect("the block belongs to this arena")
     }
+
+    fn link_slot(&self, id: LinkId) -> LinkSlot {
+        let slot = self.link_slots.get(id.index as usize).filter(|_| id.epoch == self.epoch);
+        *slot.expect("the link belongs to this arena")
+    }
 }
 
 /// A single block in an arena of its own.
@@ -358,7 +464,7 @@ impl Block {
     /// Compiles `ops` for `layout`. Execution starts at the first
     /// operation; running off the end returns 0.
     pub fn compile(ops: &[Op], layout: Layout) -> Result<Self, Error> {
-        let size = emit(ops, layout)?.len();
+        let size = emit(ops, layout, Links { address: 0, first: 0 })?.code.len();
         let mut arena = Arena::new(size)?;
         let id = arena.add(ops, layout)?;
         Ok(Self { arena, id })
@@ -380,14 +486,31 @@ impl Block {
     }
 }
 
+/// The link table a block is compiled against.
+#[derive(Debug, Clone, Copy)]
+struct Links {
+    /// Address of the table.
+    address: u64,
+    /// The slot of the block's first link exit; the others follow.
+    first: usize,
+}
+
+/// A block's code.
+struct Emitted {
+    code: Vec<u8>,
+    /// Offsets of the return stubs of the link exits, in order.
+    stubs: Vec<usize>,
+}
+
 /// Checks `ops` and translates them to x86-64 code: a System V function of
 /// the state and memory pointers that reads and writes only slots below
 /// `layout.slots` and bytes below `layout.memory`, uses only
 /// [`TEMP_REGISTERS`] and [`SCRATCH`] and no stack, jumps only inside
-/// itself and always returns unless the program loops forever.
-/// `Arena::run` is sound because of exactly these properties, so each arm
-/// below must keep them.
-fn emit(ops: &[Op], layout: Layout) -> Result<Vec<u8>, Error> {
+/// itself or through its slots of the link table `links` (whose targets
+/// [`Arena`] keeps to its own stubs and blocks of the same layout), and
+/// always returns unless the program loops forever. `Arena::run` is sound
+/// because of exactly these properties, so each arm below must keep them.
+fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
     let Layout { slots, memory } = layout;
     if memory != 0 && !(memory.is_power_of_two() && (8..=MAX_MEMORY).contains(&memory)) {
         return Err(Error::BadMemorySize(memory));
@@ -415,6 +538,7 @@ fn emit(ops: &[Op], layout: Layout) -> Result<Vec<u8>, Error> {
     let in_memory = Indexed { base: MEMORY, index: SCRATCH, scale: 1, displacement: 0 };
 
     let mut assembler = Assembler::default();
+    let mut stubs = Vec::new();
     let mut labels = std::collections::HashMap::<Label, AsmLabel>::new();
     let mut target = |assembler: &mut Assembler, label: Label| {
         *labels.entry(label).or_insert_with(|| assembler.label())
@@ -529,15 +653,25 @@ fn emit(ops: &[Op], layout: Layout) -> Result<Vec<u8>, Error> {
                 }
                 assembler.ret();
             }
+            Op::Link(value) => {
+                let index = links.first + stubs.len();
+                let slot = links.address + 8 * index as u64;
+                assembler.mov_immediate64(SCRATCH, slot);
+                assembler.jump_through(SCRATCH);
+                stubs.push(assembler.position());
+                assembler.mov_immediate(Reg::Rax, ((index as u64 + 1) << 32) | u64::from(value));
+                assembler.ret();
+            }
         }
     }
     // Running off the end returns 0 rather than executing what follows.
     assembler.mov_immediate(Reg::Rax, 0);
     assembler.ret();
-    assembler.finish().map_err(|error| match error {
+    let code = assembler.finish().map_err(|error| match error {
         AsmError::UnboundLabel => Error::UnboundLabel,
         AsmError::DuplicateLabel => Error::DuplicateLabel,
-    })
+    })?;
+    Ok(Emitted { code, stubs })
 }
 
 #[cfg(test)]
@@ -554,7 +688,8 @@ mod tests {
 
     #[test]
     fn rejects_programs_that_could_leave_their_state() {
-        let compile = |ops: &[Op], layout| emit(ops, layout).map(|_| ());
+        let compile =
+            |ops: &[Op], layout| emit(ops, layout, Links { address: 0, first: 0 }).map(|_| ());
         assert_eq!(
             compile(&[Op::Load(A, 4)], slots(4)),
             Err(Error::SlotOutOfRange { slot: 4, slots: 4 })
@@ -778,6 +913,79 @@ mod tests {
             assert!(arena.is_empty());
             let id = arena.add(&[Op::Const(A, 5), Op::Return(A)], slots(0)).unwrap();
             assert_eq!(arena.run(id, &mut [], &mut []), 5);
+        }
+
+        #[test]
+        fn linked_exits_continue_in_other_blocks() {
+            let mut arena = Arena::new(4096).unwrap();
+            // Each block adds its number to slot 0, then leaves through a
+            // link exit returning 10 + its number.
+            let block = |arena: &mut Arena, n: u64| {
+                let ops = [
+                    Op::Load(A, 0),
+                    Op::Const(B, n),
+                    Op::Add(A, B),
+                    Op::Store(0, A),
+                    Op::Link(10 + n as u32),
+                ];
+                arena.add(&ops, slots(1)).unwrap()
+            };
+            let (first, second) = (block(&mut arena, 1), block(&mut arena, 2));
+            let mut state = [0];
+            let result = arena.run(first, &mut state, &mut []);
+            assert_eq!((result as u32, state[0]), (11, 1), "unlinked: returns");
+            let exit = arena.returned_link(result).unwrap();
+            assert_eq!(arena.returned_link(11), None);
+
+            arena.link(exit, second);
+            let result = arena.run(first, &mut state, &mut []);
+            assert_eq!((result as u32, state[0]), (12, 4), "ran on into the second block");
+            assert_ne!(arena.returned_link(result), Some(exit));
+            assert_eq!(result >> 63, 0);
+
+            arena.unlink(exit);
+            assert_eq!(arena.run(first, &mut state, &mut []) as u32, 11);
+
+            // A block linked to itself loops until it returns some other
+            // way.
+            let (top, done) = (Label(0), Label(1));
+            let countdown = [
+                Op::Label(top),
+                Op::Load(A, 0),
+                Op::JumpIfZero(A, done),
+                Op::Const(B, 1),
+                Op::Sub(A, B),
+                Op::Store(0, A),
+                Op::Link(0),
+                Op::Label(done),
+                Op::Const(A, 99),
+                Op::Return(A),
+            ];
+            let looping = arena.add(&countdown, slots(1)).unwrap();
+            let mut state = [5];
+            let exit = arena.returned_link(arena.run(looping, &mut state, &mut [])).unwrap();
+            arena.link(exit, looping);
+            assert_eq!((arena.run(looping, &mut state, &mut []), state[0]), (99, 0));
+        }
+
+        #[test]
+        #[should_panic(expected = "linked blocks work on the same layout")]
+        fn links_join_blocks_of_one_layout() {
+            let mut arena = Arena::new(4096).unwrap();
+            let from = arena.add(&[Op::Link(0)], slots(1)).unwrap();
+            let to = arena.add(&[], slots(2)).unwrap();
+            let exit = arena.returned_link(arena.run(from, &mut [0], &mut [])).unwrap();
+            arena.link(exit, to);
+        }
+
+        #[test]
+        #[should_panic(expected = "the link belongs to this arena")]
+        fn cleared_links_are_refused() {
+            let mut arena = Arena::new(4096).unwrap();
+            let from = arena.add(&[Op::Link(0)], slots(0)).unwrap();
+            let exit = arena.returned_link(arena.run(from, &mut [], &mut [])).unwrap();
+            arena.clear();
+            arena.unlink(exit);
         }
 
         #[test]

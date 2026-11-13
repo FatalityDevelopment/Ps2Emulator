@@ -33,4 +33,4 @@ pub use error::EeError;
 pub use exception::Exception;
 pub use fpu::Fpu;
 pub use instruction::Instruction;
-pub use recompiler::{CODE_PAGE_SIZE, Recompiler};
+pub use recompiler::{CODE_LINE_SIZE, CODE_PAGE_SIZE, Recompiler};
