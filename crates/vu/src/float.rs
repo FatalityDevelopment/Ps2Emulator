@@ -52,6 +52,39 @@ pub(crate) fn result(value: f32) -> (u32, FieldFlags) {
     }
 }
 
+/// Rounds the four exact results of an FMAC operation to VU format,
+/// returning their bits and MAC flags (each flag group laid out like the
+/// field mask: x is bit 3). The same as [`result`] per field, written
+/// without branches so the four fields are worked on together.
+#[inline]
+pub(crate) fn results(exact: [f32; 4]) -> ([u32; 4], u16) {
+    // Bit of field k in each flag group.
+    const FIELD: [u32; 4] = [8, 4, 2, 1];
+    let mut values = [0; 4];
+    let mut mac = 0;
+    for k in 0..4 {
+        let bits = exact[k].to_bits();
+        let sign = bits & 0x8000_0000;
+        let exponent = bits & 0x7f80_0000;
+        let zero = exponent == 0;
+        let overflow = exponent == 0x7f80_0000;
+        let underflow = zero & (bits & 0x007f_ffff != 0);
+        values[k] = if zero {
+            sign
+        } else if overflow {
+            sign | MAX
+        } else {
+            bits
+        };
+        let field = FIELD[k];
+        mac |= (u32::from(zero) * field)
+            | (u32::from(sign != 0) * (field << 4))
+            | (u32::from(underflow) * (field << 8))
+            | (u32::from(overflow) * (field << 12));
+    }
+    (values, mac as u16)
+}
+
 /// Clamps without flags (`DIV`/`SQRT`/EFU results, conversions).
 #[inline]
 pub(crate) fn clamp(value: f32) -> u32 {
@@ -106,6 +139,30 @@ mod tests {
             (0x8000_0000, true, true, true)
         );
         assert_eq!(result(1.5).0, 1.5f32.to_bits());
+    }
+
+    #[test]
+    fn four_field_results_match_one_field_results() {
+        // Edges of every class (zero, denormal, normal, max, infinity,
+        // NaN) of both signs, and a sweep of patterns between them.
+        let mut patterns = vec![0, 1, 0x007f_ffff, 0x0080_0000, MAX, 0x7f80_0000, 0x7fc0_0000];
+        patterns.extend((0..4096u32).map(|n| n.wrapping_mul(0x9e37_79b9)));
+        let signed: Vec<u32> =
+            patterns.iter().flat_map(|&p| [p & 0x7fff_ffff, p | 0x8000_0000]).collect();
+        for fields in signed.chunks_exact(4) {
+            let exact: [f32; 4] = std::array::from_fn(|k| f32::from_bits(fields[k]));
+            let (values, mac) = results(exact);
+            for (k, &value) in exact.iter().enumerate() {
+                let (bits, flags) = result(value);
+                let bit = 3 - k;
+                let expected = (u16::from(flags.zero) << bit)
+                    | (u16::from(flags.sign) << (4 + bit))
+                    | (u16::from(flags.underflow) << (8 + bit))
+                    | (u16::from(flags.overflow) << (12 + bit));
+                assert_eq!(values[k], bits, "{:#x}", fields[k]);
+                assert_eq!(mac & (0x1111 << bit), expected, "{:#x}", fields[k]);
+            }
+        }
     }
 
     #[test]

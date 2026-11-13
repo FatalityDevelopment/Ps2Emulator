@@ -8,7 +8,7 @@
 //! needs too, with Rust functions as its output.
 
 use super::{UpperResult, Vu, f, field_mask};
-use crate::float::{self, FieldFlags};
+use crate::float;
 
 /// Executes one decoded upper operation, returning its uncommitted result.
 pub(super) type Handler = fn(&Vu, u32) -> UpperResult;
@@ -158,20 +158,18 @@ fn fmac<const A: u8, const O: u8, const ACC: bool>(vu: &Vu, op: u32) -> UpperRes
         }
         None
     } else {
-        let mut mac = 0;
-        for k in 0..4 {
+        let exact = std::array::from_fn(|k| {
             let (a, b) = (f(fs[k]), f(second[k]));
-            let exact = match A {
+            match A {
                 ADD => a + b,
                 SUB => a - b,
                 MUL => a * b,
                 MADD => f(vu.acc[k]) + a * b,
                 _ => f(vu.acc[k]) - a * b,
-            };
-            let (bits, flags) = float::result(exact);
-            value[k] = bits;
-            mac |= mac_bits(flags, k);
-        }
+            }
+        });
+        let (bits, mac) = float::results(exact);
+        value = bits;
         // Each flag group is laid out like the field mask (x highest).
         Some(mac & (u16::from(mask) * 0x1111))
     };
@@ -208,16 +206,13 @@ fn outer_product<const ACC: bool>(vu: &Vu, op: u32) -> UpperResult {
     let fs = vu.vf[((op >> 11) & 0x1f) as usize];
     let ft = vu.vf[((op >> 16) & 0x1f) as usize];
     let (a, b) = ([1, 2, 0], [2, 0, 1]);
-    let mut value = [0; 4];
-    let mut mac = 0;
-    for k in 0..3 {
-        let product = f(fs[a[k]]) * f(ft[b[k]]);
-        let exact = if ACC { product } else { f(vu.acc[k]) - product };
-        let (bits, flags) = float::result(exact);
-        value[k] = bits;
-        mac |= mac_bits(flags, k);
-    }
-    let (mask, mac) = (0b1110, Some(mac));
+    let exact = std::array::from_fn(|k| {
+        // w is not computed (and its flags are masked off).
+        let product = if k < 3 { f(fs[a[k]]) * f(ft[b[k]]) } else { 0.0 };
+        if ACC { product } else { f(vu.acc[k]) - product }
+    });
+    let (value, mac) = float::results(exact);
+    let (mask, mac) = (0b1110, Some(mac & 0xeeee));
     if ACC {
         UpperResult { acc: Some((mask, value)), mac, ..UpperResult::default() }
     } else {
@@ -252,14 +247,4 @@ impl Vu {
     pub(super) fn upper(&self, op: u32) -> UpperResult {
         handler(op)(self, op)
     }
-}
-
-/// MAC flag bits for field `k` (x = 0 maps to bit 3 of each group).
-#[inline]
-fn mac_bits(flags: FieldFlags, k: usize) -> u16 {
-    let bit = 3 - k;
-    (u16::from(flags.zero) << bit)
-        | (u16::from(flags.sign) << (4 + bit))
-        | (u16::from(flags.underflow) << (8 + bit))
-        | (u16::from(flags.overflow) << (12 + bit))
 }

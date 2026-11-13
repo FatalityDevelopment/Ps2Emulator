@@ -42,7 +42,9 @@ pub(super) struct Block {
     generation: u64,
     /// The pairs and their timing.
     pub(super) pairs: Vec<(Decoded, PairTiming)>,
-    /// The key the pipeline has after the last pair, if it has one.
+    /// The key the pipeline has after the last pair, if it has one
+    /// (checked in debug builds).
+    #[cfg(debug_assertions)]
     exit: Option<TimingKey>,
     /// Blocks entered after this one, by their address.
     links: Vec<(u32, usize)>,
@@ -187,14 +189,14 @@ fn compile(
         entry,
         generation: memory.micro_generation(),
         pairs,
+        #[cfg(debug_assertions)]
         exit: timing.key(),
         links: Vec::new(),
     }
 }
 
 impl Block {
-    /// The key the block leaves the pipeline with (checked in debug
-    /// builds).
+    /// The key the block leaves the pipeline with.
     #[cfg(debug_assertions)]
     pub(super) fn exit(&self) -> Option<TimingKey> {
         self.exit
