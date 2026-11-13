@@ -8,8 +8,7 @@
 use ps2_jit::{Label, Op, Temp, Width};
 
 use super::{
-    BRANCH_TAKEN, BRANCH_TARGET, CODE_PAGE_SIZE, CODE_PAGE_SLOTS, CODE_PAGES, COUNT_SHIFT,
-    DELAY_SLOT,
+    BRANCH_TAKEN, BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, DELAY_SLOT,
 };
 use crate::{Instruction, cpu::sign_extend32};
 
@@ -31,16 +30,17 @@ pub(super) struct Lowered {
     pub(super) len: u32,
 }
 
-/// A block's result for `count` instructions executed, continuing at `pc`.
-const fn exit(count: usize, pc: u32) -> u64 {
-    ((count as u64) << COUNT_SHIFT) | pc as u64
-}
-
 /// Lowers the block starting at virtual address `start`, whose
 /// instructions are `words` (up to the end of its page), for main RAM of
 /// `ram` bytes. `None` if not even the first instruction compiles.
+///
+/// The block first takes its length from the cycle budget, returning
+/// `start` at once if the budget is shorter; exits after fewer
+/// instructions give the difference back.
 pub(super) fn block(words: &[u32], start: u32, ram: usize) -> Option<Lowered> {
-    let mut builder = Builder { ops: Vec::new(), stubs: Vec::new(), labels: 0, ram };
+    let mut builder =
+        Builder { ops: Vec::new(), stubs: Vec::new(), labels: 0, ram, start, length_at: 0 };
+    builder.take_budget();
     for (k, &word) in words.iter().enumerate() {
         let pc = start.wrapping_add(4 * k as u32);
         let i = Instruction(word);
@@ -55,7 +55,7 @@ pub(super) fn block(words: &[u32], start: u32, ram: usize) -> Option<Lowered> {
             builder.reset(mark);
             return builder.end(k, pc);
         }
-        let exit = builder.stub(Stub::Exit(exit(k, pc)));
+        let exit = builder.stub(Stub::Return { count: k, pc });
         if !builder.plain(i, exit) {
             builder.reset(mark);
             return builder.end(k, pc);
@@ -64,14 +64,18 @@ pub(super) fn block(words: &[u32], start: u32, ram: usize) -> Option<Lowered> {
     builder.end(words.len(), start.wrapping_add(4 * words.len() as u32))
 }
 
-/// How a block leaves through a side exit.
+/// How a block leaves other than at its end.
 #[derive(Debug, Clone, Copy)]
 enum Stub {
-    /// Returns this result.
-    Exit(u64),
+    /// After `count` instructions, returns to continue at `pc`.
+    Return { count: usize, pc: u32 },
+    /// After `count` instructions, continues at `pc` through a link.
+    Link { count: usize, pc: u32 },
     /// Leaves before the delay slot (instruction `count`, at `slot`): its
     /// branch has been executed and decided.
     DelaySlot { count: usize, slot: u32 },
+    /// The block does not fit the budget: returns before running.
+    NoRoom,
 }
 
 /// When a branch is taken.
@@ -158,6 +162,10 @@ struct Builder {
     labels: u16,
     /// Main RAM size in bytes.
     ram: usize,
+    /// Address of the first instruction.
+    start: u32,
+    /// Index of the operation loading the block's length.
+    length_at: usize,
 }
 
 impl Builder {
@@ -186,37 +194,78 @@ impl Builder {
         self.ops.push(op);
     }
 
-    /// Ends the block before instruction `count` (at `pc`).
+    /// `budget -= length`, leaving through [`Stub::NoRoom`] if the budget
+    /// is shorter (the length is filled in by [`Builder::finish`]).
+    fn take_budget(&mut self) {
+        let no_room = self.stub(Stub::NoRoom);
+        self.op(Op::Load(A, BUDGET));
+        self.length_at = self.ops.len();
+        self.op(Op::Const(B, 0));
+        self.op(Op::Move(C, A));
+        self.op(Op::SetLessUnsigned(C, B));
+        self.op(Op::JumpIfNotZero(C, no_room));
+        self.op(Op::Sub(A, B));
+        self.op(Op::Store(BUDGET, A));
+    }
+
+    /// `budget += cycles`.
+    fn give_back(&mut self, cycles: usize) {
+        if cycles != 0 {
+            self.op(Op::Load(A, BUDGET));
+            self.op(Op::Const(B, cycles as u64));
+            self.op(Op::Add(A, B));
+            self.op(Op::Store(BUDGET, A));
+        }
+    }
+
+    /// `return pc` (zero-extended: no link, no delay slot).
+    fn return_to(&mut self, pc: u32) {
+        self.op(Op::Const(A, u64::from(pc)));
+        self.op(Op::Return(A));
+    }
+
+    /// Ends the block before instruction `count` (at `pc`), where the
+    /// next block, if any, follows on.
     fn end(mut self, count: usize, pc: u32) -> Option<Lowered> {
         if count == 0 {
             return None;
         }
-        self.op(Op::Const(A, exit(count, pc)));
-        self.op(Op::Return(A));
+        self.op(Op::Link(pc));
         Some(self.finish(count))
     }
 
-    /// Appends the side exits.
+    /// Sets the block's length to `len` and appends the side exits.
     fn finish(mut self, len: usize) -> Lowered {
+        self.ops[self.length_at] = Op::Const(B, len as u64);
         for (label, stub) in std::mem::take(&mut self.stubs) {
             self.op(Op::Label(label));
             match stub {
-                Stub::Exit(result) => self.op(Op::Const(A, result)),
+                Stub::Return { count, pc } => {
+                    self.give_back(len - count);
+                    self.return_to(pc);
+                }
+                Stub::Link { count, pc } => {
+                    self.give_back(len - count);
+                    self.op(Op::Link(pc));
+                }
                 Stub::DelaySlot { count, slot } => {
-                    // Taken: the slot runs next, then the target.
+                    self.give_back(len - count);
+                    // Taken: the slot runs next, then the target (which
+                    // stays in its slot).
                     let not_taken = self.label();
                     self.op(Op::Load(A, BRANCH_TAKEN));
                     self.op(Op::JumpIfZero(A, not_taken));
-                    self.op(Op::Load(A, BRANCH_TARGET));
-                    self.op(Op::Const(B, DELAY_SLOT | exit(count, 0)));
-                    self.op(Op::Or(A, B));
+                    self.op(Op::Const(A, DELAY_SLOT | u64::from(slot)));
                     self.op(Op::Return(A));
                     // Not taken: the slot is an ordinary instruction.
                     self.op(Op::Label(not_taken));
-                    self.op(Op::Const(A, exit(count, slot)));
+                    self.return_to(slot);
+                }
+                Stub::NoRoom => {
+                    let start = self.start;
+                    self.return_to(start);
                 }
             }
-            self.op(Op::Return(A));
         }
         Lowered { ops: self.ops, len: len as u32 }
     }
@@ -468,15 +517,17 @@ impl Builder {
         self.op(Op::And(A, C));
     }
 
-    /// Leaves through `exit` if RAM offset `A` lies in a page compiled
-    /// code was built from: the interpreter's store then counts the write.
-    fn require_data_page(&mut self, exit: Label) {
-        let page_bits = CODE_PAGE_SIZE.trailing_zeros() as u8;
+    /// Leaves through `exit` if RAM offset `A` lies in a code line compiled
+    /// code was built from: the interpreter's store then reports the
+    /// write. (Accesses are aligned and at most 16 bytes, so they stay in
+    /// one line.)
+    fn require_data_line(&mut self, exit: Label) {
+        let line_bits = CODE_LINE_SIZE.trailing_zeros() as u8;
         self.op(Op::Move(B, A));
-        self.op(Op::ShiftRight(B, page_bits));
+        self.op(Op::ShiftRight(B, line_bits));
         self.op(Op::Move(C, B));
         self.op(Op::ShiftRight(C, 6));
-        self.op(Op::LoadIndexed { temp: C, base: CODE_PAGES, len: CODE_PAGE_SLOTS, index: C });
+        self.op(Op::LoadIndexed { temp: C, base: CODE_LINES, len: CODE_LINE_SLOTS, index: C });
         self.op(Op::ShiftRightBy(C, B));
         self.op(Op::Const(D, 1));
         self.op(Op::And(C, D));
@@ -493,7 +544,7 @@ impl Builder {
     fn store(&mut self, i: Instruction, width: Width, exit: Label) {
         self.address(i);
         self.require_ram(width.bytes() as u32, exit);
-        self.require_data_page(exit);
+        self.require_data_line(exit);
         self.get(B, i.rt());
         self.op(Op::StoreMemory { address: A, value: B, width });
     }
@@ -522,7 +573,7 @@ impl Builder {
 
     fn store_quad(&mut self, i: Instruction, exit: Label) {
         self.quad_address(i, exit);
-        self.require_data_page(exit);
+        self.require_data_line(exit);
         let rt = i.rt();
         self.get(B, rt);
         self.op(Op::StoreMemory { address: A, value: B, width: Width::Double });
@@ -574,14 +625,14 @@ impl Builder {
             }
         }
         self.op(Op::Store(BRANCH_TAKEN, A));
-        match branch.destination {
-            Destination::Relative => {
-                self.op(Op::Const(C, u64::from(slot.wrapping_add(i.branch_offset()))));
-            }
-            Destination::Region => {
-                self.op(Op::Const(C, u64::from((slot & 0xf000_0000) | (i.target() << 2))));
-            }
-            Destination::Register => {
+        let target = match branch.destination {
+            Destination::Relative => Some(slot.wrapping_add(i.branch_offset())),
+            Destination::Region => Some((slot & 0xf000_0000) | (i.target() << 2)),
+            Destination::Register => None,
+        };
+        match target {
+            Some(target) => self.op(Op::Const(C, u64::from(target))),
+            None => {
                 self.get(C, i.rs());
                 self.op(Op::ZeroExtend32(C));
             }
@@ -592,7 +643,7 @@ impl Builder {
             self.set(link, D);
         }
         if branch.likely {
-            let skip = self.stub(Stub::Exit(exit(k + 1, pc.wrapping_add(8))));
+            let skip = self.stub(Stub::Link { count: k + 1, pc: pc.wrapping_add(8) });
             self.op(Op::JumpIfZero(A, skip));
         }
 
@@ -601,16 +652,18 @@ impl Builder {
             return false;
         }
 
-        let taken = exit(k + 2, 0);
         if branch.condition != Always {
-            let not_taken = self.stub(Stub::Exit(exit(k + 2, pc.wrapping_add(8))));
+            let not_taken = self.stub(Stub::Link { count: k + 2, pc: pc.wrapping_add(8) });
             self.op(Op::Load(A, BRANCH_TAKEN));
             self.op(Op::JumpIfZero(A, not_taken));
         }
-        self.op(Op::Load(A, BRANCH_TARGET));
-        self.op(Op::Const(B, taken));
-        self.op(Op::Or(A, B));
-        self.op(Op::Return(A));
+        match target {
+            Some(target) => self.op(Op::Link(target)),
+            None => {
+                self.op(Op::Load(A, BRANCH_TARGET));
+                self.op(Op::Return(A));
+            }
+        }
         true
     }
 }
