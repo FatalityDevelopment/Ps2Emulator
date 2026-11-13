@@ -8,6 +8,13 @@ use crate::{
 /// Size of the EE scratchpad RAM in bytes.
 pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
 
+/// Slots of [`Ee::state`] holding the GPRs: GPR `n` is the doubleword pair
+/// (low, high) at slots `2n` and `2n + 1`.
+pub(crate) const GPR_SLOTS: usize = 64;
+/// Slots of [`Ee::state`] in all: the GPRs, then what compiled code keeps
+/// (see `recompiler`).
+pub(crate) const STATE_SLOTS: usize = GPR_SLOTS + crate::recompiler::EXTRA_SLOTS;
+
 /// Reset vector (BIOS entry point).
 const RESET_VECTOR: u32 = 0xbfc0_0000;
 /// Exception vector base when `Status.BEV` is clear.
@@ -24,7 +31,9 @@ const INTERRUPT_VECTOR_OFFSET: u32 = 0x200;
 /// naturally yields one delay slot.
 #[derive(Clone)]
 pub struct Ee {
-    pub(crate) gpr: [u128; 32],
+    /// The GPRs (see [`GPR_SLOTS`]), followed by state of compiled code,
+    /// as 64-bit slots that compiled blocks address directly.
+    pub(crate) state: [u64; STATE_SLOTS],
     pub(crate) hi: u128,
     pub(crate) lo: u128,
     /// Funnel shift amount in bytes (0..=15), used by `QFSRV`.
@@ -54,7 +63,7 @@ impl Ee {
     /// Creates a core in its power-on state.
     pub fn new() -> Self {
         Self {
-            gpr: [0; 32],
+            state: [0; STATE_SLOTS],
             hi: 0,
             lo: 0,
             sa: 0,
@@ -79,6 +88,11 @@ impl Ee {
     ///
     /// On error the program counter is left pointing at the offending
     /// instruction so the host can inspect or report it.
+    ///
+    /// Always inlined: it is the body of every execution loop (the
+    /// interpreter's and the recompiler's fallback), and each loop runs
+    /// fastest with its own copy.
+    #[inline(always)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<(), EeError> {
         if self.cop0.cycle >= self.cop0.next_event && self.cop0.service() {
             self.current_pc = self.pc;
@@ -133,7 +147,7 @@ impl Ee {
 
     /// Full 128-bit value of GPR `index`.
     pub fn gpr(&self, index: usize) -> u128 {
-        self.gpr[index]
+        self.gpr128(index)
     }
 
     /// Sets GPR `index` (writes to `$zero` are ignored).
@@ -217,21 +231,27 @@ impl Ee {
 
     // ---- Register helpers used by the interpreter ----
 
+    /// Full 128-bit value of a GPR.
+    #[inline]
+    pub(crate) fn gpr128(&self, index: usize) -> u128 {
+        u128::from(self.state[2 * index]) | (u128::from(self.state[2 * index + 1]) << 64)
+    }
+
     #[inline]
     pub(crate) fn gpr64(&self, index: usize) -> u64 {
-        self.gpr[index] as u64
+        self.state[2 * index]
     }
 
     #[inline]
     pub(crate) fn gpr32(&self, index: usize) -> u32 {
-        self.gpr[index] as u32
+        self.state[2 * index] as u32
     }
 
     /// Writes the low doubleword of a GPR, preserving the upper one.
     #[inline]
     pub(crate) fn set_gpr64(&mut self, index: usize, value: u64) {
         if index != 0 {
-            self.gpr[index] = (self.gpr[index] & !u128::from(u64::MAX)) | u128::from(value);
+            self.state[2 * index] = value;
         }
     }
 
@@ -244,7 +264,8 @@ impl Ee {
     #[inline]
     pub(crate) fn set_gpr128(&mut self, index: usize, value: u128) {
         if index != 0 {
-            self.gpr[index] = value;
+            self.state[2 * index] = value as u64;
+            self.state[2 * index + 1] = (value >> 64) as u64;
         }
     }
 
@@ -332,7 +353,7 @@ impl std::fmt::Debug for Ee {
         f.debug_struct("Ee")
             .field("pc", &format_args!("{:#010x}", self.pc))
             .field("next_pc", &format_args!("{:#010x}", self.next_pc))
-            .field("gpr", &self.gpr)
+            .field("gpr", &std::array::from_fn::<u128, 32, _>(|n| self.gpr128(n)))
             .field("hi", &self.hi)
             .field("lo", &self.lo)
             .field("sa", &self.sa)

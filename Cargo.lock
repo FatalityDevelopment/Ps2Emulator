@@ -352,6 +352,7 @@ version = "0.1.0"
 name = "ps2-ee"
 version = "0.1.0"
 dependencies = [
+ "ps2-jit",
  "ps2-vu",
 ]
 

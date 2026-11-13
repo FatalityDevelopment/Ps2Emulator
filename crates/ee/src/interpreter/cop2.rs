@@ -42,7 +42,7 @@ impl Ee {
             0x02 => self.set_gpr64(rt, vu.read_control(id)),
             0x05 => {
                 if id != 0 {
-                    vu.vf[id] = from_u128(self.gpr[rt]);
+                    vu.vf[id] = from_u128(self.gpr128(rt));
                 }
             }
             0x06 => {
