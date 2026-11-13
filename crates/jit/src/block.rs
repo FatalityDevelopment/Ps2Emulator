@@ -2,17 +2,24 @@
 
 use std::fmt;
 
-use crate::x64::{Alu, AsmError, AsmLabel, Assembler, Condition, Reg, Shift};
+use crate::x64::{Alu, AsmError, AsmLabel, Assembler, Condition, Indexed, Reg, Shift, Size};
 
 /// Number of temporaries a block can use.
-pub const TEMPS: usize = 8;
+pub const TEMPS: usize = 6;
 
 /// The host registers of the temporaries: all caller-saved in the System V
 /// convention the block is called with, so none needs saving.
-const TEMP_REGISTERS: [Reg; TEMPS] =
-    [Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::Rsi, Reg::R8, Reg::R9, Reg::R10, Reg::R11];
+const TEMP_REGISTERS: [Reg; TEMPS] = [Reg::Rax, Reg::Rdx, Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 /// The register holding the state pointer (the first argument).
 const STATE: Reg = Reg::Rdi;
+/// The register holding the memory pointer (the second argument).
+const MEMORY: Reg = Reg::Rsi;
+/// Scratch register for shift counts, flags and addresses (caller-saved,
+/// never a temporary).
+const SCRATCH: Reg = Reg::Rcx;
+/// Largest memory a block can address: masks must fit a signed 32-bit
+/// immediate.
+const MAX_MEMORY: usize = 1 << 30;
 
 /// A 64-bit temporary, `Temp(0)` to `Temp(TEMPS - 1)`. Temporaries start
 /// with unspecified values.
@@ -23,6 +30,50 @@ pub struct Temp(pub u8);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Label(pub u16);
 
+/// Bytes moved by a memory access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    /// 1 byte.
+    Byte,
+    /// 2 bytes.
+    Half,
+    /// 4 bytes.
+    Word,
+    /// 8 bytes.
+    Double,
+}
+
+impl Width {
+    /// The access size in bytes.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Half => 2,
+            Self::Word => 4,
+            Self::Double => 8,
+        }
+    }
+
+    const fn size(self) -> Size {
+        match self {
+            Self::Byte => Size::Byte,
+            Self::Half => Size::Half,
+            Self::Word => Size::Word,
+            Self::Double => Size::Double,
+        }
+    }
+}
+
+/// What a block works on: `slots` 64-bit state slots and `memory` bytes
+/// of memory (0, or a power of two from 8 to 1 GiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// State slots.
+    pub slots: usize,
+    /// Memory bytes.
+    pub memory: usize,
+}
+
 /// One operation of a block. Arithmetic is 64-bit and wraps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -32,6 +83,17 @@ pub enum Op {
     Load(Temp, usize),
     /// `state[slot] = temp`.
     Store(usize, Temp),
+    /// `temp = state[base + index % len]`; `len` is a power of two.
+    LoadIndexed {
+        /// Destination.
+        temp: Temp,
+        /// First slot of the table.
+        base: usize,
+        /// Slots in the table.
+        len: usize,
+        /// Position in the table (wrapped to `len`).
+        index: Temp,
+    },
     /// `destination = source`.
     Move(Temp, Temp),
     /// `destination += source`.
@@ -50,6 +112,43 @@ pub enum Op {
     ShiftRight(Temp, u8),
     /// `temp >>= count`, filling with the sign bit.
     ShiftRightArithmetic(Temp, u8),
+    /// `destination <<= count % 64`.
+    ShiftLeftBy(Temp, Temp),
+    /// `destination >>= count % 64`, filling with zeros.
+    ShiftRightBy(Temp, Temp),
+    /// `destination >>= count % 64`, filling with the sign bit.
+    ShiftRightArithmeticBy(Temp, Temp),
+    /// `temp = temp as i32 as u64`.
+    SignExtend32(Temp),
+    /// `temp = temp as u32 as u64`.
+    ZeroExtend32(Temp),
+    /// `destination = (destination as i64) < (source as i64)` (0 or 1).
+    SetLess(Temp, Temp),
+    /// `destination = destination < source` (0 or 1).
+    SetLessUnsigned(Temp, Temp),
+    /// Reads `width` bytes of memory (little-endian), zero- or
+    /// sign-extended. The offset is `address` wrapped to the memory size
+    /// and rounded down to a multiple of the width.
+    LoadMemory {
+        /// Destination.
+        temp: Temp,
+        /// Byte offset.
+        address: Temp,
+        /// Access size.
+        width: Width,
+        /// Sign-extend rather than zero-extend.
+        signed: bool,
+    },
+    /// Writes the low `width` bytes of `value` to memory, at an offset
+    /// formed as for [`Op::LoadMemory`].
+    StoreMemory {
+        /// Byte offset.
+        address: Temp,
+        /// Value written.
+        value: Temp,
+        /// Access size.
+        width: Width,
+    },
     /// Marks the position jumps to this label go to.
     Label(Label),
     /// Continues at the label.
@@ -76,10 +175,17 @@ pub enum Error {
     NoSuchTemp(u8),
     /// A shift count of 64 or more.
     ShiftTooLong(u8),
+    /// A table length that is not a power of two.
+    BadTableLength(usize),
+    /// A memory size that is not 0 or a power of two from 8 to 1 GiB, or
+    /// a memory access in a block without memory.
+    BadMemorySize(usize),
     /// A jump to a label the block does not contain.
     UnboundLabel,
     /// A label marked twice.
     DuplicateLabel,
+    /// The arena has no room left for the block.
+    Full,
     /// The system refused to provide executable memory.
     Memory(std::io::ErrorKind),
     /// There is no backend for this processor.
@@ -94,8 +200,11 @@ impl fmt::Display for Error {
             }
             Self::NoSuchTemp(temp) => write!(f, "temporary {temp} does not exist ({TEMPS} do)"),
             Self::ShiftTooLong(count) => write!(f, "shift by {count} bits"),
+            Self::BadTableLength(len) => write!(f, "table of {len} slots"),
+            Self::BadMemorySize(size) => write!(f, "memory of {size} bytes"),
             Self::UnboundLabel => f.write_str("jump to a label the block does not contain"),
             Self::DuplicateLabel => f.write_str("label marked twice"),
+            Self::Full => f.write_str("no room left for the block"),
             Self::Memory(kind) => write!(f, "no executable memory: {kind}"),
             Self::UnsupportedHost => f.write_str("no native code backend for this processor"),
         }
@@ -104,27 +213,68 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Native code for a sequence of [`Op`]s, working on a state of `u64`
-/// slots.
-#[derive(Debug)]
-pub struct Block {
-    #[cfg(target_arch = "x86_64")]
-    code: crate::memory::Code,
-    slots: usize,
+/// Names a block of an [`Arena`]. Ids of blocks dropped by
+/// [`Arena::clear`] are refused by [`Arena::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockId {
+    index: u32,
+    epoch: u32,
 }
 
-impl Block {
-    /// Compiles `ops` for a state of `slots` slots. Execution starts at
-    /// the first operation; running off the end returns 0.
-    pub fn compile(ops: &[Op], slots: usize) -> Result<Self, Error> {
-        let bytes = emit(ops, slots)?;
+/// Where a block's code starts and what it works on.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    offset: usize,
+    layout: Layout,
+}
+
+/// Native code for many blocks in one region of executable memory.
+#[derive(Debug)]
+pub struct Arena {
+    #[cfg(target_arch = "x86_64")]
+    code: crate::memory::Code,
+    /// Bytes of the region in use.
+    used: usize,
+    blocks: Vec<Entry>,
+    /// Bumped by [`Arena::clear`], so older ids are refused.
+    epoch: u32,
+}
+
+impl Arena {
+    /// Maps a region of at least `capacity` bytes.
+    pub fn new(capacity: usize) -> Result<Self, Error> {
         #[cfg(target_arch = "x86_64")]
         {
-            // `emit` has checked every slot against `slots`, which is what
-            // `run` relies on.
             let code =
-                crate::memory::Code::new(&bytes).map_err(|error| Error::Memory(error.kind()))?;
-            Ok(Self { code, slots })
+                crate::memory::Code::new(capacity).map_err(|error| Error::Memory(error.kind()))?;
+            Ok(Self { code, used: 0, blocks: Vec::new(), epoch: 0 })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = capacity;
+            Err(Error::UnsupportedHost)
+        }
+    }
+
+    /// Compiles `ops` for `layout` into the arena. Execution starts at the
+    /// first operation; running off the end returns 0.
+    pub fn add(&mut self, ops: &[Op], layout: Layout) -> Result<BlockId, Error> {
+        let bytes = emit(ops, layout)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Blocks start on 16-byte boundaries, which suits the fetcher.
+            let offset = self.used.next_multiple_of(16);
+            if offset + bytes.len() > self.code.capacity() {
+                return Err(Error::Full);
+            }
+            // `emit` has checked every slot and memory access against
+            // `layout`, which is what `run` relies on.
+            self.code.write(offset, &bytes).map_err(|error| Error::Memory(error.kind()))?;
+            self.used = offset + bytes.len();
+            let index = u32::try_from(self.blocks.len()).map_err(|_| Error::Full)?;
+            self.blocks.push(Entry { offset, layout });
+            Ok(BlockId { index, epoch: self.epoch })
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -133,40 +283,115 @@ impl Block {
         }
     }
 
-    /// The number of state slots the block may use.
-    pub fn slots(&self) -> usize {
-        self.slots
-    }
-
-    /// Runs the block on `state` and returns its result.
+    /// What block `id` works on.
     ///
     /// # Panics
     ///
-    /// If `state` has fewer slots than the block was compiled for.
-    pub fn run(&self, state: &mut [u64]) -> u64 {
+    /// If `id` is not a block of this arena since its last clear.
+    pub fn layout(&self, id: BlockId) -> Layout {
+        self.entry(id).layout
+    }
+
+    /// Runs block `id` on `state` and `memory` and returns its result.
+    ///
+    /// # Panics
+    ///
+    /// If `id` is not a block of this arena since its last clear, if
+    /// `state` has fewer slots than the block was compiled for, or if
+    /// `memory` is not exactly the size it was compiled for.
+    #[inline]
+    pub fn run(&self, id: BlockId, state: &mut [u64], memory: &mut [u8]) -> u64 {
+        let entry = self.entry(id);
         assert!(
-            state.len() >= self.slots,
+            state.len() >= entry.layout.slots,
             "a block for {} slots was given {}",
-            self.slots,
+            entry.layout.slots,
             state.len()
         );
+        assert_eq!(memory.len(), entry.layout.memory, "a block was given the wrong memory size");
         #[cfg(target_arch = "x86_64")]
         {
-            self.code.run_verified(state)
+            self.code.run_verified(entry.offset, state, memory)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
             unreachable!("blocks only exist where there is a backend")
         }
     }
+
+    /// Drops every block, making room for new ones.
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.used = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Number of blocks.
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Whether the arena holds no blocks.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Bytes of code in the arena.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    fn entry(&self, id: BlockId) -> Entry {
+        let entry = self.blocks.get(id.index as usize).filter(|_| id.epoch == self.epoch);
+        *entry.expect("the block belongs to this arena")
+    }
+}
+
+/// A single block in an arena of its own.
+#[derive(Debug)]
+pub struct Block {
+    arena: Arena,
+    id: BlockId,
+}
+
+impl Block {
+    /// Compiles `ops` for `layout`. Execution starts at the first
+    /// operation; running off the end returns 0.
+    pub fn compile(ops: &[Op], layout: Layout) -> Result<Self, Error> {
+        let size = emit(ops, layout)?.len();
+        let mut arena = Arena::new(size)?;
+        let id = arena.add(ops, layout)?;
+        Ok(Self { arena, id })
+    }
+
+    /// What the block works on.
+    pub fn layout(&self) -> Layout {
+        self.arena.layout(self.id)
+    }
+
+    /// Runs the block on `state` and `memory` and returns its result.
+    ///
+    /// # Panics
+    ///
+    /// If `state` has fewer slots than the block was compiled for, or
+    /// `memory` is not exactly the size it was compiled for.
+    pub fn run(&self, state: &mut [u64], memory: &mut [u8]) -> u64 {
+        self.arena.run(self.id, state, memory)
+    }
 }
 
 /// Checks `ops` and translates them to x86-64 code: a System V function of
-/// the state pointer that reads and writes only slots below `slots`, uses
-/// only [`TEMP_REGISTERS`] and no stack, jumps only inside itself and
-/// always returns unless the program loops forever. `Block::run` is sound
-/// because of exactly these properties, so each arm below must keep them.
-fn emit(ops: &[Op], slots: usize) -> Result<Vec<u8>, Error> {
+/// the state and memory pointers that reads and writes only slots below
+/// `layout.slots` and bytes below `layout.memory`, uses only
+/// [`TEMP_REGISTERS`] and [`SCRATCH`] and no stack, jumps only inside
+/// itself and always returns unless the program loops forever.
+/// `Arena::run` is sound because of exactly these properties, so each arm
+/// below must keep them.
+fn emit(ops: &[Op], layout: Layout) -> Result<Vec<u8>, Error> {
+    let Layout { slots, memory } = layout;
+    if memory != 0 && !(memory.is_power_of_two() && (8..=MAX_MEMORY).contains(&memory)) {
+        return Err(Error::BadMemorySize(memory));
+    }
     let register = |temp: Temp| {
         TEMP_REGISTERS.get(usize::from(temp.0)).copied().ok_or(Error::NoSuchTemp(temp.0))
     };
@@ -177,6 +402,17 @@ fn emit(ops: &[Op], slots: usize) -> Result<Vec<u8>, Error> {
         offset.filter(|_| in_range).ok_or(Error::SlotOutOfRange { slot, slots })
     };
     let count = |count: u8| if count < 64 { Ok(count) } else { Err(Error::ShiftTooLong(count)) };
+    // Mask keeping a `width` access inside memory: wrapped to the size,
+    // rounded down to the width. Both are powers of two, so the access
+    // ends at or before `memory`.
+    let memory_mask = |width: Width| {
+        let bytes = width.bytes();
+        if memory < bytes || memory < 8 {
+            return Err(Error::BadMemorySize(memory));
+        }
+        Ok(i32::try_from((memory - 1) & !(bytes - 1)).expect("memory is at most 1 GiB"))
+    };
+    let in_memory = Indexed { base: MEMORY, index: SCRATCH, scale: 1, displacement: 0 };
 
     let mut assembler = Assembler::default();
     let mut labels = std::collections::HashMap::<Label, AsmLabel>::new();
@@ -188,6 +424,20 @@ fn emit(ops: &[Op], slots: usize) -> Result<Vec<u8>, Error> {
             Op::Const(temp, value) => assembler.mov_immediate(register(temp)?, value),
             Op::Load(temp, slot) => assembler.load(register(temp)?, STATE, offset(slot)?),
             Op::Store(slot, temp) => assembler.store(STATE, offset(slot)?, register(temp)?),
+            Op::LoadIndexed { temp, base, len, index } => {
+                if !len.is_power_of_two() {
+                    return Err(Error::BadTableLength(len));
+                }
+                // The last slot of the table must exist; the index is
+                // masked to the table below.
+                offset(base.checked_add(len - 1).ok_or(Error::BadTableLength(len))?)?;
+                let mask = i32::try_from(len - 1).map_err(|_| Error::BadTableLength(len))?;
+                assembler.mov(SCRATCH, register(index)?);
+                assembler.and_immediate(SCRATCH, mask);
+                let table =
+                    Indexed { base: STATE, index: SCRATCH, scale: 8, displacement: offset(base)? };
+                assembler.load_indexed(Size::Double, false, register(temp)?, table);
+            }
             Op::Move(destination, source) => {
                 assembler.mov(register(destination)?, register(source)?);
             }
@@ -214,6 +464,44 @@ fn emit(ops: &[Op], slots: usize) -> Result<Vec<u8>, Error> {
             }
             Op::ShiftRightArithmetic(temp, bits) => {
                 assembler.shift(Shift::RightArithmetic, register(temp)?, count(bits)?);
+            }
+            Op::ShiftLeftBy(destination, by)
+            | Op::ShiftRightBy(destination, by)
+            | Op::ShiftRightArithmeticBy(destination, by) => {
+                let shift = match op {
+                    Op::ShiftLeftBy(..) => Shift::Left,
+                    Op::ShiftRightBy(..) => Shift::Right,
+                    _ => Shift::RightArithmetic,
+                };
+                assembler.mov(SCRATCH, register(by)?);
+                assembler.shift_by_cl(shift, register(destination)?);
+            }
+            Op::SignExtend32(temp) => {
+                let register = register(temp)?;
+                assembler.sign_extend32(register, register);
+            }
+            Op::ZeroExtend32(temp) => {
+                let register = register(temp)?;
+                assembler.zero_extend32(register, register);
+            }
+            Op::SetLess(destination, source) | Op::SetLessUnsigned(destination, source) => {
+                let destination = register(destination)?;
+                assembler.alu(Alu::Cmp, destination, register(source)?);
+                let condition =
+                    if matches!(op, Op::SetLess(..)) { Condition::Less } else { Condition::Below };
+                assembler.set_if(condition, destination);
+            }
+            Op::LoadMemory { temp, address, width, signed } => {
+                let mask = memory_mask(width)?;
+                assembler.mov(SCRATCH, register(address)?);
+                assembler.and_immediate(SCRATCH, mask);
+                assembler.load_indexed(width.size(), signed, register(temp)?, in_memory);
+            }
+            Op::StoreMemory { address, value, width } => {
+                let mask = memory_mask(width)?;
+                assembler.mov(SCRATCH, register(address)?);
+                assembler.and_immediate(SCRATCH, mask);
+                assembler.store_indexed(width.size(), in_memory, register(value)?);
             }
             Op::Label(label) => {
                 let label = target(&mut assembler, label);
@@ -260,51 +548,77 @@ mod tests {
     const B: Temp = Temp(1);
     const C: Temp = Temp(2);
 
+    const fn slots(slots: usize) -> Layout {
+        Layout { slots, memory: 0 }
+    }
+
     #[test]
     fn rejects_programs_that_could_leave_their_state() {
-        let compile = |ops: &[Op], slots| Block::compile(ops, slots).map(|_| ());
-        assert_eq!(compile(&[Op::Load(A, 4)], 4), Err(Error::SlotOutOfRange { slot: 4, slots: 4 }));
+        let compile = |ops: &[Op], layout| emit(ops, layout).map(|_| ());
         assert_eq!(
-            compile(&[Op::Store(usize::MAX / 4, A)], usize::MAX),
+            compile(&[Op::Load(A, 4)], slots(4)),
+            Err(Error::SlotOutOfRange { slot: 4, slots: 4 })
+        );
+        assert_eq!(
+            compile(&[Op::Store(usize::MAX / 4, A)], slots(usize::MAX)),
             Err(Error::SlotOutOfRange { slot: usize::MAX / 4, slots: usize::MAX }),
             "the offset does not fit the instruction"
         );
-        assert_eq!(compile(&[Op::Const(Temp(8), 0)], 1), Err(Error::NoSuchTemp(8)));
-        assert_eq!(compile(&[Op::ShiftLeft(A, 64)], 1), Err(Error::ShiftTooLong(64)));
-        assert_eq!(compile(&[Op::Jump(Label(1))], 1), Err(Error::UnboundLabel));
+        let table = |base, len| Op::LoadIndexed { temp: A, base, len, index: B };
+        assert_eq!(
+            compile(&[table(2, 4)], slots(5)),
+            Err(Error::SlotOutOfRange { slot: 5, slots: 5 })
+        );
+        assert_eq!(compile(&[table(0, 3)], slots(5)), Err(Error::BadTableLength(3)));
+        assert_eq!(compile(&[table(1, 4)], slots(5)), Ok(()));
+        let load = Op::LoadMemory { temp: A, address: B, width: Width::Double, signed: false };
+        assert_eq!(compile(&[load], slots(0)), Err(Error::BadMemorySize(0)), "no memory");
+        assert_eq!(compile(&[], Layout { slots: 0, memory: 24 }), Err(Error::BadMemorySize(24)));
+        assert_eq!(compile(&[Op::Const(Temp(6), 0)], slots(1)), Err(Error::NoSuchTemp(6)));
+        assert_eq!(compile(&[Op::ShiftLeft(A, 64)], slots(1)), Err(Error::ShiftTooLong(64)));
+        assert_eq!(compile(&[Op::Jump(Label(1))], slots(1)), Err(Error::UnboundLabel));
         let twice = [Op::Label(Label(1)), Op::Label(Label(1))];
-        assert_eq!(compile(&twice, 1), Err(Error::DuplicateLabel));
+        assert_eq!(compile(&twice, slots(1)), Err(Error::DuplicateLabel));
     }
 
     #[cfg(target_arch = "x86_64")]
     mod native {
         use super::*;
 
+        /// Runs `ops` on no state and returns the result.
+        fn result(ops: &[Op]) -> u64 {
+            Block::compile(ops, slots(0)).unwrap().run(&mut [], &mut [])
+        }
+
         #[test]
         fn computes_on_the_state_and_returns_a_value() {
             let ops =
                 [Op::Load(A, 0), Op::Load(B, 1), Op::Add(A, B), Op::Store(2, A), Op::Return(B)];
-            let block = Block::compile(&ops, 3).unwrap();
+            let block = Block::compile(&ops, slots(3)).unwrap();
             let mut state = [40, 2, 0, 99];
-            assert_eq!(block.run(&mut state), 2);
+            assert_eq!(block.run(&mut state, &mut []), 2);
             assert_eq!(state, [40, 2, 42, 99], "slot 3 is outside the block and untouched");
-            assert_eq!(block.slots(), 3);
+            assert_eq!(block.layout(), slots(3));
         }
 
         #[test]
         fn every_operation_matches_rust_arithmetic() {
             let (x, y) = (0xfedc_ba98_7654_3210u64, 0x0123_4567_89ab_cdefu64);
             type Binary = fn(Temp, Temp) -> Op;
-            let binary: [(Binary, u64); 5] = [
+            let binary: [(Binary, u64); 7] = [
                 (Op::Add, x.wrapping_add(y)),
                 (Op::Sub, x.wrapping_sub(y)),
                 (Op::And, x & y),
                 (Op::Or, x | y),
                 (Op::Xor, x ^ y),
+                (Op::SetLess, 1),
+                (Op::SetLessUnsigned, 0),
             ];
             for (op, expected) in binary {
-                let ops = [Op::Const(A, x), Op::Const(B, y), op(A, B), Op::Return(A)];
-                assert_eq!(Block::compile(&ops, 0).unwrap().run(&mut []), expected);
+                assert_eq!(
+                    result(&[Op::Const(A, x), Op::Const(B, y), op(A, B), Op::Return(A)]),
+                    expected
+                );
             }
             type ByConstant = fn(Temp, u8) -> Op;
             let shifts: [(ByConstant, u8, u64); 4] = [
@@ -314,8 +628,41 @@ mod tests {
                 (Op::ShiftRightArithmetic, 63, u64::MAX),
             ];
             for (op, bits, expected) in shifts {
-                let ops = [Op::Const(C, x), op(C, bits), Op::Return(C)];
-                assert_eq!(Block::compile(&ops, 0).unwrap().run(&mut []), expected);
+                assert_eq!(result(&[Op::Const(C, x), op(C, bits), Op::Return(C)]), expected);
+            }
+            // Counts wrap to 6 bits; the count temporary is left alone.
+            let by: [(Binary, u64); 3] = [
+                (Op::ShiftLeftBy, x << 12),
+                (Op::ShiftRightBy, x >> 12),
+                (Op::ShiftRightArithmeticBy, ((x as i64) >> 12) as u64),
+            ];
+            for (op, expected) in by {
+                let ops = [
+                    Op::Const(A, x),
+                    Op::Const(B, 64 + 12),
+                    op(A, B),
+                    Op::Sub(A, B),
+                    Op::Return(A),
+                ];
+                assert_eq!(result(&ops), expected.wrapping_sub(76));
+            }
+            assert_eq!(result(&[Op::Const(A, x), Op::SignExtend32(A), Op::Return(A)]), 0x7654_3210);
+            assert_eq!(
+                result(&[Op::Const(A, y), Op::SignExtend32(A), Op::Return(A)]),
+                0xffff_ffff_89ab_cdef
+            );
+            assert_eq!(result(&[Op::Const(A, y), Op::ZeroExtend32(A), Op::Return(A)]), 0x89ab_cdef);
+            for (a, b, less, below) in
+                [(1u64, 2u64, 1, 1), (2, 1, 0, 0), (u64::MAX, 0, 1, 0), (3, 3, 0, 0)]
+            {
+                let compare = |op: Binary| {
+                    result(&[Op::Const(A, a), Op::Const(B, b), op(A, B), Op::Return(A)])
+                };
+                assert_eq!(
+                    (compare(Op::SetLess), compare(Op::SetLessUnsigned)),
+                    (less, below),
+                    "{a} vs {b}"
+                );
             }
         }
 
@@ -323,18 +670,66 @@ mod tests {
         fn every_temporary_is_a_distinct_register() {
             // Fill all of them, then store them: none may clobber another
             // (or the state pointer).
+            let last = TEMPS as u8 - 1;
             let temps = (0..TEMPS as u8).map(Temp);
             let mut ops: Vec<Op> =
                 temps.clone().map(|t| Op::Const(t, 0x1_0000_0001 * (u64::from(t.0) + 1))).collect();
             ops.extend(temps.clone().map(|t| Op::Store(usize::from(t.0), t)));
-            ops.extend(temps.clone().map(|t| Op::Move(t, Temp(7 - t.0))));
+            ops.extend(temps.clone().map(|t| Op::Move(t, Temp(last - t.0))));
             ops.extend(temps.map(|t| Op::Store(TEMPS + usize::from(t.0), t)));
             let mut state = [0; 2 * TEMPS];
-            Block::compile(&ops, 2 * TEMPS).unwrap().run(&mut state);
+            Block::compile(&ops, slots(2 * TEMPS)).unwrap().run(&mut state, &mut []);
             let value = |n: u64| 0x1_0000_0001 * (n + 1);
             let expected: Vec<u64> =
-                (0..8).map(value).chain([7, 6, 5, 4, 4, 5, 6, 7].map(value)).collect();
+                (0..6).map(value).chain([5, 4, 3, 3, 4, 5].map(value)).collect();
             assert_eq!(state.to_vec(), expected);
+        }
+
+        #[test]
+        fn tables_and_memory_wrap_to_their_size() {
+            let mut state = [0, 10, 11, 12, 13, 0];
+            let ops = [
+                Op::Load(B, 0),
+                Op::LoadIndexed { temp: A, base: 1, len: 4, index: B },
+                Op::Store(5, A),
+            ];
+            let block = Block::compile(&ops, slots(6)).unwrap();
+            for (index, expected) in [(0, 10), (3, 13), (6, 12), (u64::MAX, 13)] {
+                state[0] = index;
+                block.run(&mut state, &mut []);
+                assert_eq!(state[5], expected, "index {index}");
+            }
+
+            let layout = Layout { slots: 0, memory: 16 };
+            let mut memory = [0u8; 16];
+            let store = |address: u64, value: u64, width| {
+                let ops = [
+                    Op::Const(A, address),
+                    Op::Const(B, value),
+                    Op::StoreMemory { address: A, value: B, width },
+                ];
+                Block::compile(&ops, layout).unwrap()
+            };
+            store(17, 0x1122_3344_5566_7788, Width::Byte).run(&mut [], &mut memory);
+            assert_eq!(memory[1], 0x88, "wrapped to 1");
+            store(0x1f, u64::MAX, Width::Double).run(&mut [], &mut memory);
+            assert_eq!(memory[8..], [0xff; 8], "wrapped and rounded down to 8");
+            store(4, 0x8000_0001, Width::Word).run(&mut [], &mut memory);
+            store(2, 0xfffe, Width::Half).run(&mut [], &mut memory);
+            let mut load = |address: u64, width, signed| {
+                let ops = [
+                    Op::Const(B, address),
+                    Op::LoadMemory { temp: A, address: B, width, signed },
+                    Op::Return(A),
+                ];
+                Block::compile(&ops, layout).unwrap().run(&mut [], &mut memory)
+            };
+            assert_eq!(load(4, Width::Word, true), 0xffff_ffff_8000_0001);
+            assert_eq!(load(4, Width::Word, false), 0x8000_0001);
+            assert_eq!(load(2, Width::Half, true), u64::MAX - 1);
+            assert_eq!(load(3, Width::Half, false), 0xfffe, "rounded down to 2");
+            assert_eq!(load(1, Width::Byte, true), 0xffff_ffff_ffff_ff88);
+            assert_eq!(load(0, Width::Double, false), 0x8000_0001_fffe_8800);
         }
 
         #[test]
@@ -357,29 +752,65 @@ mod tests {
                 Op::Return(A),
                 Op::Label(zero),
             ];
-            let block = Block::compile(&ops, 2).unwrap();
+            let block = Block::compile(&ops, slots(2)).unwrap();
             let mut state = [100_000, 0];
-            assert_eq!(block.run(&mut state), 0, "running off the end returns 0");
+            assert_eq!(block.run(&mut state, &mut []), 0, "running off the end returns 0");
             assert_eq!(state[1], 100_000 * 100_001 / 2);
             let mut state = [0, 5];
-            assert_eq!((block.run(&mut state), state[1]), (7, 0));
+            assert_eq!((block.run(&mut state, &mut []), state[1]), (7, 0));
         }
 
         #[test]
-        fn blocks_are_independent_and_can_move_between_threads() {
-            let blocks: Vec<Block> = (0..200u64)
-                .map(|n| Block::compile(&[Op::Const(A, n), Op::Return(A)], 0).unwrap())
+        fn an_arena_holds_many_blocks_until_cleared() {
+            let mut arena = Arena::new(4096).unwrap();
+            let ids: Vec<BlockId> = (0..200u64)
+                .map(|n| arena.add(&[Op::Const(A, n), Op::Return(A)], slots(0)).unwrap())
+                .collect();
+            assert_eq!(arena.len(), 200);
+            let results: Vec<u64> = ids.iter().map(|&id| arena.run(id, &mut [], &mut [])).collect();
+            assert_eq!(results, (0..200).collect::<Vec<_>>());
+            let mut full = arena.add(&[Op::Return(A)], slots(0));
+            while full.is_ok() {
+                full = arena.add(&[Op::Return(A)], slots(0));
+            }
+            assert_eq!(full, Err(Error::Full));
+            arena.clear();
+            assert!(arena.is_empty());
+            let id = arena.add(&[Op::Const(A, 5), Op::Return(A)], slots(0)).unwrap();
+            assert_eq!(arena.run(id, &mut [], &mut []), 5);
+        }
+
+        #[test]
+        #[should_panic(expected = "the block belongs to this arena")]
+        fn cleared_blocks_cannot_run() {
+            let mut arena = Arena::new(64).unwrap();
+            let id = arena.add(&[], slots(0)).unwrap();
+            arena.clear();
+            arena.run(id, &mut [], &mut []);
+        }
+
+        #[test]
+        fn arenas_can_move_between_threads() {
+            let mut arena = Arena::new(4096).unwrap();
+            let ids: Vec<BlockId> = (0..50u64)
+                .map(|n| arena.add(&[Op::Const(A, n), Op::Return(A)], slots(0)).unwrap())
                 .collect();
             let results = std::thread::spawn(move || {
-                blocks.iter().map(|block| block.run(&mut [])).collect::<Vec<_>>()
+                ids.iter().map(|&id| arena.run(id, &mut [], &mut [])).collect::<Vec<_>>()
             });
-            assert_eq!(results.join().unwrap(), (0..200).collect::<Vec<_>>());
+            assert_eq!(results.join().unwrap(), (0..50).collect::<Vec<_>>());
         }
 
         #[test]
         #[should_panic(expected = "a block for 2 slots was given 1")]
         fn a_short_state_is_refused() {
-            Block::compile(&[Op::Load(A, 1)], 2).unwrap().run(&mut [0]);
+            Block::compile(&[Op::Load(A, 1)], slots(2)).unwrap().run(&mut [0], &mut []);
+        }
+
+        #[test]
+        #[should_panic(expected = "the wrong memory size")]
+        fn other_memory_is_refused() {
+            Block::compile(&[], Layout { slots: 0, memory: 8 }).unwrap().run(&mut [], &mut [0; 16]);
         }
     }
 }

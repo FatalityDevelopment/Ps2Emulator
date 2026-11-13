@@ -1,9 +1,10 @@
 //! Executable memory: the workspace's only `unsafe` code.
 //!
-//! [`Code`] maps pages, copies machine code into them while they are
-//! writable and then makes them read-and-execute only (never writable and
-//! executable at once). The pages are private to the `Code` and unmapped
-//! when it is dropped.
+//! [`Code`] maps a region of pages that blocks of machine code are
+//! appended to. Pages are writable only while code is being copied into
+//! them and read-and-execute otherwise (never writable and executable at
+//! once). The region is private to the `Code` and unmapped when it is
+//! dropped.
 #![allow(unsafe_code)]
 
 use std::{io, ptr::NonNull};
@@ -11,7 +12,7 @@ use std::{io, ptr::NonNull};
 /// Mapping granularity: lengths are rounded up to whole pages.
 const PAGE: usize = 4096;
 
-/// Machine code in executable memory.
+/// A region of executable memory.
 #[derive(Debug)]
 pub(crate) struct Code {
     start: NonNull<u8>,
@@ -19,49 +20,83 @@ pub(crate) struct Code {
     mapped: usize,
 }
 
-// SAFETY: the mapping is owned by this value alone, is never written after
-// `new` returns and is freed only in `drop`, so moving it to another thread
-// or running it from several at once is fine.
+// SAFETY: the mapping is owned by this value alone and changed only
+// through `&mut self` (`write`), so moving it to another thread or running
+// it from several at once is fine.
 unsafe impl Send for Code {}
-// SAFETY: see `Send`; the code is immutable once created.
+// SAFETY: see `Send`; shared references only run the code.
 unsafe impl Sync for Code {}
 
 impl Code {
-    /// Copies `bytes` into fresh executable memory.
-    ///
-    /// Creating a `Code` is harmless; what makes running it sound is the
-    /// contract of [`Code::run_verified`], so only `block.rs` calls this,
-    /// with code it has generated and checked.
-    pub(crate) fn new(bytes: &[u8]) -> io::Result<Self> {
-        let mapped = bytes.len().max(1).div_ceil(PAGE) * PAGE;
+    /// Maps a region of at least `capacity` bytes.
+    pub(crate) fn new(capacity: usize) -> io::Result<Self> {
+        let mapped = capacity.max(1).div_ceil(PAGE) * PAGE;
         let start = NonNull::new(os::map_writable(mapped)?)
             .ok_or_else(|| io::Error::other("the system mapped code at address zero"))?;
         let code = Self { start, mapped };
-        // SAFETY: `start` points to `mapped >= bytes.len()` writable bytes
-        // that nothing else refers to, and `bytes` cannot overlap a mapping
-        // created just now.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start.as_ptr(), bytes.len()) };
         // On failure `code` is dropped here, which unmaps the pages.
         os::make_executable(start.as_ptr(), mapped)?;
         Ok(code)
     }
 
-    /// Runs the code with `state` as its only argument and returns its
-    /// result.
+    /// The region's length in bytes.
+    pub(crate) fn capacity(&self) -> usize {
+        self.mapped
+    }
+
+    /// Copies `bytes` to `offset`.
     ///
-    /// The caller (`Block::run`) guarantees that the code was produced by
-    /// the block compiler for at most `state.len()` slots: a System V
-    /// `fn(*mut u64) -> u64` that reads and writes only those slots,
-    /// keeps to caller-saved registers, uses no stack and returns.
-    pub(crate) fn run_verified(&self, state: &mut [u64]) -> u64 {
-        // SAFETY: `start` is the entry of code with the signature below
+    /// Writing code is harmless; what makes running it sound is the
+    /// contract of [`Code::run_verified`], so only `block.rs` calls this,
+    /// with code it has generated and checked.
+    ///
+    /// # Panics
+    ///
+    /// If the bytes do not fit the region.
+    pub(crate) fn write(&mut self, offset: usize, bytes: &[u8]) -> io::Result<()> {
+        let end = offset.checked_add(bytes.len()).filter(|&end| end <= self.mapped);
+        let end = end.expect("code fits its region");
+        // The whole pages the bytes touch.
+        let first = offset / PAGE * PAGE;
+        let length = end.div_ceil(PAGE) * PAGE - first;
+        // SAFETY: `first + length <= mapped`, so the range lies in this
+        // mapping, whose pages are always mapped.
+        let pages = unsafe { self.start.as_ptr().add(first) };
+        os::make_writable(pages, length)?;
+        // SAFETY: `offset..end` lies in the mapping, which `&mut self`
+        // keeps anything else from running or reading, and `bytes` cannot
+        // overlap it (it is never handed out as data).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.start.as_ptr().add(offset),
+                bytes.len(),
+            );
+        }
+        os::make_executable(pages, length)
+    }
+
+    /// Runs the code at `offset` with `state` and `memory` as its
+    /// arguments and returns its result.
+    ///
+    /// The caller (`Arena::run`) guarantees that `offset` is the entry of
+    /// code produced by the block compiler for at most `state.len()` slots
+    /// and exactly `memory.len()` bytes of memory: a System V
+    /// `fn(*mut u64, *mut u8) -> u64` that reads and writes only those
+    /// slots and bytes, keeps to caller-saved registers, uses no stack and
+    /// returns.
+    pub(crate) fn run_verified(&self, offset: usize, state: &mut [u64], memory: &mut [u8]) -> u64 {
+        assert!(offset < self.mapped, "entry inside the region");
+        // SAFETY: `offset` lies in the mapping (checked above).
+        let entry = unsafe { self.start.as_ptr().add(offset) };
+        // SAFETY: `entry` is the entry of code with the signature below
         // (the contract above). A function pointer and a data pointer have
         // the same size and representation on x86-64.
-        let entry: extern "sysv64" fn(*mut u64) -> u64 =
-            unsafe { std::mem::transmute::<*mut u8, _>(self.start.as_ptr()) };
-        // The code only touches `state`'s slots, which are borrowed
-        // mutably for the duration of the call.
-        entry(state.as_mut_ptr())
+        let entry: extern "sysv64" fn(*mut u64, *mut u8) -> u64 =
+            unsafe { std::mem::transmute::<*mut u8, _>(entry) };
+        // The code only touches `state`'s slots and `memory`'s bytes,
+        // which are borrowed mutably for the duration of the call.
+        entry(state.as_mut_ptr(), memory.as_mut_ptr())
     }
 }
 
@@ -100,17 +135,28 @@ mod os {
         if start.is_null() { Err(io::Error::last_os_error()) } else { Ok(start.cast()) }
     }
 
-    /// Makes a mapping from [`map_writable`] read-and-execute only.
+    /// Makes whole pages of a mapping from [`map_writable`]
+    /// read-and-execute only.
     pub(super) fn make_executable(start: *mut u8, length: usize) -> io::Result<()> {
         let mut old = 0;
-        // SAFETY: `start`/`length` are a whole mapping from `map_writable`
-        // (the callers in `Code` pass nothing else), `old` is a valid
-        // out-pointer, and flushing the instruction cache of our own
-        // process for that range has no other effect.
+        // SAFETY: `start`/`length` are whole pages of a mapping from
+        // `map_writable` (the callers in `Code` pass nothing else), `old`
+        // is a valid out-pointer, and flushing the instruction cache of our
+        // own process for that range has no other effect.
         let changed = unsafe {
             VirtualProtect(start.cast(), length, PAGE_EXECUTE_READ, &mut old) != 0
                 && FlushInstructionCache(GetCurrentProcess(), start.cast(), length) != 0
         };
+        if changed { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// Makes whole pages of a mapping from [`map_writable`] read-write.
+    pub(super) fn make_writable(start: *mut u8, length: usize) -> io::Result<()> {
+        let mut old = 0;
+        // SAFETY: as for `make_executable`; nothing runs the pages while
+        // they are writable (`Code::write` holds `&mut`).
+        let changed =
+            unsafe { VirtualProtect(start.cast(), length, PAGE_READWRITE, &mut old) != 0 };
         if changed { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
@@ -170,12 +216,21 @@ mod os {
         }
     }
 
-    /// Makes a mapping from [`map_writable`] read-and-execute only.
+    /// Makes whole pages of a mapping from [`map_writable`]
+    /// read-and-execute only.
     pub(super) fn make_executable(start: *mut u8, length: usize) -> io::Result<()> {
-        // SAFETY: `start`/`length` are a whole mapping from `map_writable`
-        // (the callers in `Code` pass nothing else). x86-64 needs no
-        // instruction cache flush.
+        // SAFETY: `start`/`length` are whole pages of a mapping from
+        // `map_writable` (the callers in `Code` pass nothing else). x86-64
+        // needs no instruction cache flush.
         let changed = unsafe { mprotect(start.cast(), length, PROT_READ | PROT_EXEC) == 0 };
+        if changed { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// Makes whole pages of a mapping from [`map_writable`] read-write.
+    pub(super) fn make_writable(start: *mut u8, length: usize) -> io::Result<()> {
+        // SAFETY: as for `make_executable`; nothing runs the pages while
+        // they are writable (`Code::write` holds `&mut`).
+        let changed = unsafe { mprotect(start.cast(), length, PROT_READ | PROT_WRITE) == 0 };
         if changed { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
@@ -196,6 +251,10 @@ mod os {
     }
 
     pub(super) fn make_executable(_start: *mut u8, _length: usize) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no executable memory on this system"))
+    }
+
+    pub(super) fn make_writable(_start: *mut u8, _length: usize) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no executable memory on this system"))
     }
 

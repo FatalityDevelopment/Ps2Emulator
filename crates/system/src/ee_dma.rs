@@ -1,7 +1,7 @@
 //! EE DMA helpers shared by the channel implementations: DMA tags, the
 //! source-chain walk and physical/scratchpad addressing.
 
-use crate::{bus::RAM_SIZE, dmac::Channel, memory::Memory};
+use crate::{dmac::Channel, ram::Ram};
 
 /// EE `CHCR` fields.
 pub(crate) mod chcr {
@@ -119,11 +119,7 @@ fn set_asp(channel: &mut Channel, depth: usize) {
 }
 
 /// EE DMA addresses are physical; bit 31 selects the scratchpad.
-pub(crate) fn ee_read(
-    ram: &Memory<RAM_SIZE>,
-    scratchpad: &[u8; ps2_ee::SCRATCHPAD_SIZE],
-    addr: u32,
-) -> u128 {
+pub(crate) fn ee_read(ram: &Ram, scratchpad: &[u8; ps2_ee::SCRATCHPAD_SIZE], addr: u32) -> u128 {
     if addr & (1 << 31) != 0 {
         let offset = (addr as usize) & (ps2_ee::SCRATCHPAD_SIZE - 16);
         u128::from_le_bytes(scratchpad[offset..offset + 16].try_into().expect("16 bytes"))
@@ -133,7 +129,7 @@ pub(crate) fn ee_read(
 }
 
 pub(crate) fn ee_write(
-    ram: &mut Memory<RAM_SIZE>,
+    ram: &mut Ram,
     scratchpad: &mut [u8; ps2_ee::SCRATCHPAD_SIZE],
     addr: u32,
     value: u128,

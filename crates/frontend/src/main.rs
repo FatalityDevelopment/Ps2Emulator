@@ -60,6 +60,9 @@ fn run(args: &Args) -> Result<(), String> {
         Command::Bench => bench::system(),
         Command::BenchGs | Command::BenchVu => unreachable!("handled above"),
     };
+    if args.interpreter {
+        system.set_recompiler(false);
+    }
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);
     }
@@ -337,6 +340,14 @@ fn report(system: &mut System, executed: u64, seconds: f64, trace: &VecDeque<(u3
         system.ee.pc(),
         system.iop.pc()
     );
+    let recompiler = system.recompiler();
+    if recompiler.is_enabled() && executed > 0 {
+        println!(
+            "native code: {:.0}% of EE cycles, {} blocks",
+            100.0 * recompiler.executed() as f64 / executed as f64,
+            recompiler.blocks()
+        );
+    }
 }
 
 /// `NAME xCOUNT`, marked with `*` when the channel is not emulated.

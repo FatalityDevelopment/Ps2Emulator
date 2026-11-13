@@ -22,6 +22,7 @@ use crate::{
     iop_timers::IopTimers,
     mch::Mch,
     memory::Memory,
+    ram::{RAM_PAGES, Ram},
     scheduler::Scheduler,
     sif::{self, Sif},
     sif_dma::SifDma,
@@ -72,7 +73,7 @@ const SPIN_GRACE: u64 = 8;
 #[derive(Debug)]
 pub struct SystemBus {
     /// Main RAM.
-    pub ram: Memory<RAM_SIZE>,
+    pub ram: Ram,
     /// IOP RAM, visible to the EE at `0x1c00_0000`.
     pub iop_ram: Memory<IOP_RAM_SIZE>,
     pub(crate) bios: Memory<BIOS_SIZE>,
@@ -156,7 +157,7 @@ impl SystemBus {
         let mut cdvd = Cdvd::new(NvmLayout::for_romver(bios.version()), rtc_start);
         cdvd.nvram.write_defaults(bios.version());
         Self {
-            ram: Memory::new(),
+            ram: Ram::new(),
             iop_ram: Memory::new(),
             bios: Memory::from_bytes(bios.into_image()).expect("Bios guarantees BIOS_SIZE"),
             intc: Intc::default(),
@@ -643,6 +644,25 @@ impl Bus for SystemBus {
     bus_access!(read32, write32, u32);
     bus_access!(read64, write64, u64);
     bus_access!(read128, write128, u128);
+
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        Some(self.ram.uncounted())
+    }
+
+    /// Main RAM (its pages' writes counted by [`Ram`]) and the BIOS ROM
+    /// (never written) hold compilable code.
+    #[inline]
+    fn code_page(&self, addr: u32) -> Option<(usize, u32)> {
+        const PAGE: usize = ps2_ee::CODE_PAGE_SIZE;
+        if (addr as usize) < RAM_SIZE {
+            let page = addr as usize / PAGE;
+            Some((page, self.ram.writes(page)))
+        } else if (BIOS_BASE..BIOS_END).contains(&addr) {
+            Some((RAM_PAGES + (addr - BIOS_BASE) as usize / PAGE, 0))
+        } else {
+            None
+        }
+    }
 
     fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {
         let [vu0, _] = &mut self.vu_core;

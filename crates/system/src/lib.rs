@@ -21,6 +21,7 @@ mod ipu_dma;
 pub mod mch;
 pub mod memory;
 mod mfifo;
+pub mod ram;
 pub mod scheduler;
 pub mod sif;
 pub mod sif_dma;
