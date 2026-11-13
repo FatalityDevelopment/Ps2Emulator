@@ -58,6 +58,9 @@ pub(crate) const EXTRA_SLOTS: usize = CODE_PAGE_SLOTS + 2;
 const MAX_BLOCK: usize = 64;
 /// Native code kept before every block is dropped to make room.
 const ARENA_SIZE: usize = 32 << 20;
+/// Entries of the lookup from virtual address to page entry (a power of
+/// two).
+const LOOKUP_SIZE: usize = 8192;
 
 /// A block's result: the address to continue at in bits 0-31 and the
 /// instructions executed in bits 32-47.
@@ -81,9 +84,28 @@ pub struct Recompiler {
     /// Per code page (as numbered by [`Bus::code_page`]), lazily created:
     /// per instruction, [`UNKNOWN`], [`INTERPRET`] or a block.
     pages: Vec<Option<Box<[u32; PAGE_WORDS]>>>,
+    /// Recently used page entries by virtual address, direct-mapped: the
+    /// fast path past address translation and the page tables. Virtual
+    /// addresses translate the same way forever (`Ee::translate` has no
+    /// TLB), so an entry only goes stale when its page entry does.
+    lookup: Box<[Lookup; LOOKUP_SIZE]>,
     blocks: Vec<Compiled>,
     /// Instructions executed by blocks.
     executed: u64,
+}
+
+/// A [`Recompiler::lookup`] entry.
+#[derive(Debug, Clone, Copy)]
+struct Lookup {
+    /// Virtual address, or [`Lookup::EMPTY`].
+    pc: u32,
+    /// Its page entry: [`INTERPRET`] or a block.
+    entry: u32,
+}
+
+impl Lookup {
+    /// Matches no instruction (they are word-aligned).
+    const EMPTY: Self = Self { pc: 1, entry: INTERPRET };
 }
 
 #[derive(Debug)]
@@ -125,12 +147,18 @@ impl Recompiler {
 
     /// An empty cache keeping up to `bytes` of native code.
     fn with_capacity(bytes: usize) -> Self {
-        Self { arena: Arena::new(bytes).ok(), pages: Vec::new(), blocks: Vec::new(), executed: 0 }
+        Self { arena: Arena::new(bytes).ok(), ..Self::disabled() }
     }
 
     /// A cache that never compiles: everything is interpreted.
     pub fn disabled() -> Self {
-        Self { arena: None, pages: Vec::new(), blocks: Vec::new(), executed: 0 }
+        Self {
+            arena: None,
+            pages: Vec::new(),
+            lookup: Box::new([Lookup::EMPTY; LOOKUP_SIZE]),
+            blocks: Vec::new(),
+            executed: 0,
+        }
     }
 
     /// Whether blocks are compiled.
@@ -148,57 +176,88 @@ impl Recompiler {
         self.blocks.len()
     }
 
-    /// Runs the block at the EE's `pc` if there is one and it ends by
-    /// cycle `stop`. Returns whether anything was executed.
+    /// Runs blocks from the EE's `pc` one after another while there is one
+    /// and it ends by cycle `stop`. Returns whether anything was executed.
+    ///
+    /// Running them back to back is the same as returning between them:
+    /// a block moves no deadline and leaves interrupts as they were, and it
+    /// stops before any delay slot it leaves pending.
     fn run<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, stop: u64) -> bool {
-        let pc = ee.pc;
-        if pc % 4 != 0 || self.arena.is_none() {
-            return false;
-        }
-        let Target::Physical(addr) = ee.translate(pc) else { return false };
-        let Some((page, writes)) = bus.code_page(addr) else { return false };
-        let word = addr as usize % CODE_PAGE_SIZE / 4;
-        let mut entry = self.entries(page)[word];
-        if let Some(index) = entry.checked_sub(FIRST_BLOCK) {
-            let block = &mut self.blocks[index as usize];
-            if block.writes != writes {
-                // Something wrote to the page: is the code still the same?
-                let same = (block.addr..).step_by(4).zip(&block.words);
-                if same.into_iter().all(|(at, &word)| bus.read32(at) == word) {
-                    block.writes = writes;
-                } else {
-                    entry = UNKNOWN;
-                }
+        let start = ee.cop0.cycle;
+        loop {
+            let pc = ee.pc;
+            let lookup = self.lookup[(pc / 4) as usize % LOOKUP_SIZE];
+            let entry = if lookup.pc == pc { lookup.entry } else { self.find(ee, bus, pc) };
+            let Some(index) = entry.checked_sub(FIRST_BLOCK) else { break };
+            let block = &self.blocks[index as usize];
+            if bus.code_page(block.addr).map(|(_, writes)| writes) != Some(block.writes)
+                && !self.revalidate(ee, bus, pc, index)
+            {
+                continue;
+            }
+            let block = &self.blocks[index as usize];
+            if ee.cop0.cycle + u64::from(block.len) > stop {
+                break;
+            }
+            let (Some(arena), Some(ram)) = (&self.arena, bus.ram()) else { break };
+            let result = arena.run(block.id, &mut ee.state[..], ram);
+
+            let executed = (result >> COUNT_SHIFT) as u16;
+            let address = result as u32;
+            ee.cop0.cycle += u64::from(executed);
+            self.executed += u64::from(executed);
+            if result & DELAY_SLOT != 0 {
+                ee.pc = pc.wrapping_add(4 * u32::from(executed));
+                ee.next_pc = address;
+                ee.branch_pending = true;
+                break;
+            }
+            ee.pc = address;
+            ee.next_pc = address.wrapping_add(4);
+            if executed == 0 {
+                break;
             }
         }
+        ee.cop0.cycle != start
+    }
+
+    /// The page entry for virtual `pc`, compiling a block there if it was
+    /// not looked at yet, and remembered in the lookup.
+    #[inline(never)]
+    fn find<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, pc: u32) -> u32 {
+        if pc % 4 != 0 || self.arena.is_none() {
+            return INTERPRET;
+        }
+        let Target::Physical(addr) = ee.translate(pc) else { return INTERPRET };
+        let Some((page, writes)) = bus.code_page(addr) else { return INTERPRET };
+        let word = addr as usize % CODE_PAGE_SIZE / 4;
+        let mut entry = self.entries(page)[word];
         if entry == UNKNOWN {
             entry = self.compile(ee, bus, pc, addr, page, writes);
             // Compiling may have emptied the cache (and this page).
             self.entries(page)[word] = entry;
         }
-        let Some(block) = entry.checked_sub(FIRST_BLOCK).map(|n| &self.blocks[n as usize]) else {
-            return false;
-        };
-        if ee.cop0.cycle + u64::from(block.len) > stop {
-            return false;
-        }
-        let id = block.id;
-        let (Some(arena), Some(ram)) = (&self.arena, bus.ram()) else { return false };
-        let result = arena.run(id, &mut ee.state[..], ram);
+        self.lookup[(pc / 4) as usize % LOOKUP_SIZE] = Lookup { pc, entry };
+        entry
+    }
 
-        let executed = (result >> COUNT_SHIFT) as u16;
-        let address = result as u32;
-        if result & DELAY_SLOT != 0 {
-            ee.pc = pc.wrapping_add(4 * u32::from(executed));
-            ee.next_pc = address;
-            ee.branch_pending = true;
-        } else {
-            ee.pc = address;
-            ee.next_pc = address.wrapping_add(4);
+    /// Something wrote to the page of block `index` (at virtual `pc`)
+    /// since it was last checked. Returns whether its code is unchanged;
+    /// if not, the block is forgotten so the next look compiles it again.
+    #[cold]
+    #[inline(never)]
+    fn revalidate<B: Bus>(&mut self, ee: &Ee, bus: &mut B, pc: u32, index: u32) -> bool {
+        let block = &mut self.blocks[index as usize];
+        let at = (block.addr..).step_by(4);
+        if at.zip(&block.words).all(|(at, &word)| bus.read32(at) == word) {
+            block.writes = bus.code_page(block.addr).map_or(0, |(_, writes)| writes);
+            return true;
         }
-        ee.cop0.cycle += u64::from(executed);
-        self.executed += u64::from(executed);
-        executed != 0
+        let Target::Physical(addr) = ee.translate(pc) else { unreachable!("blocks are in RAM") };
+        let (page, _) = bus.code_page(addr).expect("blocks are in code pages");
+        self.entries(page)[addr as usize % CODE_PAGE_SIZE / 4] = UNKNOWN;
+        self.lookup[(pc / 4) as usize % LOOKUP_SIZE] = Lookup::EMPTY;
+        false
     }
 
     /// The entries of code page `page`.
@@ -261,6 +320,7 @@ impl Recompiler {
         }
         self.blocks.clear();
         self.pages.clear();
+        self.lookup.fill(Lookup::EMPTY);
         ee.state[CODE_PAGES..CODE_PAGES + CODE_PAGE_SLOTS].fill(0);
     }
 }
@@ -273,8 +333,8 @@ fn mark_code_page(ee: &mut Ee, page: usize) {
 }
 
 impl Ee {
-    /// Executes the next instruction, or the compiled block starting there
-    /// when all of it fits before cycle `stop` (the host's next deadline)
+    /// Executes the next instruction, or the compiled blocks starting
+    /// there while each fits before cycle `stop` (the host's next deadline)
     /// and the next COP0 event. The result is exactly that of stepping
     /// the same instructions with [`Ee::step`] while nothing else happens.
     pub fn step_compiled<B: Bus>(
