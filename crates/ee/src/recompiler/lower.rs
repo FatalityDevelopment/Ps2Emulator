@@ -1,0 +1,616 @@
+//! Lowering EE instructions to `ps2_jit` operations.
+//!
+//! Each instruction is lowered on its own: operands are loaded from their
+//! GPR slots and results stored back. A GPR slot holds the low doubleword,
+//! which is all non-MMI instructions read or write, so the upper halves
+//! are preserved for free.
+
+use ps2_jit::{Label, Op, Temp, Width};
+
+use super::{
+    BRANCH_TAKEN, BRANCH_TARGET, CODE_PAGE_SIZE, CODE_PAGE_SLOTS, CODE_PAGES, COUNT_SHIFT,
+    DELAY_SLOT,
+};
+use crate::{Instruction, cpu::sign_extend32};
+
+const A: Temp = Temp(0);
+const B: Temp = Temp(1);
+const C: Temp = Temp(2);
+const D: Temp = Temp(3);
+
+/// Return address register of `JAL` and the linking branches.
+const RA: usize = 31;
+/// Physical addresses are the low 29 bits of KSEG0/KSEG1 and the fixed
+/// KUSEG mappings (see `Ee::translate`).
+const PHYSICAL_MASK: u32 = 0x1fff_ffff;
+
+/// A lowered block.
+pub(super) struct Lowered {
+    pub(super) ops: Vec<Op>,
+    /// Most instructions the block executes.
+    pub(super) len: u32,
+}
+
+/// A block's result for `count` instructions executed, continuing at `pc`.
+const fn exit(count: usize, pc: u32) -> u64 {
+    ((count as u64) << COUNT_SHIFT) | pc as u64
+}
+
+/// Lowers the block starting at virtual address `start`, whose
+/// instructions are `words` (up to the end of its page), for main RAM of
+/// `ram` bytes. `None` if not even the first instruction compiles.
+pub(super) fn block(words: &[u32], start: u32, ram: usize) -> Option<Lowered> {
+    let mut builder = Builder { ops: Vec::new(), stubs: Vec::new(), labels: 0, ram };
+    for (k, &word) in words.iter().enumerate() {
+        let pc = start.wrapping_add(4 * k as u32);
+        let i = Instruction(word);
+        let mark = builder.mark();
+        if let Some(branch) = Branch::decode(i) {
+            let delay = words.get(k + 1).map(|&word| Instruction(word));
+            if let Some(delay) = delay.filter(|&delay| Branch::decode(delay).is_none())
+                && builder.branch(branch, i, pc, k, delay)
+            {
+                return Some(builder.finish(k + 2));
+            }
+            builder.reset(mark);
+            return builder.end(k, pc);
+        }
+        let exit = builder.stub(Stub::Exit(exit(k, pc)));
+        if !builder.plain(i, exit) {
+            builder.reset(mark);
+            return builder.end(k, pc);
+        }
+    }
+    builder.end(words.len(), start.wrapping_add(4 * words.len() as u32))
+}
+
+/// How a block leaves through a side exit.
+#[derive(Debug, Clone, Copy)]
+enum Stub {
+    /// Returns this result.
+    Exit(u64),
+    /// Leaves before the delay slot (instruction `count`, at `slot`): its
+    /// branch has been executed and decided.
+    DelaySlot { count: usize, slot: u32 },
+}
+
+/// When a branch is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Condition {
+    Always,
+    Equal,
+    NotEqual,
+    LessOrEqualZero,
+    GreaterThanZero,
+    LessThanZero,
+    GreaterOrEqualZero,
+}
+
+/// Where a branch goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// Relative to the delay slot.
+    Relative,
+    /// In the 256 MiB region of the delay slot (`J`, `JAL`).
+    Region,
+    /// The low word of a GPR (`JR`, `JALR`).
+    Register,
+}
+
+/// A decoded branch or jump.
+#[derive(Debug, Clone, Copy)]
+struct Branch {
+    condition: Condition,
+    destination: Destination,
+    /// Skips the delay slot when not taken.
+    likely: bool,
+    /// Register receiving the return address.
+    link: Option<usize>,
+}
+
+impl Branch {
+    fn decode(i: Instruction) -> Option<Self> {
+        use Condition::*;
+        let branch = |condition, likely, link| Branch {
+            condition,
+            destination: Destination::Relative,
+            likely,
+            link,
+        };
+        let jump =
+            |destination, link| Branch { condition: Always, destination, likely: false, link };
+        Some(match i.opcode() {
+            0x00 => match i.funct() {
+                0x08 => jump(Destination::Register, None),
+                0x09 => jump(Destination::Register, Some(i.rd())),
+                _ => return None,
+            },
+            0x01 => match i.rt() {
+                0x00 => branch(LessThanZero, false, None),
+                0x01 => branch(GreaterOrEqualZero, false, None),
+                0x02 => branch(LessThanZero, true, None),
+                0x03 => branch(GreaterOrEqualZero, true, None),
+                0x10 => branch(LessThanZero, false, Some(RA)),
+                0x11 => branch(GreaterOrEqualZero, false, Some(RA)),
+                0x12 => branch(LessThanZero, true, Some(RA)),
+                0x13 => branch(GreaterOrEqualZero, true, Some(RA)),
+                _ => return None,
+            },
+            0x02 => jump(Destination::Region, None),
+            0x03 => jump(Destination::Region, Some(RA)),
+            0x04 => branch(Equal, false, None),
+            0x05 => branch(NotEqual, false, None),
+            0x06 => branch(LessOrEqualZero, false, None),
+            0x07 => branch(GreaterThanZero, false, None),
+            0x14 => branch(Equal, true, None),
+            0x15 => branch(NotEqual, true, None),
+            0x16 => branch(LessOrEqualZero, true, None),
+            0x17 => branch(GreaterThanZero, true, None),
+            _ => return None,
+        })
+    }
+}
+
+struct Builder {
+    ops: Vec<Op>,
+    /// Side exits, emitted after the block's code.
+    stubs: Vec<(Label, Stub)>,
+    labels: u16,
+    /// Main RAM size in bytes.
+    ram: usize,
+}
+
+impl Builder {
+    fn mark(&self) -> (usize, usize) {
+        (self.ops.len(), self.stubs.len())
+    }
+
+    /// Drops what was lowered since `mark`.
+    fn reset(&mut self, (ops, stubs): (usize, usize)) {
+        self.ops.truncate(ops);
+        self.stubs.truncate(stubs);
+    }
+
+    fn label(&mut self) -> Label {
+        self.labels += 1;
+        Label(self.labels)
+    }
+
+    fn stub(&mut self, stub: Stub) -> Label {
+        let label = self.label();
+        self.stubs.push((label, stub));
+        label
+    }
+
+    fn op(&mut self, op: Op) {
+        self.ops.push(op);
+    }
+
+    /// Ends the block before instruction `count` (at `pc`).
+    fn end(mut self, count: usize, pc: u32) -> Option<Lowered> {
+        if count == 0 {
+            return None;
+        }
+        self.op(Op::Const(A, exit(count, pc)));
+        self.op(Op::Return(A));
+        Some(self.finish(count))
+    }
+
+    /// Appends the side exits.
+    fn finish(mut self, len: usize) -> Lowered {
+        for (label, stub) in std::mem::take(&mut self.stubs) {
+            self.op(Op::Label(label));
+            match stub {
+                Stub::Exit(result) => self.op(Op::Const(A, result)),
+                Stub::DelaySlot { count, slot } => {
+                    // Taken: the slot runs next, then the target.
+                    let not_taken = self.label();
+                    self.op(Op::Load(A, BRANCH_TAKEN));
+                    self.op(Op::JumpIfZero(A, not_taken));
+                    self.op(Op::Load(A, BRANCH_TARGET));
+                    self.op(Op::Const(B, DELAY_SLOT | exit(count, 0)));
+                    self.op(Op::Or(A, B));
+                    self.op(Op::Return(A));
+                    // Not taken: the slot is an ordinary instruction.
+                    self.op(Op::Label(not_taken));
+                    self.op(Op::Const(A, exit(count, slot)));
+                }
+            }
+            self.op(Op::Return(A));
+        }
+        Lowered { ops: self.ops, len: len as u32 }
+    }
+
+    /// `temp = GPR[r]` (low doubleword).
+    fn get(&mut self, temp: Temp, r: usize) {
+        self.op(if r == 0 { Op::Const(temp, 0) } else { Op::Load(temp, 2 * r) });
+    }
+
+    /// `GPR[r] = temp` (low doubleword).
+    fn set(&mut self, r: usize, temp: Temp) {
+        if r != 0 {
+            self.op(Op::Store(2 * r, temp));
+        }
+    }
+
+    /// `GPR[r] = temp as i32 as u64`.
+    fn set32(&mut self, r: usize, temp: Temp) {
+        self.op(Op::SignExtend32(temp));
+        self.set(r, temp);
+    }
+
+    /// `A = GPR[rs] op GPR[rt]`.
+    fn binary(&mut self, i: Instruction, op: fn(Temp, Temp) -> Op) {
+        self.get(A, i.rs());
+        self.get(B, i.rt());
+        self.op(op(A, B));
+    }
+
+    /// `A = GPR[rs] op immediate`.
+    fn immediate(&mut self, i: Instruction, value: u64, op: fn(Temp, Temp) -> Op) {
+        self.get(A, i.rs());
+        self.op(Op::Const(B, value));
+        self.op(op(A, B));
+    }
+
+    /// `A = GPR[rt]` prepared by `extend`, shifted by `GPR[rs] & mask`.
+    fn shift_by(
+        &mut self,
+        i: Instruction,
+        extend: Option<fn(Temp) -> Op>,
+        mask: u64,
+        op: fn(Temp, Temp) -> Op,
+    ) {
+        self.get(A, i.rt());
+        if let Some(extend) = extend {
+            self.op(extend(A));
+        }
+        self.get(B, i.rs());
+        self.op(Op::Const(C, mask));
+        self.op(Op::And(B, C));
+        self.op(op(A, B));
+    }
+
+    /// Lowers an instruction that is not a branch. Returns `false` (having
+    /// emitted garbage the caller drops) if it does not compile. Side
+    /// exits jump to `exit`.
+    fn plain(&mut self, i: Instruction, exit: Label) -> bool {
+        let (rt, rd, sa) = (i.rt(), i.rd(), i.sa() as u8);
+        match i.opcode() {
+            0x00 => match i.funct() {
+                // SLL, SRL, SRA
+                0x00 => {
+                    self.get(A, rt);
+                    self.op(Op::ShiftLeft(A, sa));
+                    self.set32(rd, A);
+                }
+                0x02 => {
+                    self.get(A, rt);
+                    self.op(Op::ZeroExtend32(A));
+                    self.op(Op::ShiftRight(A, sa));
+                    self.set32(rd, A);
+                }
+                0x03 => {
+                    self.get(A, rt);
+                    self.op(Op::SignExtend32(A));
+                    self.op(Op::ShiftRightArithmetic(A, sa));
+                    self.set32(rd, A);
+                }
+                // SLLV, SRLV, SRAV
+                0x04 => {
+                    self.shift_by(i, None, 0x1f, Op::ShiftLeftBy);
+                    self.set32(rd, A);
+                }
+                0x06 => {
+                    self.shift_by(i, Some(Op::ZeroExtend32), 0x1f, Op::ShiftRightBy);
+                    self.set32(rd, A);
+                }
+                0x07 => {
+                    self.shift_by(i, Some(Op::SignExtend32), 0x1f, Op::ShiftRightArithmeticBy);
+                    self.set32(rd, A);
+                }
+                // MOVZ, MOVN
+                0x0a | 0x0b => {
+                    let skip = self.label();
+                    self.get(A, rt);
+                    self.op(if i.funct() == 0x0a {
+                        Op::JumpIfNotZero(A, skip)
+                    } else {
+                        Op::JumpIfZero(A, skip)
+                    });
+                    self.get(B, i.rs());
+                    self.set(rd, B);
+                    self.op(Op::Label(skip));
+                }
+                // SYNC: memory ordering is always strict.
+                0x0f => {}
+                // DSLLV, DSRLV, DSRAV
+                0x14 => {
+                    self.shift_by(i, None, 0x3f, Op::ShiftLeftBy);
+                    self.set(rd, A);
+                }
+                0x16 => {
+                    self.shift_by(i, None, 0x3f, Op::ShiftRightBy);
+                    self.set(rd, A);
+                }
+                0x17 => {
+                    self.shift_by(i, None, 0x3f, Op::ShiftRightArithmeticBy);
+                    self.set(rd, A);
+                }
+                // ADDU, SUBU
+                0x21 => {
+                    self.binary(i, Op::Add);
+                    self.set32(rd, A);
+                }
+                0x23 => {
+                    self.binary(i, Op::Sub);
+                    self.set32(rd, A);
+                }
+                // AND, OR, XOR, NOR
+                0x24 => {
+                    self.binary(i, Op::And);
+                    self.set(rd, A);
+                }
+                0x25 => {
+                    self.binary(i, Op::Or);
+                    self.set(rd, A);
+                }
+                0x26 => {
+                    self.binary(i, Op::Xor);
+                    self.set(rd, A);
+                }
+                0x27 => {
+                    self.binary(i, Op::Or);
+                    self.op(Op::Const(B, u64::MAX));
+                    self.op(Op::Xor(A, B));
+                    self.set(rd, A);
+                }
+                // SLT, SLTU
+                0x2a => {
+                    self.binary(i, Op::SetLess);
+                    self.set(rd, A);
+                }
+                0x2b => {
+                    self.binary(i, Op::SetLessUnsigned);
+                    self.set(rd, A);
+                }
+                // DADDU, DSUBU
+                0x2d => {
+                    self.binary(i, Op::Add);
+                    self.set(rd, A);
+                }
+                0x2f => {
+                    self.binary(i, Op::Sub);
+                    self.set(rd, A);
+                }
+                // DSLL, DSRL, DSRA and their +32 forms
+                0x38 | 0x3a | 0x3b | 0x3c | 0x3e | 0x3f => {
+                    let bits = if i.funct() >= 0x3c { sa + 32 } else { sa };
+                    self.get(A, rt);
+                    self.op(match i.funct() & 3 {
+                        0 => Op::ShiftLeft(A, bits),
+                        2 => Op::ShiftRight(A, bits),
+                        _ => Op::ShiftRightArithmetic(A, bits),
+                    });
+                    self.set(rd, A);
+                }
+                _ => return false,
+            },
+            // ADDIU, SLTI, SLTIU, ANDI, ORI, XORI, LUI, DADDIU
+            0x09 => {
+                self.immediate(i, i.simm64(), Op::Add);
+                self.set32(rt, A);
+            }
+            0x0a => {
+                self.immediate(i, i.simm64(), Op::SetLess);
+                self.set(rt, A);
+            }
+            0x0b => {
+                self.immediate(i, i.simm64(), Op::SetLessUnsigned);
+                self.set(rt, A);
+            }
+            0x0c => {
+                self.immediate(i, u64::from(i.imm()), Op::And);
+                self.set(rt, A);
+            }
+            0x0d => {
+                self.immediate(i, u64::from(i.imm()), Op::Or);
+                self.set(rt, A);
+            }
+            0x0e => {
+                self.immediate(i, u64::from(i.imm()), Op::Xor);
+                self.set(rt, A);
+            }
+            0x0f => {
+                self.op(Op::Const(A, sign_extend32(i.imm() << 16)));
+                self.set(rt, A);
+            }
+            0x19 => {
+                self.immediate(i, i.simm64(), Op::Add);
+                self.set(rt, A);
+            }
+            0x1e => self.load_quad(i, exit),
+            0x1f => self.store_quad(i, exit),
+            0x20 => self.load(i, Width::Byte, true, exit),
+            0x21 => self.load(i, Width::Half, true, exit),
+            0x23 => self.load(i, Width::Word, true, exit),
+            0x24 => self.load(i, Width::Byte, false, exit),
+            0x25 => self.load(i, Width::Half, false, exit),
+            0x27 => self.load(i, Width::Word, false, exit),
+            0x28 => self.store(i, Width::Byte, exit),
+            0x29 => self.store(i, Width::Half, exit),
+            0x2b => self.store(i, Width::Word, exit),
+            // CACHE and PREF: caches are not modelled.
+            0x2f | 0x33 => {}
+            0x37 => self.load(i, Width::Double, false, exit),
+            0x3f => self.store(i, Width::Double, exit),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `A` = the instruction's virtual address `GPR[rs] + offset` (32-bit).
+    fn address(&mut self, i: Instruction) {
+        self.immediate(i, i.simm64(), Op::Add);
+        self.op(Op::ZeroExtend32(A));
+    }
+
+    /// Leaves through `exit` unless the `bytes`-wide access at virtual
+    /// address `A` is aligned and maps to main RAM, where `A` is then the
+    /// offset (the scratchpad and the kernel window map above RAM).
+    fn require_ram(&mut self, bytes: u32, exit: Label) {
+        let outside = PHYSICAL_MASK & !(self.ram as u32 - 1);
+        self.op(Op::Move(B, A));
+        self.op(Op::Const(C, u64::from(outside | (bytes - 1))));
+        self.op(Op::And(B, C));
+        self.op(Op::JumpIfNotZero(B, exit));
+        self.op(Op::Const(C, self.ram as u64 - 1));
+        self.op(Op::And(A, C));
+    }
+
+    /// Leaves through `exit` if RAM offset `A` lies in a page compiled
+    /// code was built from: the interpreter's store then counts the write.
+    fn require_data_page(&mut self, exit: Label) {
+        let page_bits = CODE_PAGE_SIZE.trailing_zeros() as u8;
+        self.op(Op::Move(B, A));
+        self.op(Op::ShiftRight(B, page_bits));
+        self.op(Op::Move(C, B));
+        self.op(Op::ShiftRight(C, 6));
+        self.op(Op::LoadIndexed { temp: C, base: CODE_PAGES, len: CODE_PAGE_SLOTS, index: C });
+        self.op(Op::ShiftRightBy(C, B));
+        self.op(Op::Const(D, 1));
+        self.op(Op::And(C, D));
+        self.op(Op::JumpIfNotZero(C, exit));
+    }
+
+    fn load(&mut self, i: Instruction, width: Width, signed: bool, exit: Label) {
+        self.address(i);
+        self.require_ram(width.bytes() as u32, exit);
+        self.op(Op::LoadMemory { temp: B, address: A, width, signed });
+        self.set(i.rt(), B);
+    }
+
+    fn store(&mut self, i: Instruction, width: Width, exit: Label) {
+        self.address(i);
+        self.require_ram(width.bytes() as u32, exit);
+        self.require_data_page(exit);
+        self.get(B, i.rt());
+        self.op(Op::StoreMemory { address: A, value: B, width });
+    }
+
+    /// `A` = the quadword address of `LQ`/`SQ` (low four bits ignored),
+    /// `C` = `A + 8`, after checking it maps to RAM.
+    fn quad_address(&mut self, i: Instruction, exit: Label) {
+        self.address(i);
+        self.op(Op::Const(B, u64::from(!0xfu32)));
+        self.op(Op::And(A, B));
+        self.require_ram(1, exit);
+    }
+
+    fn load_quad(&mut self, i: Instruction, exit: Label) {
+        self.quad_address(i, exit);
+        self.op(Op::LoadMemory { temp: B, address: A, width: Width::Double, signed: false });
+        self.op(Op::Const(C, 8));
+        self.op(Op::Add(A, C));
+        self.op(Op::LoadMemory { temp: C, address: A, width: Width::Double, signed: false });
+        let rt = i.rt();
+        if rt != 0 {
+            self.op(Op::Store(2 * rt, B));
+            self.op(Op::Store(2 * rt + 1, C));
+        }
+    }
+
+    fn store_quad(&mut self, i: Instruction, exit: Label) {
+        self.quad_address(i, exit);
+        self.require_data_page(exit);
+        let rt = i.rt();
+        self.get(B, rt);
+        self.op(Op::StoreMemory { address: A, value: B, width: Width::Double });
+        self.op(Op::Const(C, 8));
+        self.op(Op::Add(A, C));
+        self.op(if rt == 0 { Op::Const(B, 0) } else { Op::Load(B, 2 * rt + 1) });
+        self.op(Op::StoreMemory { address: A, value: B, width: Width::Double });
+    }
+
+    /// Lowers branch `i` (instruction `k`, at `pc`) and its delay slot,
+    /// ending the block. Returns `false` if the delay slot does not
+    /// compile.
+    fn branch(
+        &mut self,
+        branch: Branch,
+        i: Instruction,
+        pc: u32,
+        k: usize,
+        delay: Instruction,
+    ) -> bool {
+        use Condition::*;
+        let slot = pc.wrapping_add(4);
+        // Decide first: the link may overwrite an operand.
+        match branch.condition {
+            Always => self.op(Op::Const(A, 1)),
+            Equal | NotEqual => {
+                self.binary(i, Op::Xor);
+                if branch.condition == Equal {
+                    self.op(Op::Const(B, 1));
+                    self.op(Op::SetLessUnsigned(A, B));
+                }
+            }
+            LessOrEqualZero | GreaterThanZero => {
+                self.op(Op::Const(A, 0));
+                self.get(B, i.rs());
+                self.op(Op::SetLess(A, B));
+                if branch.condition == LessOrEqualZero {
+                    self.op(Op::Const(B, 1));
+                    self.op(Op::Xor(A, B));
+                }
+            }
+            LessThanZero | GreaterOrEqualZero => {
+                self.get(A, i.rs());
+                self.op(Op::ShiftRight(A, 63));
+                if branch.condition == GreaterOrEqualZero {
+                    self.op(Op::Const(B, 1));
+                    self.op(Op::Xor(A, B));
+                }
+            }
+        }
+        self.op(Op::Store(BRANCH_TAKEN, A));
+        match branch.destination {
+            Destination::Relative => {
+                self.op(Op::Const(C, u64::from(slot.wrapping_add(i.branch_offset()))));
+            }
+            Destination::Region => {
+                self.op(Op::Const(C, u64::from((slot & 0xf000_0000) | (i.target() << 2))));
+            }
+            Destination::Register => {
+                self.get(C, i.rs());
+                self.op(Op::ZeroExtend32(C));
+            }
+        }
+        self.op(Op::Store(BRANCH_TARGET, C));
+        if let Some(link) = branch.link {
+            self.op(Op::Const(D, u64::from(pc.wrapping_add(8))));
+            self.set(link, D);
+        }
+        if branch.likely {
+            let skip = self.stub(Stub::Exit(exit(k + 1, pc.wrapping_add(8))));
+            self.op(Op::JumpIfZero(A, skip));
+        }
+
+        let slot_exit = self.stub(Stub::DelaySlot { count: k + 1, slot });
+        if !self.plain(delay, slot_exit) {
+            return false;
+        }
+
+        let taken = exit(k + 2, 0);
+        if branch.condition != Always {
+            let not_taken = self.stub(Stub::Exit(exit(k + 2, pc.wrapping_add(8))));
+            self.op(Op::Load(A, BRANCH_TAKEN));
+            self.op(Op::JumpIfZero(A, not_taken));
+        }
+        self.op(Op::Load(A, BRANCH_TARGET));
+        self.op(Op::Const(B, taken));
+        self.op(Op::Or(A, B));
+        self.op(Op::Return(A));
+        true
+    }
+}

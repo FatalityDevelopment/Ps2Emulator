@@ -6,9 +6,11 @@
 //! sound because of what a [`Block`] can express:
 //!
 //! - A block is compiled from [`Op`]s, a small register-machine program.
-//!   Its only window on the world is a state slice of `u64` slots; every
-//!   slot an operation names is checked against the slot count the block
-//!   was compiled for, and [`Block::run`] refuses a shorter slice.
+//!   Its only windows on the world are a state slice of `u64` slots and a
+//!   memory slice of bytes (its [`Layout`]). Every slot an operation names
+//!   is checked against the slot count the block was compiled for, every
+//!   memory address is masked to the memory size, and [`Arena::run`]
+//!   refuses a shorter state or a memory of another size.
 //! - The code it becomes uses caller-saved registers only, no stack and
 //!   no calls, so it cannot disturb its caller.
 //! - Jumps go to labels inside the block, all bound exactly once.
@@ -19,15 +21,19 @@
 //! operations and keep their interpreters as the oracle for differential
 //! tests.
 //!
-//! The backend emits x86-64 ([`Block::compile`] reports
+//! Blocks live in an [`Arena`]: one region of executable memory that is
+//! writable only while a block is copied in. [`Block`] is a single block
+//! in an arena of its own.
+//!
+//! The backend emits x86-64 ([`Arena::new`] reports
 //! [`Error::UnsupportedHost`] elsewhere, where the interpreters remain in
-//! use). Operations for the things blocks still need — calls back into
-//! the emulator for memory and devices, floating point and vectors —
-//! are added here, each with the argument for why it keeps the above true.
+//! use). Operations for the things blocks still need — floating point and
+//! vectors — are added here, each with the argument for why it keeps the
+//! above true.
 
 mod block;
 #[cfg(target_arch = "x86_64")]
 mod memory;
 mod x64;
 
-pub use block::{Block, Error, Label, Op, TEMPS, Temp};
+pub use block::{Arena, Block, BlockId, Error, Label, Layout, Op, TEMPS, Temp, Width};

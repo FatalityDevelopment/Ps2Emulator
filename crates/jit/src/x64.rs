@@ -49,8 +49,31 @@ pub(crate) enum Shift {
 /// Jump conditions (the low nibble of the `Jcc` opcode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Condition {
+    /// Unsigned less than (carry set).
+    Below = 2,
     Zero = 4,
     NotZero = 5,
+    /// Signed less than.
+    Less = 0xc,
+}
+
+/// Bytes moved by a memory access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Size {
+    Byte,
+    Half,
+    Word,
+    Double,
+}
+
+/// The memory operand `[base + index * scale + displacement]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Indexed {
+    pub(crate) base: Reg,
+    pub(crate) index: Reg,
+    /// 1, 2, 4 or 8.
+    pub(crate) scale: u8,
+    pub(crate) displacement: i32,
 }
 
 /// A jump target, bound to a position with [`Assembler::bind`].
@@ -155,6 +178,87 @@ impl Assembler {
     }
 
     /// Resolves the jumps and returns the code.
+    /// `movsxd destination, source32`: the low word of `source`,
+    /// sign-extended.
+    pub(crate) fn sign_extend32(&mut self, destination: Reg, source: Reg) {
+        self.register_form(0x63, destination, source);
+    }
+
+    /// `mov destination32, source32`: the low word of `source`,
+    /// zero-extended.
+    pub(crate) fn zero_extend32(&mut self, destination: Reg, source: Reg) {
+        let (reg, rm) = (source as u8, destination as u8);
+        let rex = 0x40 | ((reg >> 3) << 2) | (rm >> 3);
+        if rex != 0x40 {
+            self.code.push(rex);
+        }
+        self.code.extend([0x89, 0xc0 | ((reg & 7) << 3) | (rm & 7)]);
+    }
+
+    /// Shifts `destination` by `cl` (its low 6 bits).
+    pub(crate) fn shift_by_cl(&mut self, shift: Shift, destination: Reg) {
+        let register = destination as u8;
+        self.code.extend([
+            0x48 | (register >> 3),
+            0xd3,
+            0xc0 | ((shift as u8) << 3) | (register & 7),
+        ]);
+    }
+
+    /// `and destination, immediate` (sign-extended to 64 bits).
+    pub(crate) fn and_immediate(&mut self, destination: Reg, immediate: i32) {
+        let register = destination as u8;
+        self.code.extend([0x48 | (register >> 3), 0x81, 0xe0 | (register & 7)]);
+        self.code.extend(immediate.to_le_bytes());
+    }
+
+    /// `destination = condition ? 1 : 0` from the flags, through `cl`.
+    pub(crate) fn set_if(&mut self, condition: Condition, destination: Reg) {
+        // setcc cl
+        self.code.extend([0x0f, 0x90 | condition as u8, 0xc1]);
+        // movzx destination, cl
+        let register = destination as u8;
+        self.code.extend([
+            0x48 | ((register >> 3) << 2),
+            0x0f,
+            0xb6,
+            0xc0 | ((register & 7) << 3) | 1,
+        ]);
+    }
+
+    /// Loads `size` bytes at `address` into `destination`, zero- or
+    /// sign-extended to 64 bits.
+    pub(crate) fn load_indexed(
+        &mut self,
+        size: Size,
+        signed: bool,
+        destination: Reg,
+        address: Indexed,
+    ) {
+        let (wide, opcode): (bool, &[u8]) = match (size, signed) {
+            (Size::Byte, false) => (true, &[0x0f, 0xb6]),
+            (Size::Byte, true) => (true, &[0x0f, 0xbe]),
+            (Size::Half, false) => (true, &[0x0f, 0xb7]),
+            (Size::Half, true) => (true, &[0x0f, 0xbf]),
+            // A 32-bit `mov` clears the upper half.
+            (Size::Word, false) => (false, &[0x8b]),
+            (Size::Word, true) => (true, &[0x63]),
+            (Size::Double, _) => (true, &[0x8b]),
+        };
+        self.indexed_form(None, wide, false, opcode, destination, address);
+    }
+
+    /// Stores the low `size` bytes of `source` at `address`.
+    pub(crate) fn store_indexed(&mut self, size: Size, address: Indexed, source: Reg) {
+        match size {
+            // A REX prefix selects `sil`/`dil` rather than `dh`/`bh`.
+            Size::Byte => self.indexed_form(None, false, true, &[0x88], source, address),
+            Size::Half => self.indexed_form(Some(0x66), false, false, &[0x89], source, address),
+            Size::Word => self.indexed_form(None, false, false, &[0x89], source, address),
+            Size::Double => self.indexed_form(None, true, false, &[0x89], source, address),
+        }
+    }
+
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, AsmError> {
         if self.duplicate {
             return Err(AsmError::DuplicateLabel);
@@ -176,6 +280,37 @@ impl Assembler {
     }
 
     /// `REX.W opcode /r` with a register as `r/m`.
+    fn indexed_form(
+        &mut self,
+        prefix: Option<u8>,
+        wide: bool,
+        force_rex: bool,
+        opcode: &[u8],
+        reg: Reg,
+        address: Indexed,
+    ) {
+        let (reg, base, index) = (reg as u8, address.base as u8, address.index as u8);
+        debug_assert_ne!(index, Reg::Rsp as u8, "rsp cannot be an index");
+        let scale = match address.scale {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => unreachable!("scales are 1, 2, 4 or 8"),
+        };
+        self.code.extend(prefix);
+        let rex =
+            0x40 | (u8::from(wide) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
+        if rex != 0x40 || (force_rex && (4..8).contains(&reg)) {
+            self.code.push(rex);
+        }
+        self.code.extend(opcode);
+        // mod 10 (32-bit displacement), r/m 100 (a SIB byte follows).
+        self.code.push(0x84 | ((reg & 7) << 3));
+        self.code.push((scale << 6) | ((index & 7) << 3) | (base & 7));
+        self.code.extend(address.displacement.to_le_bytes());
+    }
+
     fn register_form(&mut self, opcode: u8, reg: Reg, rm: Reg) {
         let (reg, rm) = (reg as u8, rm as u8);
         self.code.extend([
@@ -240,6 +375,58 @@ mod tests {
             [0x49, 0xc1, 0xfa, 63]
         );
         assert_eq!(assemble(Assembler::ret), [0xc3]);
+    }
+
+    #[test]
+    fn extensions_compares_and_indexed_accesses() {
+        let memory = Indexed { base: Reg::Rsi, index: Reg::Rcx, scale: 1, displacement: 0 };
+        let slots = Indexed { base: Reg::Rdi, index: Reg::Rcx, scale: 8, displacement: 0x10 };
+        // movsxd rax, edx / movsxd r9, r10d
+        assert_eq!(assemble(|a| a.sign_extend32(Reg::Rax, Reg::Rdx)), [0x48, 0x63, 0xc2]);
+        assert_eq!(assemble(|a| a.sign_extend32(Reg::R9, Reg::R10)), [0x4d, 0x63, 0xca]);
+        // mov eax, eax / mov r8d, r8d
+        assert_eq!(assemble(|a| a.zero_extend32(Reg::Rax, Reg::Rax)), [0x89, 0xc0]);
+        assert_eq!(assemble(|a| a.zero_extend32(Reg::R8, Reg::R8)), [0x45, 0x89, 0xc0]);
+        // shl rdx, cl / sar r11, cl
+        assert_eq!(assemble(|a| a.shift_by_cl(Shift::Left, Reg::Rdx)), [0x48, 0xd3, 0xe2]);
+        assert_eq!(
+            assemble(|a| a.shift_by_cl(Shift::RightArithmetic, Reg::R11)),
+            [0x49, 0xd3, 0xfb]
+        );
+        // and rcx, 0x7f
+        assert_eq!(
+            assemble(|a| a.and_immediate(Reg::Rcx, 0x7f)),
+            [0x48, 0x81, 0xe1, 0x7f, 0, 0, 0]
+        );
+        // setl cl; movzx r8, cl
+        assert_eq!(
+            assemble(|a| a.set_if(Condition::Less, Reg::R8)),
+            [0x0f, 0x9c, 0xc1, 0x4c, 0x0f, 0xb6, 0xc1]
+        );
+        // movsx rax, byte [rsi + rcx + 0]
+        assert_eq!(
+            assemble(|a| a.load_indexed(Size::Byte, true, Reg::Rax, memory)),
+            [0x48, 0x0f, 0xbe, 0x84, 0x0e, 0, 0, 0, 0]
+        );
+        // mov r10d, [rsi + rcx + 0]
+        assert_eq!(
+            assemble(|a| a.load_indexed(Size::Word, false, Reg::R10, memory)),
+            [0x44, 0x8b, 0x94, 0x0e, 0, 0, 0, 0]
+        );
+        // mov rdx, [rdi + rcx * 8 + 0x10]
+        assert_eq!(
+            assemble(|a| a.load_indexed(Size::Double, false, Reg::Rdx, slots)),
+            [0x48, 0x8b, 0x94, 0xcf, 0x10, 0, 0, 0]
+        );
+        // mov [rsi + rcx + 0], dl / mov [rsi + rcx + 0], r9w
+        assert_eq!(
+            assemble(|a| a.store_indexed(Size::Byte, memory, Reg::Rdx)),
+            [0x88, 0x94, 0x0e, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            assemble(|a| a.store_indexed(Size::Half, memory, Reg::R9)),
+            [0x66, 0x44, 0x89, 0x8c, 0x0e, 0, 0, 0, 0]
+        );
     }
 
     #[test]
