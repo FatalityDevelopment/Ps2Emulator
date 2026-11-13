@@ -168,6 +168,7 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 
 | Recompiler stage 1: upper ops decoded once into handlers compiled per arithmetic/operand/destination (`upper::fmac` const parameters); FMAC pipeline as a 4-slot ring with hazards as one 128-bit field-set test per pair in flight (sets computed at decode); decoded pair used in place | 74.3 → 51.1 |
 | Lower ops decoded once into handlers (`lower::handler`, non-capturing closures per opcode, fields pre-split); the pair-conflict check and I/E bits decided at decode; decode cache validated by micro memory generation (`VuMemory::micro_generation`), so the run loop never reads micro memory | 62.1 → 49.5 (best of 15; median 70.2 → 56.8) |
+| Recompiler stage 2: blocks (`micro::block`) run to a branch's delay slot, compiled per entry address and pipeline shape (`TimingKey`); each pair's timing decisions (`PairTiming`: stall, results retired) made at compile time by running `Pipeline::schedule` on a copy of the entry state and replayed at run time; blocks chained by successor links, validated once per micro memory generation | 38.8 → 31.3 (best of 15; median 43.4 → 36.1) |
 
 Where a pair's time went before stage 1 (sampling profiler, callees
 un-inlined): timing model 38% (`begin` 16, `write_back` 12, `enter` 10),
@@ -182,6 +183,12 @@ when nothing is due, plus a union of in-flight write sets to skip the
 stall scan, did not help (best 58.2 against 49.5 without it): in FMAC
 code something is due every cycle and the bookkeeping costs more than
 it saves. The timing model has to move to compile time (stage 2).
+
+After stage 2 (`bench-vu`, sampling profile): `Vu::run` with the pair
+execution, replay, `enter` and commit inlined ~50%, upper handlers ~33%,
+lower handlers ~12%; key hashing ~0.3% (successor links skip it). What
+is left of the timing model is carrying out its decisions: applying
+flags nobody reads, and `enter` copying the pending flags.
 
 VU rules learned:
 - Decide per micro address, not per pair executed: anything that only
@@ -294,7 +301,10 @@ Recompiler stages, per processor (VU1 first, then EE, then IOP):
    per instruction, and for the VU the timing model runs at compile time:
    stalls and the pair whose flags/Q/P are visible at each read become
    constants, keyed by the pipeline state on entry (as PCSX2's microVU
-   does). Flags nobody reads are then never computed.
+   does). Done for the VU (`micro::block`): timing is decided at compile
+   time and replayed, the interpreter's step stays the reference and debug
+   builds check every replayed pair against it. Still to do: flags nobody
+   reads are never computed, and the EE.
 3. **Native code** for blocks (x86-64 first), in `crates/jit`: the one
    crate allowed `unsafe` (only its `memory.rs`), with a safe API. A
    `Block` is compiled from a small register-machine IR (`Op`) whose only
