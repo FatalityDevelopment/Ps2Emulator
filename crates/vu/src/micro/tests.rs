@@ -575,8 +575,8 @@ fn specialised_fmac_handlers_match_the_reference_arithmetic() {
     let mut vu = Vu::default();
     for (code, to_acc, arith, second) in fmac_codes() {
         for round in 0..400u32 {
-            for register in 1..32 {
-                vu.vf[register] = std::array::from_fn(|_| next());
+            for register in &mut vu.vf[1..] {
+                *register = std::array::from_fn(|_| next());
             }
             vu.acc = std::array::from_fn(|_| next());
             (vu.q, vu.i) = (next(), next());
