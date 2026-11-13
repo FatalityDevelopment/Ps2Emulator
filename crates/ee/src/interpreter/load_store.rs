@@ -40,30 +40,37 @@ impl_extend!(u16, i16);
 impl_extend!(u32, i32);
 impl_extend!(u64, i64);
 
+// The common loads and stores are always inlined: `execute` has a copy in
+// each execution loop, and without the hint they stay out of line.
 impl Ee {
     /// Effective address `rs + simm`.
+    #[inline(always)]
     fn effective_address(&self, i: Instruction) -> u32 {
         self.gpr32(i.rs()).wrapping_add(i.simm() as u32)
     }
 
+    #[inline(always)]
     pub(super) fn load_signed<T: Extend, B: Bus>(&mut self, bus: &mut B, i: Instruction) {
         if let Some(value) = self.load::<T, B>(bus, self.effective_address(i)) {
             self.set_gpr64(i.rt(), value.sign_extend());
         }
     }
 
+    #[inline(always)]
     pub(super) fn load_unsigned<T: Extend, B: Bus>(&mut self, bus: &mut B, i: Instruction) {
         if let Some(value) = self.load::<T, B>(bus, self.effective_address(i)) {
             self.set_gpr64(i.rt(), value.zero_extend());
         }
     }
 
+    #[inline(always)]
     pub(super) fn store_gpr<T: Extend, B: Bus>(&mut self, bus: &mut B, i: Instruction) {
         let value = T::truncate(self.gpr64(i.rt()));
         self.store(bus, self.effective_address(i), value);
     }
 
     /// `LQ`: the low four address bits are ignored.
+    #[inline(always)]
     pub(super) fn op_lq<B: Bus>(&mut self, bus: &mut B, i: Instruction) {
         if let Some(value) = self.load::<u128, B>(bus, self.effective_address(i) & !0xf) {
             self.set_gpr128(i.rt(), value);
@@ -71,8 +78,9 @@ impl Ee {
     }
 
     /// `SQ`: the low four address bits are ignored.
+    #[inline(always)]
     pub(super) fn op_sq<B: Bus>(&mut self, bus: &mut B, i: Instruction) {
-        let value = self.gpr[i.rt()];
+        let value = self.gpr128(i.rt());
         self.store(bus, self.effective_address(i) & !0xf, value);
     }
 

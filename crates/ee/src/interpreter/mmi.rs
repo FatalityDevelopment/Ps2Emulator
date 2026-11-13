@@ -57,7 +57,7 @@ impl Ee {
 
     /// MMI0: signed/wrapping arithmetic, compares and packing.
     fn mmi0(&mut self, i: Instruction) {
-        let (s, t) = (self.gpr[i.rs()], self.gpr[i.rt()]);
+        let (s, t) = (self.gpr128(i.rs()), self.gpr128(i.rt()));
         let result = match i.sa() {
             0x00 => map_words(s, t, u32::wrapping_add),
             0x01 => map_words(s, t, u32::wrapping_sub),
@@ -91,7 +91,7 @@ impl Ee {
 
     /// MMI1: absolute values, equality, unsigned saturation, funnel shift.
     fn mmi1(&mut self, i: Instruction) {
-        let (s, t) = (self.gpr[i.rs()], self.gpr[i.rt()]);
+        let (s, t) = (self.gpr128(i.rs()), self.gpr128(i.rt()));
         let result = match i.sa() {
             0x01 => from_words(words(t).map(|w| (w as i32).saturating_abs() as u32)),
             0x02 => map_words(s, t, |a, b| lane_mask(a == b)),
@@ -123,7 +123,7 @@ impl Ee {
 
     /// MMI2: signed word/halfword multiply-accumulate, logic, permutes.
     fn mmi2(&mut self, i: Instruction) {
-        let (s, t) = (self.gpr[i.rs()], self.gpr[i.rt()]);
+        let (s, t) = (self.gpr128(i.rs()), self.gpr128(i.rt()));
         match i.sa() {
             0x00 => self.multiply_words(i, true, u64::wrapping_add),
             0x02 => self.variable_shift(i, |w, n| w << n),
@@ -157,7 +157,7 @@ impl Ee {
 
     /// MMI3: unsigned word multiply-accumulate, logic, permutes.
     fn mmi3(&mut self, i: Instruction) {
-        let (s, t) = (self.gpr[i.rs()], self.gpr[i.rt()]);
+        let (s, t) = (self.gpr128(i.rs()), self.gpr128(i.rt()));
         match i.sa() {
             0x00 => self.multiply_words(i, false, u64::wrapping_add),
             0x03 => self.variable_shift(i, |w, n| ((w as i32) >> n) as u32),
@@ -189,7 +189,7 @@ impl Ee {
             let w = if (w as i32) < 0 { !w } else { w };
             w.leading_zeros() - 1
         };
-        let s = words(self.gpr[i.rs()]);
+        let s = words(self.gpr128(i.rs()));
         self.set_gpr64(i.rd(), (u64::from(count(s[1])) << 32) | u64::from(count(s[0])));
     }
 
@@ -223,7 +223,7 @@ impl Ee {
 
     /// `PMTHL.LW`: scatters `rs` words into the low words of HI/LO pairs.
     fn op_pmthl_lw(&mut self, i: Instruction) {
-        let s = words(self.gpr[i.rs()]);
+        let s = words(self.gpr128(i.rs()));
         let (mut lo, mut hi) = (words(self.lo), words(self.hi));
         (lo[0], hi[0], lo[2], hi[2]) = (s[0], s[1], s[2], s[3]);
         self.lo = from_words(lo);
@@ -233,19 +233,19 @@ impl Ee {
     /// `PSLLH`/`PSRLH`/`PSRAH`: constant halfword shifts by `sa & 0xf`.
     fn shift_halves(&mut self, i: Instruction, shift: impl Fn(u16, u32) -> u16) {
         let amount = i.sa() & 0xf;
-        self.set_gpr128(i.rd(), from_halves(halves(self.gpr[i.rt()]).map(|h| shift(h, amount))));
+        self.set_gpr128(i.rd(), from_halves(halves(self.gpr128(i.rt())).map(|h| shift(h, amount))));
     }
 
     /// `PSLLW`/`PSRLW`/`PSRAW`: constant word shifts by `sa`.
     fn shift_words(&mut self, i: Instruction, shift: impl Fn(u32, u32) -> u32) {
         let amount = i.sa();
-        self.set_gpr128(i.rd(), from_words(words(self.gpr[i.rt()]).map(|w| shift(w, amount))));
+        self.set_gpr128(i.rd(), from_words(words(self.gpr128(i.rt())).map(|w| shift(w, amount))));
     }
 
     /// `PSLLVW`/`PSRLVW`/`PSRAVW`: shifts `rt.w[0]` and `rt.w[2]` by the
     /// matching `rs` words, sign-extending each result to a doubleword.
     fn variable_shift(&mut self, i: Instruction, shift: impl Fn(u32, u32) -> u32) {
-        let (s, t) = (words(self.gpr[i.rs()]), words(self.gpr[i.rt()]));
+        let (s, t) = (words(self.gpr128(i.rs())), words(self.gpr128(i.rt())));
         let lane = |n: usize| sext(shift(t[n], s[n] & 0x1f));
         self.set_gpr128(i.rd(), from_doubles([lane(0), lane(2)]));
     }
@@ -254,7 +254,7 @@ impl Ee {
     ///
     /// `combine` merges the previous `HI:LO` pair with the 64-bit product.
     fn multiply_words(&mut self, i: Instruction, signed: bool, combine: impl Fn(u64, u64) -> u64) {
-        let (s, t) = (words(self.gpr[i.rs()]), words(self.gpr[i.rt()]));
+        let (s, t) = (words(self.gpr128(i.rs())), words(self.gpr128(i.rt())));
         let (lo, hi) = (words(self.lo), words(self.hi));
         let result = [0, 2].map(|n| {
             let product = if signed {
@@ -271,7 +271,7 @@ impl Ee {
 
     /// `PDIVW`/`PDIVUW`: divides `rs.w[n]` by `rt.w[n]` for `n` in {0, 2}.
     fn divide_words(&mut self, i: Instruction, divide: fn(u32, u32) -> (u32, u32)) {
-        let (s, t) = (words(self.gpr[i.rs()]), words(self.gpr[i.rt()]));
+        let (s, t) = (words(self.gpr128(i.rs())), words(self.gpr128(i.rt())));
         let [(q0, r0), (q1, r1)] = [0, 2].map(|n| divide(s[n], t[n]));
         self.lo = from_doubles([sext(q0), sext(q1)]);
         self.hi = from_doubles([sext(r0), sext(r1)]);
@@ -279,8 +279,8 @@ impl Ee {
 
     /// `PDIVBW`: divides each `rs` word by the halfword `rt.h[0]`.
     fn op_pdivbw(&mut self, i: Instruction) {
-        let divisor = i32::from(halves(self.gpr[i.rt()])[0] as i16) as u32;
-        let results = words(self.gpr[i.rs()]).map(|w| signed_divide(w, divisor));
+        let divisor = i32::from(halves(self.gpr128(i.rt()))[0] as i16) as u32;
+        let results = words(self.gpr128(i.rs())).map(|w| signed_divide(w, divisor));
         self.lo = from_words(results.map(|(q, _)| q));
         self.hi = from_words(results.map(|(_, r)| r));
     }
@@ -316,7 +316,7 @@ impl Ee {
     }
 
     fn halfword_products(&self, i: Instruction) -> [i32; 8] {
-        let (s, t) = (halves(self.gpr[i.rs()]), halves(self.gpr[i.rt()]));
+        let (s, t) = (halves(self.gpr128(i.rs())), halves(self.gpr128(i.rt())));
         from_fn(|n| i32::from(s[n] as i16) * i32::from(t[n] as i16))
     }
 

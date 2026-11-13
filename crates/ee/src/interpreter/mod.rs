@@ -19,7 +19,8 @@ use crate::{Bus, Ee, EeError, Exception, Instruction, cpu::sign_extend32};
 type ExecResult = Result<(), EeError>;
 
 impl Ee {
-    /// Executes one decoded instruction.
+    /// Executes one decoded instruction (inlined into [`Ee::step`]).
+    #[inline(always)]
     pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, i: Instruction) -> ExecResult {
         let (rs, rt) = (i.rs(), i.rt());
         match i.opcode() {

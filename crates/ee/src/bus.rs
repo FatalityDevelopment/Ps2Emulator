@@ -38,4 +38,25 @@ pub trait Bus {
 
     /// A COP2 control write asked VU1 to start or reset.
     fn vu1_request(&mut self, _request: Vu1Request) {}
+
+    /// Main RAM, which compiled code reads and writes directly: physical
+    /// addresses `0..len`, `len` a power of two of at most 32 MiB. `None`
+    /// (the default) keeps the EE on the interpreter.
+    ///
+    /// Writes through this slice are not counted by
+    /// [`Bus::code_page`]; compiled code never makes them to a page it was
+    /// built from.
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+
+    /// The code page (of [`crate::CODE_PAGE_SIZE`] bytes) holding physical
+    /// `addr` and the number of writes to it so far, if code there may be
+    /// compiled: only memory without read side effects (RAM, ROM) may say
+    /// so. RAM pages must be numbered `addr / CODE_PAGE_SIZE`; other pages
+    /// any number above them. Every write other than through
+    /// [`Bus::ram`] (stores, DMA, the host) must change the count.
+    fn code_page(&self, _addr: u32) -> Option<(usize, u32)> {
+        None
+    }
 }

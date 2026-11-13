@@ -1,7 +1,7 @@
 //! Top-level machine: owns every component and drives execution.
 
 use ps2_cdvd::DateTime;
-use ps2_ee::{Ee, EeError, cop0_reg};
+use ps2_ee::{Ee, EeError, Recompiler, cop0_reg};
 use ps2_gs::VideoTiming;
 use ps2_iop::Iop;
 
@@ -54,6 +54,8 @@ pub struct System {
     timing: VideoTiming,
     /// INT0 as currently asserted to the EE (lags the INTC; see [`INT0_DELAY`]).
     int0: bool,
+    /// EE code compiled to native code, used by [`System::run`].
+    recompiler: Recompiler,
 }
 
 impl System {
@@ -78,7 +80,14 @@ impl System {
         bus.mark_lines_dirty();
         bus.scheduler.schedule(Event::VblankStart, timing.field_cycles - timing.vblank_cycles);
         bus.scheduler.schedule(Event::IopSync, IOP_SLICE);
-        Self { ee: Ee::new(), iop: Iop::new(), bus, timing, int0: false }
+        Self {
+            ee: Ee::new(),
+            iop: Iop::new(),
+            bus,
+            timing,
+            int0: false,
+            recompiler: Recompiler::new(),
+        }
     }
 
     /// Executes one EE instruction, first delivering any due events and
@@ -100,12 +109,52 @@ impl System {
 
     /// Runs for `count` EE cycles (fewer instructions when idle loops are
     /// skipped), stopping at the first error.
+    ///
+    /// Unlike [`System::step`], this runs EE code compiled to native code
+    /// where it can (see [`System::set_recompiler`]), with the same result.
     pub fn run(&mut self, count: u64) -> Result<(), EeError> {
         let end = self.ee.cycles().saturating_add(count);
+        if self.recompiler.is_enabled() {
+            self.run_compiled(end)
+        } else {
+            self.run_interpreted(end)
+        }
+    }
+
+    /// [`System::run`] until cycle `end`, an instruction at a time.
+    #[inline(never)]
+    fn run_interpreted(&mut self, end: u64) -> Result<(), EeError> {
         while self.ee.cycles() < end {
             self.step()?;
         }
         Ok(())
+    }
+
+    /// [`System::run`] until cycle `end`, running compiled blocks where
+    /// they fit before the next deadline.
+    #[inline(never)]
+    fn run_compiled(&mut self, end: u64) -> Result<(), EeError> {
+        while self.ee.cycles() < end {
+            let mut now = self.ee.cycles();
+            if now >= self.bus.scheduler.next_deadline() {
+                now = self.run_events(now);
+            }
+            self.bus.now = now;
+            let stop = end.min(self.bus.scheduler.next_deadline());
+            self.ee.step_compiled(&mut self.bus, &mut self.recompiler, stop)?;
+        }
+        Ok(())
+    }
+
+    /// Turns the EE recompiler on (the default, where the host supports
+    /// it) or off. Off, [`System::run`] interprets every instruction.
+    pub fn set_recompiler(&mut self, enabled: bool) {
+        self.recompiler = if enabled { Recompiler::new() } else { Recompiler::disabled() };
+    }
+
+    /// The EE recompiler, for statistics.
+    pub fn recompiler(&self) -> &Recompiler {
+        &self.recompiler
     }
 
     /// Loads an executable into main RAM and jumps to its entry point.

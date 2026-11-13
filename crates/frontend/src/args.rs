@@ -31,7 +31,8 @@ options:
                      run <count>, tap <button>[,<button>...], shot <path>,
                      regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
                      trace <count>, hot <count>, quit
-  --window           show the display live; runs until the window is closed (or N steps)";
+  --window           show the display live; runs until the window is closed (or N steps)
+  --interpreter      interpret every EE instruction (no native code)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -65,6 +66,8 @@ pub(crate) struct Args {
     pub(crate) window: bool,
     /// Take commands from standard input.
     pub(crate) interactive: bool,
+    /// Keep the EE recompiler off.
+    pub(crate) interpreter: bool,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -75,6 +78,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut screenshot = None;
     let mut window = false;
     let mut interactive = false;
+    let mut interpreter = false;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
 
@@ -98,6 +102,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             }
             "--window" => window = true,
             "--interactive" => interactive = true,
+            "--interpreter" => interpreter = true,
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -141,6 +146,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         presses,
         window,
         interactive,
+        interpreter,
     })
 }
 
@@ -186,6 +192,7 @@ mod tests {
                 presses: Vec::new(),
                 window: false,
                 interactive: false,
+                interpreter: false,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);

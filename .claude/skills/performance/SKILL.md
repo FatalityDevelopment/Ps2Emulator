@@ -150,6 +150,10 @@ skip to 256 cycles, so the IOP's own work bounds idle speed.
 
 Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 
+| EE change | `bench` (MIPS, median of 7) | SOCOM II boot, 3 G cycles |
+|---|---|---|
+| Recompiler stage 1: integer, branch and RAM load/store blocks as native code (72% of EE cycles in SOCOM's boot; the rest is FPU, COP2, MMI and scratchpad code) | 122 → 148 | 60 s → 52 s (the boot is GS-bound: EE ~25% of samples) |
+
 ### Gameplay: VU1 and GS
 
 In SOCOM II's first mission (Nov 2026, timers around each component)
@@ -307,8 +311,11 @@ gameplay is VU1- and GS-bound.
 Recompiler stages, per processor (VU1 first, then EE, then IOP):
 
 1. **Decode once** into handlers and operand data per address. Done for
-   the VU (upper and lower operations, timing information, pair rules);
-   the EE still decodes on every execution.
+   the VU (upper and lower operations, timing information, pair rules).
+   Not for the EE: its `match` already compiles to a jump table with each
+   instruction inlined, and a cached handler table measured 21% slower
+   (136 → 107 MIPS median): an indirect call that cannot be inlined, and
+   a cache lookup costing what the fetch it replaces did.
 2. **Blocks**: straight-line runs ending at a branch's delay slot. A
    block is validated once (its words compared with memory) instead of
    per instruction, and for the VU the timing model runs at compile time:
@@ -317,17 +324,34 @@ Recompiler stages, per processor (VU1 first, then EE, then IOP):
    does). Done for the VU (`micro::block`): timing is decided at compile
    time and replayed, the interpreter's step stays the reference and debug
    builds check every replayed pair against it. Still to do: flags nobody
-   reads are never computed, and the EE.
+   reads are never computed. Not for the EE on their own: dropping the
+   per-instruction interrupt and scheduler checks, or the fetch's address
+   translation, gained nothing measurable on `bench` (Nov 2026), so EE
+   blocks only pay as native code (stage 3).
 3. **Native code** for blocks (x86-64 first), in `crates/jit`: the one
-   crate allowed `unsafe` (only its `memory.rs`), with a safe API. A
-   `Block` is compiled from a small register-machine IR (`Op`) whose only
-   effect is on a `&mut [u64]` state, slots checked at compile time, so a
-   wrong block computes wrong values but cannot touch other memory. Today
-   it has integer operations, shifts, labels and conditional jumps. Still
-   to add before a front end can target it: calls back into the emulator
-   (memory, devices), 32-bit and 128-bit values, floats and SSE for the
-   VU. Stages 1 and 2 are the front end that lowers to it, and stay as
-   the portable fallback and the oracle for differential tests.
+   crate allowed `unsafe` (only its `memory.rs`), with a safe API. Blocks
+   are compiled from a small register-machine IR (`Op`) into an `Arena`;
+   their only effect is on a `&mut [u64]` state and a `&mut [u8]` memory,
+   slots checked at compile time and addresses masked to the memory, so a
+   wrong block computes wrong values but cannot touch other memory.
+   **EE stage 1 done** (`ps2_ee::Recompiler`): integer ALU, shifts,
+   branches and jumps, and loads/stores to main RAM run as native code;
+   the GPRs are `u64` slot pairs in `Ee::state` the blocks address
+   directly. Other accesses (I/O, scratchpad, misaligned, stores to pages
+   holding compiled code) leave the block before the instruction and the
+   interpreter does them; a block only starts when it ends before the next
+   deadline, so results are exactly the interpreter's (differential tests
+   on random programs; SOCOM II frames byte-identical over 6 G cycles).
+   Code pages count their writes (`ps2_system::ram::Ram`); a block whose
+   page was written compares its words with memory before running.
+   Next: COP1 (FPU) and its loads/stores, the scratchpad, MMI, HI/LO
+   (MULT/DIV), COP2 macro mode, then register caching and block linking.
+   Still to add for the VU: floats and SSE. The interpreters stay as the
+   portable fallback and the oracle for differential tests.
+
+   Keep `Ee::step` and `Ee::execute` `#[inline(always)]`: with two
+   execution loops (interpreted and compiled) LLVM otherwise keeps them
+   out of line and the interpreter loses ~30% on `bench`.
 
 GS: threads (rasterize on a worker, bands across cores) come before any
 recompilation there.
