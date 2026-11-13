@@ -169,6 +169,7 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 | Recompiler stage 1: upper ops decoded once into handlers compiled per arithmetic/operand/destination (`upper::fmac` const parameters); FMAC pipeline as a 4-slot ring with hazards as one 128-bit field-set test per pair in flight (sets computed at decode); decoded pair used in place | 74.3 → 51.1 |
 | Lower ops decoded once into handlers (`lower::handler`, non-capturing closures per opcode, fields pre-split); the pair-conflict check and I/E bits decided at decode; decode cache validated by micro memory generation (`VuMemory::micro_generation`), so the run loop never reads micro memory | 62.1 → 49.5 (best of 15; median 70.2 → 56.8) |
 | Recompiler stage 2: blocks (`micro::block`) run to a branch's delay slot, compiled per entry address and pipeline shape (`TimingKey`); each pair's timing decisions (`PairTiming`: stall, results retired) made at compile time by running `Pipeline::schedule` on a copy of the entry state and replayed at run time; blocks chained by successor links, validated once per micro memory generation | 38.8 → 31.3 (best of 15; median 43.4 → 36.1) |
+| FMAC results and MAC flags of the four fields computed together without branches (`float::results`) | 33.6 → 31.6 (best of 11; median 38.2 → 36.0) |
 
 Where a pair's time went before stage 1 (sampling profiler, callees
 un-inlined): timing model 38% (`begin` 16, `write_back` 12, `enter` 10),
@@ -189,6 +190,18 @@ execution, replay, `enter` and commit inlined ~50%, upper handlers ~33%,
 lower handlers ~12%; key hashing ~0.3% (successor links skip it). What
 is left of the timing model is carrying out its decisions: applying
 flags nobody reads, and `enter` copying the pending flags.
+
+Flags, measured (Nov 2026): not computing FMAC flags at all would take
+`bench-vu` from 38.2 to ~32 ns/pair (median). Computing them without
+branches recovers about a third of that exactly. The rest cannot simply
+be skipped: the sticky status bits collect every FMAC result and can be
+read at any time (`FSAND`, the EE's `CFC2`), and a block can be left
+after any pair, so every pair's flags must be right when it ends.
+PCSX2's microVU skips them with its flag hack, which is inaccurate. With
+the bookkeeping split out (`#[inline(never)]`), `replay` + `enter` +
+`commit` + `apply_flags` were ~36% of samples, spread with no one hot
+line; the struct a pair enters is 48 bytes either way (alignment of the
+`u128` field set).
 
 VU rules learned:
 - Decide per micro address, not per pair executed: anything that only
