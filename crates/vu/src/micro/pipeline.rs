@@ -56,10 +56,10 @@ type Fields = (u8, u8);
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct OpInfo {
     pub(super) pipe: Pipe,
-    vf_write: Fields,
+    pub(super) vf_write: Fields,
     vf_read: [Fields; 2],
     /// The operation sets the clip flags (`CLIP`, `FCSET`).
-    writes_clip: bool,
+    pub(super) writes_clip: bool,
     /// The operation sets the sticky status flags (`FSSET`).
     writes_status: bool,
     /// FDIV/EFU latency, or the delay before a loaded VI register can be
