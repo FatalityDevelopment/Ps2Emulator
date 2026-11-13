@@ -281,7 +281,7 @@ impl SystemBus {
             }
             CDVD_BASE..CDVD_END if N == 1 => self.cdvd_write_ee(addr, bytes[0]),
             VU_BASE..VU_END => {
-                let (memory, offset) = self.vu_memory(addr);
+                let (memory, offset) = self.vu_memory_mut(addr);
                 let mask = memory.len() - 1;
                 for (k, byte) in bytes.into_iter().enumerate() {
                     memory[(offset + k) & mask] = byte;
@@ -308,10 +308,18 @@ impl SystemBus {
     }
 
     /// The VU memory at `addr` and the offset into it.
-    fn vu_memory(&mut self, addr: u32) -> (&mut [u8], usize) {
+    fn vu_memory(&self, addr: u32) -> (&[u8], usize) {
+        let offset = (addr & 0x3fff) as usize;
+        let unit = &self.vu[((addr >> 15) & 1) as usize];
+        let memory = if addr & 0x4000 == 0 { unit.micro() } else { &unit.data };
+        (memory, offset)
+    }
+
+    /// [`Self::vu_memory`] for writing.
+    fn vu_memory_mut(&mut self, addr: u32) -> (&mut [u8], usize) {
         let offset = (addr & 0x3fff) as usize;
         let unit = &mut self.vu[((addr >> 15) & 1) as usize];
-        let memory = if addr & 0x4000 == 0 { &mut unit.micro } else { &mut unit.data };
+        let memory = if addr & 0x4000 == 0 { unit.micro_mut() } else { &mut unit.data };
         (memory, offset)
     }
 

@@ -8,7 +8,7 @@
 //! EE looks (`VPU_STAT` reads 0, `BC2T` never branches). Control register
 //! semantics follow PCSX2 (`VU0.cpp`).
 
-use super::{MICRO_BUDGET, Vu, field_mask, lower::Fields};
+use super::{MICRO_BUDGET, Vu};
 use crate::VuMemory;
 
 /// VU0 control register numbers (`CFC2`/`CTC2` `id`); 0..16 are VI0..VI15.
@@ -51,8 +51,9 @@ impl Vu {
                 self.settle_macro(op, true);
             }
             0x30..=0x35 => {
-                self.integer_arithmetic(Fields::decode(op));
-                self.settle_macro(MICRO_SPECIAL | (op & 0x01ff_ffff), false);
+                let micro = MICRO_SPECIAL | (op & 0x01ff_ffff);
+                self.lower(micro, 0, memory);
+                self.settle_macro(micro, false);
             }
             0x38 => self.call_microprogram(Some((op >> 6) & 0x7fff), memory),
             0x39 => self.call_microprogram(Some(u32::from(self.cmsar0)), memory),
@@ -63,10 +64,11 @@ impl Vu {
                     self.commit(result);
                     self.settle_macro(op, true);
                 } else {
-                    self.lower_special(index, Fields::decode(op), field_mask(op), memory);
+                    let micro = MICRO_SPECIAL | (op & 0x01ff_ffff);
+                    self.lower(micro, 0, memory);
                     // VU0 has no XGKICK.
                     self.kick = None;
-                    self.settle_macro(MICRO_SPECIAL | (op & 0x01ff_ffff), false);
+                    self.settle_macro(micro, false);
                 }
             }
             _ => {}

@@ -331,7 +331,7 @@ impl Vif {
             cmd::STCOL => Some((Pending::StCol, 4)),
             cmd::MPG => {
                 self.num = if num == 0 { 256 } else { num };
-                let addr = (immediate as usize * 8) & (vu.micro.len() - 1);
+                let addr = (immediate as usize * 8) & (vu.micro().len() - 1);
                 Some((Pending::Mpg { addr }, self.num as usize * 2))
             }
             cmd::DIRECT | cmd::DIRECTHL if vif1 => {
@@ -699,7 +699,7 @@ mod tests {
     fn mpg_uploads_microcode_and_mscal_swaps_the_double_buffer() {
         let (mut vif, mut vu, mut out) = vif1();
         vif.write(&[code(cmd::MPG, 1, 2), 0x1111_1111, 0x2222_2222], &mut vu, &mut out, true);
-        assert_eq!(&vu.micro[16..24], &[0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22]);
+        assert_eq!(&vu.micro()[16..24], &[0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22]);
         vif.write(&[code(cmd::BASE, 0, 0x10), code(cmd::OFFSET, 0, 0x20)], &mut vu, &mut out, true);
         assert_eq!(vif.read(reg::TOPS), 0x10);
         vif.write(&[code(cmd::ITOP, 0, 5), code(cmd::MSCAL, 0, 0x40)], &mut vu, &mut out, true);
