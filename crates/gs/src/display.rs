@@ -1,4 +1,20 @@
-//! Display output: reads the frame shown by the CRTC as RGBA pixels.
+//! Display output: the frame the CRTC shows, as RGBA pixels.
+//!
+//! The GS has two read circuits, each reading a frame buffer (`DISPFBn`)
+//! for a display area (`DISPLAYn`), and a merge circuit that combines
+//! them (`PMODE`), as PCSX2's `GSDevice::Merge` does:
+//!
+//! 1. The output starts as the background colour (`BGCOLOR`).
+//! 2. With circuit 2 enabled (`EN2`) and selected (`SLBG` = 0), its
+//!    pixels replace the background.
+//! 3. With circuit 1 enabled (`EN1`), its pixels are blended over that
+//!    with the fixed alpha `ALP` (`MMOD` = 1) or their own alpha, doubled
+//!    so that 0x80 is opaque (`MMOD` = 0).
+//!
+//! Games fade the screen with `ALP` against a black background, and blend
+//! both circuits at half strength to soften interlace flicker. Both
+//! circuits are placed at the top left of the output: the display area
+//! offsets (`DISPLAYn.DX`/`DY`) are not modelled.
 
 use crate::memory::{Buffer, LocalMemory, psm};
 
@@ -13,19 +29,87 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Reads read circuit `DISPFB`/`DISPLAY` values as a frame, or `None` if the
-/// format is unsupported or the size is degenerate.
+/// The registers the output depends on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Output {
+    pub(crate) pmode: u64,
+    /// `DISPFB1`, `DISPLAY1`.
+    pub(crate) circuit1: (u64, u64),
+    /// `DISPFB2`, `DISPLAY2`.
+    pub(crate) circuit2: (u64, u64),
+    pub(crate) bgcolor: u64,
+    /// Interlaced field mode (`SMODE2.INT` and `FFMD`).
+    pub(crate) field_mode: bool,
+}
+
+/// `PMODE` fields.
+mod pmode {
+    pub(super) const EN1: u64 = 1 << 0;
+    pub(super) const EN2: u64 = 1 << 1;
+    /// Blend circuit 1 with `ALP` rather than its pixels' alpha.
+    pub(super) const MMOD: u64 = 1 << 5;
+    /// Blend circuit 1 with the background colour rather than circuit 2.
+    pub(super) const SLBG: u64 = 1 << 7;
+    pub(super) const ALP_SHIFT: u32 = 8;
+}
+
+/// Merges the enabled read circuits into the displayed frame, or `None`
+/// if neither is enabled with a supported format and a sensible size.
+pub(crate) fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
+    let read = |(dispfb, display): (u64, u64)| capture(memory, dispfb, display, output.field_mode);
+    let first = (output.pmode & pmode::EN1 != 0).then(|| read(output.circuit1)).flatten();
+    let second = (output.pmode & pmode::EN2 != 0).then(|| read(output.circuit2)).flatten();
+    let (width, height) = match (&first, &second) {
+        (Some(a), Some(b)) => (a.width.max(b.width), a.height.max(b.height)),
+        (Some(only), None) | (None, Some(only)) => (only.width, only.height),
+        (None, None) => return None,
+    };
+    let [r, g, b, ..] = output.bgcolor.to_le_bytes();
+    let mut rgba = [r, g, b, 0xff].repeat((width * height) as usize);
+    if let Some(second) = second.filter(|_| output.pmode & pmode::SLBG == 0) {
+        covered(&second, width, &mut rgba, |pixel, target| {
+            target[..3].copy_from_slice(&pixel[..3]);
+        });
+    }
+    if let Some(first) = first {
+        let fixed = (output.pmode & pmode::MMOD != 0)
+            .then_some(((output.pmode >> pmode::ALP_SHIFT) & 0xff) as u16);
+        covered(&first, width, &mut rgba, |pixel, target| {
+            let alpha = fixed.unwrap_or_else(|| (u16::from(pixel[3]) * 2).min(255));
+            for (target, &source) in target[..3].iter_mut().zip(&pixel[..3]) {
+                *target = blend(source, *target, alpha);
+            }
+        });
+    }
+    Some(Frame { width, height, rgba })
+}
+
+/// Calls `apply` with each pixel of `image` and the pixel of the
+/// `width`-pixel-wide output `rgba` it covers (both at the top left).
+fn covered(image: &Frame, width: u32, rgba: &mut [u8], mut apply: impl FnMut(&[u8], &mut [u8])) {
+    let (row, out_row) = (4 * image.width as usize, 4 * width as usize);
+    for (line, out) in image.rgba.chunks_exact(row).zip(rgba.chunks_exact_mut(out_row)) {
+        for (pixel, target) in line.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            apply(pixel, target);
+        }
+    }
+}
+
+/// `source` over `target` with `alpha` (0..=255), rounded to nearest.
+fn blend(source: u8, target: u8, alpha: u16) -> u8 {
+    let mixed = u16::from(source) * alpha + u16::from(target) * (255 - alpha);
+    ((u32::from(mixed) + 127) / 255) as u8
+}
+
+/// Reads read circuit `DISPFB`/`DISPLAY` values as an image whose alpha
+/// bytes are the pixels' own (`0x80` for formats without alpha), or `None`
+/// if the format is unsupported or the size is degenerate.
 ///
-/// In interlaced field mode (`SMODE2.INT` and `FFMD`, `field_mode`) the
-/// CRTC reads one line of memory per field line: half the display height
-/// (rounded up, as PCSX2 does). Each line read is shown on both fields, so
-/// it is doubled here and the frame keeps the display's size and aspect.
-pub(crate) fn capture(
-    memory: &LocalMemory,
-    dispfb: u64,
-    display: u64,
-    field_mode: bool,
-) -> Option<Frame> {
+/// In interlaced field mode (`field_mode`) the CRTC reads one line of
+/// memory per field line: half the display height (rounded up, as PCSX2
+/// does). Each line read is shown on both fields, so it is doubled here
+/// and the frame keeps the display's size and aspect.
+fn capture(memory: &LocalMemory, dispfb: u64, display: u64, field_mode: bool) -> Option<Frame> {
     let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
     let (base, width_64, format) =
         (field(dispfb, 0, 0x1ff) * 32, field(dispfb, 9, 0x3f), field(dispfb, 15, 0x1f) as u8);
@@ -38,7 +122,6 @@ pub(crate) fn capture(
         return None;
     }
     let buffer = Buffer { base, width: width_64, psm: format };
-    let sixteen = psm::bits_per_pixel(format) == 16;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     let row_bytes = (width * 4) as usize;
     for y in 0..height {
@@ -50,37 +133,111 @@ pub(crate) fn capture(
         let line = if field_mode { y / 2 } else { y };
         for x in 0..width {
             let value = memory.read(buffer, x0 + x, y0 + line);
-            let [r, g, b] = if sixteen { rgb_from_16(value) } else { rgb_from_32(value) };
-            rgba.extend_from_slice(&[r, g, b, 0xff]);
+            rgba.extend_from_slice(&match format {
+                psm::CT32 => value.to_le_bytes(),
+                psm::CT24 => {
+                    let [r, g, b, _] = value.to_le_bytes();
+                    [r, g, b, 0x80]
+                }
+                _ => rgba_from_16(value),
+            });
         }
     }
     Some(Frame { width, height, rgba })
 }
 
-fn rgb_from_32(value: u32) -> [u8; 3] {
-    let [r, g, b, _] = value.to_le_bytes();
-    [r, g, b]
-}
-
-/// Expands 5:5:5 colour the way the CRTC does (low bits zero).
-fn rgb_from_16(value: u32) -> [u8; 3] {
+/// Expands 5:5:5:1 colour the way the CRTC does (low bits zero; the
+/// alpha bit becomes 0x80).
+fn rgba_from_16(value: u32) -> [u8; 4] {
     let channel = |shift: u32| (((value >> shift) & 0x1f) << 3) as u8;
-    [channel(0), channel(5), channel(10)]
+    [channel(0), channel(5), channel(10), if value & 0x8000 != 0 { 0x80 } else { 0 }]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// DISPFB for a CT32 buffer at `page`, 64 pixels wide.
+    fn dispfb(page: u64) -> u64 {
+        page | (1 << 9) | (u64::from(psm::CT32) << 15)
+    }
+
+    /// DISPLAY for a `width` × `height` area.
+    fn display(width: u64, height: u64) -> u64 {
+        ((width - 1) << 32) | ((height - 1) << 44)
+    }
+
+    fn output(pmode: u64, bgcolor: u64) -> Output {
+        Output {
+            pmode,
+            circuit1: (dispfb(0), display(2, 1)),
+            circuit2: (dispfb(1), display(2, 1)),
+            bgcolor,
+            field_mode: false,
+        }
+    }
+
+    /// Memory with circuit 1's pixels (page 0) and circuit 2's (page 1).
+    fn memory() -> LocalMemory {
+        let mut memory = LocalMemory::default();
+        let first = Buffer { base: 0, width: 1, psm: psm::CT32 };
+        let second = Buffer { base: 32, width: 1, psm: psm::CT32 };
+        memory.write(first, 0, 0, 0x80_c8_64_ff, 0); // A 0x80, B 0xc8, G 0x64, R 0xff
+        memory.write(first, 1, 0, 0x40_00_00_ff, 0); // half transparent red
+        memory.write(second, 0, 0, 0x00_00_ff_00, 0); // green
+        memory.write(second, 1, 0, 0x00_00_ff_00, 0);
+        memory
+    }
+
+    fn pixels(frame: &Frame) -> Vec<[u8; 3]> {
+        frame.rgba.chunks(4).map(|p| [p[0], p[1], p[2]]).collect()
+    }
+
+    #[test]
+    fn one_circuit_shows_as_is() {
+        let memory = memory();
+        let frame = super::output(&memory, output(pmode::EN2, 0)).unwrap();
+        assert_eq!(pixels(&frame), [[0, 0xff, 0], [0, 0xff, 0]]);
+        assert!(frame.rgba.chunks(4).all(|p| p[3] == 0xff), "output is opaque");
+        // Circuit 1 alone, fully opaque by ALP.
+        let frame = super::output(&memory, output(pmode::EN1 | pmode::MMOD | (0xff << 8), 0));
+        assert_eq!(pixels(&frame.unwrap()), [[0xff, 0x64, 0xc8], [0xff, 0, 0]]);
+        assert_eq!(super::output(&memory, output(0, 0)), None);
+    }
+
+    #[test]
+    fn alp_fades_circuit_1_against_the_background() {
+        let memory = memory();
+        let fade = |alp: u64| {
+            let pmode = pmode::EN1 | pmode::MMOD | pmode::SLBG | (alp << pmode::ALP_SHIFT);
+            pixels(&super::output(&memory, output(pmode | pmode::EN2, 0x10_20_30)).unwrap())
+        };
+        assert_eq!(fade(0)[0], [0x30, 0x20, 0x10], "background (BGCOLOR is B:G:R high to low)");
+        assert_eq!(fade(0xff)[0], [0xff, 0x64, 0xc8]);
+        // 0x66/255 of the way: 0x30 + (0xff - 0x30) × 0.4 = 0x83 for red.
+        assert_eq!(fade(0x66)[0], [0x83, 0x3b, 0x5a]);
+    }
+
+    #[test]
+    fn circuits_blend_by_alp_or_by_pixel_alpha() {
+        let memory = memory();
+        // Half and half (SOCOM II's anti-flicker setting is ALP 0x7f).
+        let pmode = pmode::EN1 | pmode::EN2 | pmode::MMOD | (0x80 << pmode::ALP_SHIFT);
+        let frame = super::output(&memory, output(pmode, 0)).unwrap();
+        assert_eq!(pixels(&frame)[1], [0x80, 0x7f, 0]);
+        // Pixel alpha, doubled: 0x80 is opaque, 0x40 half.
+        let frame = super::output(&memory, output(pmode::EN1 | pmode::EN2, 0)).unwrap();
+        assert_eq!(pixels(&frame), [[0xff, 0x64, 0xc8], [0x80, 0x7f, 0]]);
+    }
+
     #[test]
     fn sixteen_bit_frames_expand_to_eight_bits_per_channel() {
         let mut memory = LocalMemory::default();
         let buffer = Buffer { base: 0, width: 1, psm: psm::CT16 };
-        memory.write(buffer, 1, 0, 0x7c00 | (0x10 << 5) | 0x1f, 0);
+        memory.write(buffer, 1, 0, 0x8000 | 0x7c00 | (0x10 << 5) | 0x1f, 0);
         let dispfb = (1 << 9) | (u64::from(psm::CT16) << 15);
-        let display = (3u64 << 32) | (1u64 << 44); // 4×2
-        let frame = capture(&memory, dispfb, display, false).unwrap();
-        assert_eq!(&frame.rgba[4..8], &[0xf8, 0x80, 0xf8, 0xff]);
+        let frame = capture(&memory, dispfb, display(4, 2), false).unwrap();
+        assert_eq!(&frame.rgba[4..8], &[0xf8, 0x80, 0xf8, 0x80]);
     }
 
     #[test]
@@ -91,7 +248,7 @@ mod tests {
             memory.write(buffer, 0, y, 0x10 * (y + 1), 0);
         }
         let dispfb = (1 << 9) | (u64::from(psm::CT32) << 15);
-        let display = 3u64 << 44; // 1×4
+        let display = display(1, 4);
         let red = |frame: &Frame| frame.rgba.chunks(4).map(|p| p[0]).collect::<Vec<_>>();
         let frame = capture(&memory, dispfb, display, true).unwrap();
         assert_eq!((frame.width, frame.height), (1, 4));
