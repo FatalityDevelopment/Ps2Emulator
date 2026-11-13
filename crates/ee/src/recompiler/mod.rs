@@ -9,26 +9,35 @@
 //! interpreter, which stays the reference: a block must leave exactly the
 //! state stepping its instructions would.
 //!
+//! An exit that continues at a known address is *linked* to the block
+//! there once both exist: it jumps straight into that block instead of
+//! returning. A run of blocks ends at an exit with no link (an unknown or
+//! register target, a side exit, a delay slot left to the interpreter) or
+//! at a block that does not fit the cycle budget.
+//!
 //! Three rules keep that true:
 //!
 //! - **Memory.** Blocks access main RAM directly. An access anywhere else
 //!   (scratchpad, I/O, the kernel window), a misaligned one, or a store to
 //!   a page compiled code was built from leaves the block *before* the
 //!   instruction (a side exit), and the interpreter performs it.
-//! - **Time.** A block only starts when all of it fits before the next
-//!   scheduler deadline and COP0 event (see [`Ee::step_compiled`]). Nothing
-//!   a block executes can move either, so the interpreter's per-instruction
-//!   checks would all have passed.
-//! - **Code changes.** The bus counts writes to each code page
-//!   ([`Bus::code_page`]). When a page's count moved since a block was
-//!   last checked, the block's instructions are compared with memory and
-//!   it is compiled again if they changed. Compiled stores never write a
-//!   page blocks were built from (they exit instead), so every write that
-//!   matters is counted.
+//! - **Time.** Blocks run while each fits the cycle budget: the cycles
+//!   left before the next scheduler deadline and COP0 event (see
+//!   [`Ee::step_compiled`]), which each block checks on entry. Nothing a
+//!   block executes can move either deadline, so the interpreter's
+//!   per-instruction checks would all have passed.
+//! - **Code changes.** The bus reports the first write to each line of
+//!   [`CODE_LINE_SIZE`] bytes blocks were built from
+//!   ([`Bus::watch_code_line`]). Before anything runs, the blocks over the
+//!   written lines are compared with memory, and those whose code changed
+//!   are dropped and unlinked. Compiled stores never write such a line
+//!   (they exit instead), so no code changes while blocks run. Lines are
+//!   short so that data next to code (as in the kernel's pages) does not
+//!   count as code.
 
 mod lower;
 
-use ps2_jit::{Arena, BlockId, Layout};
+use ps2_jit::{Arena, BlockId, Layout, LinkId};
 
 use crate::{
     Bus, Ee, EeError,
@@ -36,24 +45,28 @@ use crate::{
     memory::Target,
 };
 
-/// Bytes per code page: the unit in which the bus counts writes.
+/// Bytes per code page: blocks never cross one.
 pub const CODE_PAGE_SIZE: usize = 4096;
+/// Bytes per code line: the unit in which the bus reports writes to code.
+pub const CODE_LINE_SIZE: usize = 128;
 /// Instructions per code page.
 const PAGE_WORDS: usize = CODE_PAGE_SIZE / 4;
-/// Largest main RAM blocks can use: one bit per page in
-/// [`CODE_PAGE_SLOTS`].
+/// Largest main RAM blocks can use: one bit per line in
+/// [`CODE_LINE_SLOTS`].
 const MAX_RAM: usize = 32 << 20;
-/// First slot of the bitmap of RAM pages that blocks were built from.
-const CODE_PAGES: usize = GPR_SLOTS;
+/// First slot of the bitmap of RAM lines that blocks were built from.
+const CODE_LINES: usize = GPR_SLOTS;
 /// Slots of that bitmap.
-const CODE_PAGE_SLOTS: usize = MAX_RAM / CODE_PAGE_SIZE / 64;
+const CODE_LINE_SLOTS: usize = MAX_RAM / CODE_LINE_SIZE / 64;
 /// Slot holding whether the branch of the block is taken (non-zero),
 /// kept across its delay slot.
-const BRANCH_TAKEN: usize = CODE_PAGES + CODE_PAGE_SLOTS;
+const BRANCH_TAKEN: usize = CODE_LINES + CODE_LINE_SLOTS;
 /// Slot holding the branch target, kept across the delay slot.
 const BRANCH_TARGET: usize = BRANCH_TAKEN + 1;
+/// Slot holding the cycles blocks may still run.
+const BUDGET: usize = BRANCH_TARGET + 1;
 /// Slots of [`Ee`] state after the GPRs that blocks use.
-pub(crate) const EXTRA_SLOTS: usize = CODE_PAGE_SLOTS + 2;
+pub(crate) const EXTRA_SLOTS: usize = CODE_LINE_SLOTS + 3;
 /// Longest block, in instructions.
 const MAX_BLOCK: usize = 64;
 /// Native code kept before every block is dropped to make room.
@@ -62,13 +75,12 @@ const ARENA_SIZE: usize = 32 << 20;
 /// two).
 const LOOKUP_SIZE: usize = 8192;
 
-/// A block's result: the address to continue at in bits 0-31 and the
-/// instructions executed in bits 32-47.
-const COUNT_SHIFT: u32 = 32;
-/// Set in a block's result when the next instruction is a delay slot: the
-/// address in bits 0-31 is then the branch target and the slot is the
-/// instruction after the last one executed.
-const DELAY_SLOT: u64 = 1 << 48;
+/// Set in a block's result when the next instruction is a delay slot: bits
+/// 0-31 are then the slot's address and the branch target is in
+/// [`BRANCH_TARGET`]. Otherwise bits 0-31 are the address to continue at,
+/// and bits 32-62 may name the unlinked exit taken
+/// ([`Arena::returned_link`]).
+const DELAY_SLOT: u64 = 1 << 63;
 
 /// Page entry: not looked at yet.
 const UNKNOWN: u32 = 0;
@@ -90,8 +102,13 @@ pub struct Recompiler {
     /// TLB), so an entry only goes stale when its page entry does.
     lookup: Box<[Lookup; LOOKUP_SIZE]>,
     blocks: Vec<Compiled>,
+    /// Bumped whenever every block is dropped.
+    clears: u64,
     /// Instructions executed by blocks.
     executed: u64,
+    /// Calls into native code (each runs one block or a chain of linked
+    /// ones).
+    entries: u64,
 }
 
 /// A [`Recompiler::lookup`] entry.
@@ -113,12 +130,10 @@ struct Compiled {
     id: BlockId,
     /// Most instructions the block executes.
     len: u32,
-    /// Physical address of the first instruction.
-    addr: u32,
-    /// The write count of its page when the block was last checked.
-    writes: u32,
     /// The instructions it was compiled from.
     words: Box<[u32]>,
+    /// Exits of blocks linked to it.
+    incoming: Vec<LinkId>,
 }
 
 impl Default for Recompiler {
@@ -157,7 +172,9 @@ impl Recompiler {
             pages: Vec::new(),
             lookup: Box::new([Lookup::EMPTY; LOOKUP_SIZE]),
             blocks: Vec::new(),
+            clears: 0,
             executed: 0,
+            entries: 0,
         }
     }
 
@@ -176,49 +193,59 @@ impl Recompiler {
         self.blocks.len()
     }
 
-    /// Runs blocks from the EE's `pc` one after another while there is one
-    /// and it ends by cycle `stop`. Returns whether anything was executed.
+    /// Runs blocks from the EE's `pc` while there is one and it ends by
+    /// cycle `stop`, which is after the current cycle. Returns whether
+    /// anything was executed.
     ///
-    /// Running them back to back is the same as returning between them:
-    /// a block moves no deadline and leaves interrupts as they were, and it
-    /// stops before any delay slot it leaves pending.
+    /// Running blocks back to back is the same as returning between them:
+    /// a block moves no deadline and leaves interrupts as they were, and
+    /// the run stops at any delay slot a block leaves pending.
     fn run<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, stop: u64) -> bool {
-        let start = ee.cop0.cycle;
+        while let Some(line) = bus.take_written_code_line() {
+            self.check_line(bus, line);
+        }
+        let budget = stop - ee.cop0.cycle;
+        ee.state[BUDGET] = budget;
+        // The unlinked exit the last block left through, if any.
+        let mut exit: Option<LinkId> = None;
         loop {
             let pc = ee.pc;
             let lookup = self.lookup[(pc / 4) as usize % LOOKUP_SIZE];
+            let clears = self.clears;
             let entry = if lookup.pc == pc { lookup.entry } else { self.find(ee, bus, pc) };
             let Some(index) = entry.checked_sub(FIRST_BLOCK) else { break };
-            let block = &self.blocks[index as usize];
-            if bus.code_page(block.addr).map(|(_, writes)| writes) != Some(block.writes)
-                && !self.revalidate(ee, bus, pc, index)
-            {
-                continue;
-            }
-            let block = &self.blocks[index as usize];
-            if ee.cop0.cycle + u64::from(block.len) > stop {
+            let (Some(arena), Some(ram)) = (&mut self.arena, bus.ram()) else { break };
+            let block = &mut self.blocks[index as usize];
+            if ee.state[BUDGET] < u64::from(block.len) {
+                // The block would return at once.
                 break;
             }
-            let (Some(arena), Some(ram)) = (&self.arena, bus.ram()) else { break };
+            // Compiling may have dropped the exit's block.
+            if let Some(exit) = exit.filter(|_| self.clears == clears) {
+                arena.link(exit, block.id);
+                block.incoming.push(exit);
+            }
+            let before = ee.state[BUDGET];
+            self.entries += 1;
             let result = arena.run(block.id, &mut ee.state[..], ram);
-
-            let executed = (result >> COUNT_SHIFT) as u16;
-            let address = result as u32;
-            ee.cop0.cycle += u64::from(executed);
-            self.executed += u64::from(executed);
             if result & DELAY_SLOT != 0 {
-                ee.pc = pc.wrapping_add(4 * u32::from(executed));
-                ee.next_pc = address;
+                ee.pc = result as u32;
+                ee.next_pc = ee.state[BRANCH_TARGET] as u32;
                 ee.branch_pending = true;
                 break;
             }
-            ee.pc = address;
-            ee.next_pc = address.wrapping_add(4);
-            if executed == 0 {
+            ee.pc = result as u32;
+            ee.next_pc = ee.pc.wrapping_add(4);
+            if ee.state[BUDGET] == before {
+                // Nothing ran: no room, or a side exit at once.
                 break;
             }
+            exit = arena.returned_link(result);
         }
-        ee.cop0.cycle != start
+        let executed = budget - ee.state[BUDGET];
+        ee.cop0.cycle += executed;
+        self.executed += executed;
+        executed != 0
     }
 
     /// The page entry for virtual `pc`, compiling a block there if it was
@@ -229,11 +256,11 @@ impl Recompiler {
             return INTERPRET;
         }
         let Target::Physical(addr) = ee.translate(pc) else { return INTERPRET };
-        let Some((page, writes)) = bus.code_page(addr) else { return INTERPRET };
+        let Some(page) = bus.code_page(addr) else { return INTERPRET };
         let word = addr as usize % CODE_PAGE_SIZE / 4;
         let mut entry = self.entries(page)[word];
         if entry == UNKNOWN {
-            entry = self.compile(ee, bus, pc, addr, page, writes);
+            entry = self.compile(ee, bus, pc, addr);
             // Compiling may have emptied the cache (and this page).
             self.entries(page)[word] = entry;
         }
@@ -241,23 +268,46 @@ impl Recompiler {
         entry
     }
 
-    /// Something wrote to the page of block `index` (at virtual `pc`)
-    /// since it was last checked. Returns whether its code is unchanged;
-    /// if not, the block is forgotten so the next look compiles it again.
+    /// Code line `line` was written: drops (and unlinks) the blocks over it
+    /// whose code changed, so they are compiled again when reached, and
+    /// keeps watching it if any are left.
     #[cold]
     #[inline(never)]
-    fn revalidate<B: Bus>(&mut self, ee: &Ee, bus: &mut B, pc: u32, index: u32) -> bool {
-        let block = &mut self.blocks[index as usize];
-        let at = (block.addr..).step_by(4);
-        if at.zip(&block.words).all(|(at, &word)| bus.read32(at) == word) {
-            block.writes = bus.code_page(block.addr).map_or(0, |(_, writes)| writes);
-            return true;
+    fn check_line<B: Bus>(&mut self, bus: &mut B, line: usize) {
+        let start = line * CODE_LINE_SIZE;
+        let page = start / CODE_PAGE_SIZE;
+        let Some(Some(entries)) = self.pages.get_mut(page) else { return };
+        // Blocks over the line start at most MAX_BLOCK - 1 words before it.
+        let first = start % CODE_PAGE_SIZE / 4;
+        let end = first + CODE_LINE_SIZE / 4;
+        let (mut kept, mut dropped) = (false, false);
+        for word in first.saturating_sub(MAX_BLOCK - 1)..end {
+            let Some(index) = entries[word].checked_sub(FIRST_BLOCK) else { continue };
+            let block = &mut self.blocks[index as usize];
+            if word + block.words.len() <= first {
+                continue;
+            }
+            let addr = (page * CODE_PAGE_SIZE + 4 * word) as u32;
+            let at = (addr..).step_by(4);
+            if at.zip(&block.words).all(|(at, &word)| bus.read32(at) == word) {
+                kept = true;
+                continue;
+            }
+            entries[word] = UNKNOWN;
+            dropped = true;
+            if let Some(arena) = &mut self.arena {
+                for exit in block.incoming.drain(..) {
+                    arena.unlink(exit);
+                }
+            }
         }
-        let Target::Physical(addr) = ee.translate(pc) else { unreachable!("blocks are in RAM") };
-        let (page, _) = bus.code_page(addr).expect("blocks are in code pages");
-        self.entries(page)[addr as usize % CODE_PAGE_SIZE / 4] = UNKNOWN;
-        self.lookup[(pc / 4) as usize % LOOKUP_SIZE] = Lookup::EMPTY;
-        false
+        if dropped {
+            // The lookup may hold the dropped blocks under any address.
+            self.lookup.fill(Lookup::EMPTY);
+        }
+        if kept {
+            bus.watch_code_line(line);
+        }
     }
 
     /// The entries of code page `page`.
@@ -269,19 +319,11 @@ impl Recompiler {
         self.pages[page].get_or_insert_with(|| Box::new([UNKNOWN; PAGE_WORDS]))
     }
 
-    /// Compiles the block at virtual `pc` (physical `addr`, in code page
-    /// `page`, written `writes` times) and returns its page entry.
+    /// Compiles the block at virtual `pc` (physical `addr`) and returns
+    /// its page entry.
     #[cold]
     #[inline(never)]
-    fn compile<B: Bus>(
-        &mut self,
-        ee: &mut Ee,
-        bus: &mut B,
-        pc: u32,
-        addr: u32,
-        page: usize,
-        writes: u32,
-    ) -> u32 {
+    fn compile<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, pc: u32, addr: u32) -> u32 {
         let Some(ram) = bus.ram().map(|ram| ram.len()) else { return INTERPRET };
         if !(ram.is_power_of_two() && (CODE_PAGE_SIZE..=MAX_RAM).contains(&ram)) {
             return INTERPRET;
@@ -305,11 +347,15 @@ impl Recompiler {
             }
             Err(_) => return INTERPRET,
         };
-        if page < ram / CODE_PAGE_SIZE {
-            mark_code_page(ee, page);
+        let end = addr + 4 * lowered.len;
+        for line in addr as usize / CODE_LINE_SIZE..(end as usize).div_ceil(CODE_LINE_SIZE) {
+            if line < ram / CODE_LINE_SIZE {
+                ee.state[CODE_LINES + line / 64] |= 1 << (line % 64);
+            }
+            bus.watch_code_line(line);
         }
         let words = words[..lowered.len as usize].into();
-        self.blocks.push(Compiled { id, len: lowered.len, addr, writes, words });
+        self.blocks.push(Compiled { id, len: lowered.len, words, incoming: Vec::new() });
         FIRST_BLOCK + (self.blocks.len() - 1) as u32
     }
 
@@ -321,14 +367,8 @@ impl Recompiler {
         self.blocks.clear();
         self.pages.clear();
         self.lookup.fill(Lookup::EMPTY);
-        ee.state[CODE_PAGES..CODE_PAGES + CODE_PAGE_SLOTS].fill(0);
-    }
-}
-
-/// Marks RAM page `page` in the bitmap compiled stores check.
-fn mark_code_page(ee: &mut Ee, page: usize) {
-    if page < MAX_RAM / CODE_PAGE_SIZE {
-        ee.state[CODE_PAGES + page / 64] |= 1 << (page % 64);
+        self.clears += 1;
+        ee.state[CODE_LINES..CODE_LINES + CODE_LINE_SLOTS].fill(0);
     }
 }
 

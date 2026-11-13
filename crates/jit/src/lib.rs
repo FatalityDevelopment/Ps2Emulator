@@ -13,7 +13,10 @@
 //!   refuses a shorter state or a memory of another size.
 //! - The code it becomes uses caller-saved registers only, no stack and
 //!   no calls, so it cannot disturb its caller.
-//! - Jumps go to labels inside the block, all bound exactly once.
+//! - Jumps go to labels inside the block, all bound exactly once, or
+//!   through the block's slots of its arena's link table, which only ever
+//!   hold the block's own return stubs or entries of blocks compiled for
+//!   the same layout ([`Arena::link`]).
 //!
 //! So a wrong program computes wrong values in its own state, as a wrong
 //! interpreter would; it cannot touch other memory. The front ends (the
@@ -36,4 +39,4 @@ mod block;
 mod memory;
 mod x64;
 
-pub use block::{Arena, Block, BlockId, Error, Label, Layout, Op, TEMPS, Temp, Width};
+pub use block::{Arena, Block, BlockId, Error, Label, Layout, LinkId, Op, TEMPS, Temp, Width};

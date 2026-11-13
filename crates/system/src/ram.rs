@@ -1,22 +1,29 @@
-//! EE main RAM, with writes counted per code page for the recompiler.
+//! EE main RAM, reporting writes to the lines compiled code came from.
 
-use ps2_ee::CODE_PAGE_SIZE;
+use ps2_ee::{CODE_LINE_SIZE, CODE_PAGE_SIZE};
 
 use crate::{bus::RAM_SIZE, memory::Memory};
 
 /// Code pages in main RAM.
 pub(crate) const RAM_PAGES: usize = RAM_SIZE / CODE_PAGE_SIZE;
+/// Code lines in main RAM.
+const RAM_LINES: usize = RAM_SIZE / CODE_LINE_SIZE;
 
 /// The 32 MiB of EE main RAM.
 ///
-/// Every write is counted against its code page, so code compiled from a
-/// page can tell when it changed (see [`ps2_ee::Bus::code_page`]). The one
-/// uncounted way in is [`Ram::uncounted`], for compiled code.
+/// Lines the recompiler built code from are *watched*
+/// ([`ps2_ee::Bus::watch_code_line`]): the first write to one afterwards
+/// reports the line (once) and stops watching it, so the recompiler can
+/// check its code before running any of it again. The one unwatched way in
+/// is [`Ram::untracked`], for compiled code, which never writes those
+/// lines.
 #[derive(Clone)]
 pub struct Ram {
     memory: Memory<RAM_SIZE>,
-    /// Writes per code page (wrapping).
-    writes: Box<[u32; RAM_PAGES]>,
+    /// Lines whose next write is reported, one bit each.
+    watched: Box<[u64; RAM_LINES / 64]>,
+    /// Watched lines written since they were last taken.
+    written: Vec<usize>,
 }
 
 impl Default for Ram {
@@ -28,7 +35,7 @@ impl Default for Ram {
 impl Ram {
     /// Zero-filled RAM.
     pub fn new() -> Self {
-        Self { memory: Memory::new(), writes: Box::new([0; RAM_PAGES]) }
+        Self { memory: Memory::new(), watched: Box::new([0; RAM_LINES / 64]), written: Vec::new() }
     }
 
     /// Raw contents.
@@ -36,10 +43,10 @@ impl Ram {
         self.memory.as_slice()
     }
 
-    /// Mutable raw contents (counts a write to every page).
+    /// Mutable raw contents (reports every watched line as written).
     pub fn as_mut_slice(&mut self) -> &mut [u8; RAM_SIZE] {
-        for writes in self.writes.iter_mut() {
-            *writes = writes.wrapping_add(1);
+        for line in 0..RAM_LINES {
+            self.wrote(line);
         }
         self.memory.as_mut_slice()
     }
@@ -54,26 +61,42 @@ impl Ram {
     #[inline]
     pub fn write<const N: usize>(&mut self, offset: u32, bytes: [u8; N]) {
         self.memory.write(offset, bytes);
-        let page = &mut self.writes[(offset as usize & (RAM_SIZE - 1)) / CODE_PAGE_SIZE];
-        *page = page.wrapping_add(1);
+        // An aligned access of at most 16 bytes stays inside one line.
+        self.wrote((offset as usize & (RAM_SIZE - 1)) / CODE_LINE_SIZE);
     }
 
-    /// Writes to code page `page` so far (wrapping).
+    /// Notes a write to code line `line`.
     #[inline]
-    pub(crate) fn writes(&self, page: usize) -> u32 {
-        self.writes[page]
+    fn wrote(&mut self, line: usize) {
+        let (word, bit) = (&mut self.watched[line / 64], 1 << (line % 64));
+        if *word & bit != 0 {
+            *word &= !bit;
+            self.written.push(line);
+        }
     }
 
-    /// The contents, for compiled EE code; its writes are not counted.
+    /// Reports the next write to code line `line`.
+    pub(crate) fn watch(&mut self, line: usize) {
+        self.watched[line / 64] |= 1 << (line % 64);
+    }
+
+    /// A watched line written since it was watched, if any; it is no
+    /// longer watched.
     #[inline]
-    pub(crate) fn uncounted(&mut self) -> &mut [u8] {
+    pub(crate) fn take_written(&mut self) -> Option<usize> {
+        self.written.pop()
+    }
+
+    /// The contents, for compiled EE code; its writes are not reported.
+    #[inline]
+    pub(crate) fn untracked(&mut self) -> &mut [u8] {
         self.memory.as_mut_slice()
     }
 }
 
 impl std::fmt::Debug for Ram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Ram").finish_non_exhaustive()
+        f.debug_struct("Ram").field("written", &self.written).finish_non_exhaustive()
     }
 }
 
@@ -82,15 +105,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writes_are_counted_per_page() {
+    fn writes_to_watched_lines_are_reported_once() {
+        let line = CODE_LINE_SIZE as u32;
         let mut ram = Ram::new();
-        ram.write(0x1000, [1u8; 4]);
-        ram.write(0x1ffc + RAM_SIZE as u32, [2u8; 4]);
-        assert_eq!((ram.writes(0), ram.writes(1), ram.writes(2)), (0, 2, 0));
-        ram.uncounted()[0x2000] = 3;
-        assert_eq!(ram.writes(2), 0, "compiled code's own writes");
+        ram.write(line, [1u8; 4]);
+        assert_eq!(ram.take_written(), None, "line 1 is not watched");
+        ram.watch(1);
+        ram.watch(2);
+        ram.write(2 * line - 4 + RAM_SIZE as u32, [2u8; 4]);
+        ram.write(line, [3u8; 4]);
+        assert_eq!((ram.take_written(), ram.take_written()), (Some(1), None), "once");
+        ram.untracked()[2 * line as usize] = 3;
+        assert_eq!(ram.take_written(), None, "compiled code's own writes");
+        ram.watch(RAM_LINES - 1);
         ram.as_mut_slice()[0] = 4;
-        assert_eq!((ram.writes(0), ram.writes(RAM_PAGES - 1)), (1, 1));
-        assert_eq!(ram.read::<1>(0x2000), [3]);
+        let mut written = [ram.take_written(), ram.take_written(), ram.take_written()];
+        written.sort();
+        assert_eq!(written, [None, Some(2), Some(RAM_LINES - 1)]);
+        assert_eq!(ram.read::<1>(2 * line), [3]);
     }
 }

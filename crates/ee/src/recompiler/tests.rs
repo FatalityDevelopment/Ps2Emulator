@@ -17,12 +17,13 @@ const STATUS_KERNEL: u32 = 0x3000_0000;
 #[derive(Clone)]
 struct CountingBus {
     ram: Vec<u8>,
-    writes: Vec<u32>,
+    watched: Vec<bool>,
+    written: Vec<usize>,
 }
 
 impl CountingBus {
     fn new() -> Self {
-        Self { ram: vec![0; RAM], writes: vec![0; RAM / CODE_PAGE_SIZE] }
+        Self { ram: vec![0; RAM], watched: vec![false; RAM / CODE_LINE_SIZE], written: Vec::new() }
     }
 
     fn put(&mut self, vaddr: u32, words: &[u32]) {
@@ -45,7 +46,9 @@ macro_rules! access {
             let at = addr as usize;
             if let Some(bytes) = self.ram.get_mut(at..at + size_of::<$ty>()) {
                 bytes.copy_from_slice(&value.to_le_bytes());
-                self.writes[at / CODE_PAGE_SIZE] += 1;
+                if std::mem::take(&mut self.watched[at / CODE_LINE_SIZE]) {
+                    self.written.push(at / CODE_LINE_SIZE);
+                }
             }
         }
     };
@@ -62,9 +65,16 @@ impl Bus for CountingBus {
         Some(&mut self.ram)
     }
 
-    fn code_page(&self, addr: u32) -> Option<(usize, u32)> {
-        let page = addr as usize / CODE_PAGE_SIZE;
-        self.writes.get(page).map(|&writes| (page, writes))
+    fn code_page(&self, addr: u32) -> Option<usize> {
+        ((addr as usize) < RAM).then_some(addr as usize / CODE_PAGE_SIZE)
+    }
+
+    fn watch_code_line(&mut self, line: usize) {
+        self.watched[line] = true;
+    }
+
+    fn take_written_code_line(&mut self) -> Option<usize> {
+        self.written.pop()
     }
 }
 
@@ -270,6 +280,37 @@ fn blocks_run_and_side_exits_resume_in_the_interpreter() {
     assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 10), "blocks back to back up to the deadline");
     assert_eq!(ee.gpr(2) as u64, 2);
     assert!(recompiler.blocks() >= 2);
+}
+
+#[test]
+fn linked_blocks_run_without_returning() {
+    let mut recompiler = Recompiler::new();
+    if !recompiler.is_enabled() {
+        return;
+    }
+    // A loop of one block, linked to itself.
+    let program = [
+        i(0x09, 0, 2, 100),    // addiu v0, zero, 100
+        i(0x09, 2, 2, 0xffff), // addiu v0, v0, -1        <- loop
+        i(0x09, 3, 3, 1),      // addiu v1, v1, 1
+        0,                     // nop
+        i(0x05, 2, 0, 0xfffc), // bnez  v0, loop
+        0,                     // nop
+        r(2, 3, 0, 0, 0x18),   // mult  v0, v1 (interpreted: the chain ends)
+    ];
+    let mut rng = Rng(3);
+    let (mut ee, mut bus) = machine(&program, &mut rng);
+    ee.set_gpr(3, 0);
+    while ee.pc() != CODE + 24 {
+        let stop = ee.cycles() + 1000;
+        ee.step_compiled(&mut bus, &mut recompiler, stop).unwrap();
+    }
+    assert_eq!((ee.gpr(2) as u64, ee.gpr(3) as u64), (0, 100));
+    assert!(
+        recompiler.entries < 10,
+        "100 trips round the loop took {} calls into native code",
+        recompiler.entries
+    );
 }
 
 #[test]
