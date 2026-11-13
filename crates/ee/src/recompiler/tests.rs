@@ -263,9 +263,12 @@ fn blocks_run_and_side_exits_resume_in_the_interpreter() {
     assert_eq!(ee.scratchpad()[..4], 5u32.to_le_bytes());
     ee.step_compiled(&mut bus, &mut recompiler, 5).unwrap();
     assert_eq!(ee.cycles(), 4, "the block does not fit before cycle 5: one step");
-    ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
+    ee.step_compiled(&mut bus, &mut recompiler, 6).unwrap();
     assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 6), "branch and delay slot as a block");
     assert_eq!(ee.gpr(2) as u64, 4);
+    ee.step_compiled(&mut bus, &mut recompiler, 11).unwrap();
+    assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 10), "blocks back to back up to the deadline");
+    assert_eq!(ee.gpr(2) as u64, 2);
     assert!(recompiler.blocks() >= 2);
 }
 
@@ -288,15 +291,19 @@ fn code_written_after_compiling_is_recompiled() {
     assert_same(&interpreted, &compiled, "self-modifying");
     assert_eq!(compiled.0.gpr(1) as u64, 2);
 
-    // A write from outside (as by DMA) is noticed too.
+    // A write from outside (as by DMA) is noticed too. Each call has a
+    // deadline: blocks run back to back until one, and this loop never
+    // ends.
     let (mut ee, mut bus) = machine(&[addiu(7), jump_back, 0], &mut rng);
     for _ in 0..4 {
-        ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
+        let stop = ee.cycles() + 4;
+        ee.step_compiled(&mut bus, &mut recompiler, stop).unwrap();
     }
     assert_eq!(ee.gpr(1) as u64, 7);
     bus.put(CODE, &[addiu(9)]);
     for _ in 0..4 {
-        ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
+        let stop = ee.cycles() + 4;
+        ee.step_compiled(&mut bus, &mut recompiler, stop).unwrap();
     }
     assert_eq!(ee.gpr(1) as u64, 9);
 }

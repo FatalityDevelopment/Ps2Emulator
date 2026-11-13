@@ -153,6 +153,7 @@ Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 | EE change | `bench` (MIPS, median of 7) | SOCOM II boot, 3 G cycles |
 |---|---|---|
 | Recompiler stage 1: integer, branch and RAM load/store blocks as native code (72% of EE cycles in SOCOM's boot; the rest is FPU, COP2, MMI and scratchpad code) | 122 → 148 | 60 s → 52 s (the boot is GS-bound: EE ~25% of samples) |
+| Blocks back to back in one `Recompiler::run`, through a lookup by virtual address (dispatch 25% → 18% of SOCOM samples) | 146 → 166 | 43.7 s → 42.5 s (median of 3, interleaved) |
 
 ### Gameplay: VU1 and GS
 
@@ -344,8 +345,19 @@ Recompiler stages, per processor (VU1 first, then EE, then IOP):
    on random programs; SOCOM II frames byte-identical over 6 G cycles).
    Code pages count their writes (`ps2_system::ram::Ram`); a block whose
    page was written compares its words with memory before running.
-   Next: COP1 (FPU) and its loads/stores, the scratchpad, MMI, HI/LO
-   (MULT/DIV), COP2 macro mode, then register caching and block linking.
+   Blocks run back to back from one `Recompiler::run` call, found
+   through a direct-mapped lookup by virtual address (no TLB, so it never
+   goes stale on its own).
+
+   Next, by measurement (SOCOM II boot, Nov 2026): only ~4% of EE
+   instructions are still interpreted, no kind above ~1% (FPU, LQC2/COP2
+   macro, MULT/HI/LO, MFC0/MTC0 each a fraction of that), while getting
+   into and out of blocks costs about twice the native code itself
+   (blocks are short: they end at the first branch). So **block linking**
+   comes first: blocks jumping straight to their successors, with the
+   cycle budget kept in a state slot and code-page writes invalidating
+   eagerly instead of being checked per block. Then register caching, and
+   the remaining instruction kinds.
    Still to add for the VU: floats and SSE. The interpreters stay as the
    portable fallback and the oracle for differential tests.
 
