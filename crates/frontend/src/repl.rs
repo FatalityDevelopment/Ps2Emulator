@@ -10,6 +10,8 @@
 //! - `tap <button>[,<button>...]` holds controller port 1 buttons for a few
 //!   fields, then runs as many fields with them released;
 //! - `shot <path>` writes the displayed frame as a PPM image;
+//! - `gsdump <path> <fields>` records a GS trace of the next `fields`
+//!   fields (replay it with `ps2 bench-gs <path>`);
 //! - `regs` prints the EE registers and the IOP program counter;
 //! - `dis <address> [count]` disassembles EE code and `mem <address>
 //!   [count]` prints words (main RAM, IOP RAM at `1c000000` and the boot
@@ -136,11 +138,13 @@ fn command(system: &mut System, line: &str) -> Result<Result<(), String>, EeErro
             }
             Err(message) => Err(message),
         },
+        "gsdump" => gs_dump(system, argument),
         "shot" if !argument.is_empty() => {
             crate::save_screenshot(system, std::path::Path::new(argument))
         }
         _ => Err(format!(
-            "unknown command `{line}` (run, tap, shot, regs, dma, dis, mem, io, trace, hot, quit)"
+            "unknown command `{line}` (run, tap, shot, gsdump, regs, dma, dis, mem, io, trace, \
+             hot, quit)"
         )),
     })
 }
@@ -218,4 +222,40 @@ fn print_dma(system: &mut System) {
             register(0x1aa)
         );
     }
+}
+
+/// `gsdump <path> <fields>`: waits (at most a field) for the GS to be
+/// between packets, then records the next `fields` fields of its input.
+fn gs_dump(system: &mut System, argument: &str) -> Result<(), String> {
+    let mut parts = argument.split_whitespace();
+    let (Some(path), Some(fields)) = (parts.next(), parts.next()) else {
+        return Err("usage: gsdump <path> <fields>".into());
+    };
+    let fields = args::number(fields)?;
+    let field = system.timing().field_cycles;
+    let mut waited = 0;
+    let start = loop {
+        if let Some(gs) = system.bus.gs.snapshot() {
+            break gs;
+        }
+        if waited >= field {
+            return Err("the GS stayed busy for a whole field".into());
+        }
+        system.run(1000).map_err(|e| e.to_string())?;
+        waited += 1000;
+    };
+    system.bus.gs.start_recording();
+    let result = system.run(fields * field);
+    let inputs = system.bus.gs.stop_recording();
+    result.map_err(|e| e.to_string())?;
+    let trace = ps2_gs::Trace { start, inputs };
+    let bytes = trace.to_bytes();
+    std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
+    println!(
+        "GS trace {path}: {} fields, {} inputs, {} bytes",
+        trace.fields(),
+        trace.inputs.len(),
+        bytes.len()
+    );
+    Ok(())
 }

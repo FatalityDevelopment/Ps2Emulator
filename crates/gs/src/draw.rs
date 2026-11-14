@@ -140,6 +140,29 @@ struct Context {
 }
 
 impl Context {
+    fn save(&self, w: &mut crate::trace::Writer) {
+        let Self { xyoffset, scissor, frame, tex0, tex1, clamp, test, alpha, zbuf, fba } = *self;
+        for value in [xyoffset, scissor, frame, tex0, tex1, clamp, test, alpha, zbuf] {
+            w.u64(value);
+        }
+        w.bool(fba);
+    }
+
+    fn load(r: &mut crate::trace::Reader) -> Result<Self, String> {
+        Ok(Self {
+            xyoffset: r.u64()?,
+            scissor: r.u64()?,
+            frame: r.u64()?,
+            tex0: r.u64()?,
+            tex1: r.u64()?,
+            clamp: r.u64()?,
+            test: r.u64()?,
+            alpha: r.u64()?,
+            zbuf: r.u64()?,
+            fba: r.bool()?,
+        })
+    }
+
     /// The frame buffer (`FBP` is in 2048-word pages = 32 blocks).
     fn frame_buffer(&self) -> Buffer {
         Buffer {
@@ -203,6 +226,51 @@ pub struct DrawState {
 }
 
 impl DrawState {
+    /// No vertices waiting for the rest of a primitive.
+    pub(crate) fn quiet(&self) -> bool {
+        self.queue.is_empty() && self.fan_origin.is_none()
+    }
+
+    /// Encodes a quiet `DrawState`.
+    pub(crate) fn save(&self, w: &mut crate::trace::Writer) {
+        let values = [self.prim, self.prmode, self.prmodecont, self.rgbaq, self.st, self.uv];
+        for value in values.into_iter().chain([self.texclut, self.texa, self.fogcol]) {
+            w.u64(value);
+        }
+        w.u8(self.fog);
+        w.bool(self.pabe);
+        w.bool(self.colclamp);
+        for context in &self.contexts {
+            context.save(w);
+        }
+        self.clut.save(w);
+        w.u64(self.skipped);
+        w.u64(self.drawn);
+    }
+
+    pub(crate) fn load(r: &mut crate::trace::Reader) -> Result<Self, String> {
+        let mut state = Self {
+            prim: r.u64()?,
+            prmode: r.u64()?,
+            prmodecont: r.u64()?,
+            rgbaq: r.u64()?,
+            st: r.u64()?,
+            uv: r.u64()?,
+            texclut: r.u64()?,
+            texa: r.u64()?,
+            fogcol: r.u64()?,
+            ..Self::default()
+        };
+        state.fog = r.u8()?;
+        state.pabe = r.bool()?;
+        state.colclamp = r.bool()?;
+        state.contexts = [Context::load(r)?, Context::load(r)?];
+        state.clut = crate::texture::Clut::restore(r)?;
+        state.skipped = r.u64()?;
+        state.drawn = r.u64()?;
+        Ok(state)
+    }
+
     /// Handles a general-purpose register write that affects drawing.
     /// Returns `false` for registers this module does not own.
     pub(crate) fn write(&mut self, register: u8, value: u64, memory: &mut LocalMemory) -> bool {
