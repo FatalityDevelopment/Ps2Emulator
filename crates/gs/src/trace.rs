@@ -114,7 +114,7 @@ impl Input {
 }
 
 /// A snapshot and the inputs that followed it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Trace {
     /// The GS when recording started.
     pub start: Gs,
@@ -124,7 +124,7 @@ pub struct Trace {
 
 impl Trace {
     /// Encodes the trace.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&mut self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
         w.0.extend_from_slice(MAGIC);
         self.start.save(&mut w);
@@ -156,8 +156,8 @@ impl Trace {
     }
 
     /// The GS after every input, replayed from the start.
-    pub fn replay(&self) -> Gs {
-        let mut gs = self.start.clone();
+    pub fn replay(&mut self) -> Gs {
+        let mut gs = self.start.copy();
         for &input in &self.inputs {
             input.apply(&mut gs);
         }
@@ -276,10 +276,10 @@ mod tests {
         assert!(inputs.len() > 10, "{inputs:?}");
         assert_eq!(inputs.last(), Some(&Input::VblankStart));
 
-        let trace = Trace { start, inputs };
-        let trace = Trace::from_bytes(&trace.to_bytes()).unwrap();
+        let mut trace = Trace { start, inputs };
+        let mut trace = Trace::from_bytes(&trace.to_bytes()).unwrap();
         assert_eq!(trace.fields(), 1);
-        let replayed = trace.replay();
+        let mut replayed = trace.replay();
         let differ = replayed.memory().words().iter().zip(gs.memory().words());
         assert_eq!(differ.filter(|(a, b)| a != b).count(), 0, "every pixel");
         assert_eq!(replayed.read64(0x70), 0x1234);

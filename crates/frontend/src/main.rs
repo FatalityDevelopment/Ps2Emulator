@@ -106,7 +106,7 @@ fn run(args: &Args) -> Result<(), String> {
         save_if_changed(path, system.bus.cdvd.nvram.data(), "NVRAM")?;
     }
     if let Some(path) = &args.screenshot {
-        save_screenshot(&system, path)?;
+        save_screenshot(&mut system, path)?;
     }
     Ok(())
 }
@@ -132,13 +132,13 @@ fn bench_gs(frames: u64) {
 /// rasterizer must leave as it was.
 fn replay_gs(path: &Path, runs: u64) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let trace =
+    let mut trace =
         ps2_gs::Trace::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let fields = trace.fields().max(1);
     println!("{}: {fields} fields, {} inputs", path.display(), trace.inputs.len());
     for run in 1..=runs {
         let started = Instant::now();
-        let gs = trace.replay();
+        let mut gs = trace.replay();
         let seconds = started.elapsed().as_secs_f64();
         // FNV-1a over local memory.
         let hash = gs.memory().words().iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &word| {
@@ -168,7 +168,7 @@ fn bench_vu(runs: u64) {
 }
 
 /// Writes the displayed frame as a binary PPM (P6) image.
-fn save_screenshot(system: &System, path: &Path) -> Result<(), String> {
+fn save_screenshot(system: &mut System, path: &Path) -> Result<(), String> {
     let Some(frame) = system.bus.gs.frame() else {
         println!("no screenshot: the display is off or uses an unsupported format");
         return Ok(());

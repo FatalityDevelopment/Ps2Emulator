@@ -45,8 +45,10 @@ pub trait Renderer: std::fmt::Debug + Send {
     /// No transfer in progress.
     fn transfers_quiet(&self) -> bool;
 
-    /// Local memory as it is after everything submitted so far.
-    fn memory(&self) -> &LocalMemory;
+    /// Local memory as it is after everything submitted so far. Takes
+    /// `&mut self` because a renderer that keeps memory elsewhere (the
+    /// GPU) brings its CPU copy up to date first.
+    fn memory(&mut self) -> &LocalMemory;
 
     /// Mutable local memory, for the host (loading test images, restoring
     /// traces).
@@ -57,13 +59,7 @@ pub trait Renderer: std::fmt::Debug + Send {
     fn reset(&mut self);
 
     /// Everything the renderer holds, on the CPU (snapshots and copies).
-    fn to_cpu(&self) -> CpuRenderer;
-}
-
-impl Clone for Box<dyn Renderer> {
-    fn clone(&self) -> Self {
-        Box::new(self.to_cpu())
-    }
+    fn to_cpu(&mut self) -> CpuRenderer;
 }
 
 /// The software renderer: local memory, the CLUT and transfers on the
@@ -116,7 +112,7 @@ impl Renderer for CpuRenderer {
         self.transfers.quiet()
     }
 
-    fn memory(&self) -> &LocalMemory {
+    fn memory(&mut self) -> &LocalMemory {
         &self.memory
     }
 
@@ -129,7 +125,7 @@ impl Renderer for CpuRenderer {
         *self = Self { memory, ..Self::default() };
     }
 
-    fn to_cpu(&self) -> CpuRenderer {
+    fn to_cpu(&mut self) -> CpuRenderer {
         self.clone()
     }
 }
