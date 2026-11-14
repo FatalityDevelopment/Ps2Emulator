@@ -13,7 +13,7 @@ in `.claude/skills/performance/SKILL.md`.
 | IOP | Idle-loop skip; ~2% of samples. |
 | VU1 | Decoded blocks (recompiler stages 1–2), not native code. ~33% of gameplay time. |
 | GS (CPU) | Fixed-point arithmetic (bit-reproducible), per-format textured loops, early depth test. ~45% of gameplay time. Gameplay runs at ~10% of console speed. |
-| GS (GPU) | `crates/gpu`: Vulkan through `ash`, WGSL shaders compiled by `naga`. Local memory on the GPU; pixel writes/reads in all 13 formats and local copies, matching the CPU word for word. `GpuRenderer` (branch `gpu-draw`) implements the public `Renderer`: eligible host→local uploads run on the GPU, everything else on the CPU renderer behind whole-memory pull/push syncs; `bench-gs <trace> --renderer gpu` prints the CPU's hash (`41bc3bc08cb3f294`) but is ~6× slower (the syncs). No drawing on the GPU yet. |
+| GS (GPU) | `crates/gpu`: Vulkan through `ash`, WGSL shaders compiled by `naga`. Local memory on the GPU; pixel writes/reads in all 13 formats and local copies, matching the CPU word for word. `GpuRenderer` (branch `gpu-draw`) implements the public `Renderer`: eligible host→local uploads run on the GPU, everything else on the CPU renderer behind whole-memory pull/push syncs; `bench-gs <trace> --renderer gpu` prints the CPU's hash (`41bc3bc08cb3f294`) but is ~1.7× slower (the whole-memory syncs around CPU-drawn textured primitives). Untextured triangles and sprites with the whole pixel pipeline (`draw.wgsl`, from `Draw::setup`) are drawn on the GPU, bit-identical to the CPU on random scenes; textures, points and lines still go to the CPU. |
 | Tools | `gsdump` (REPL) + `ps2 bench-gs <trace>`: replay real GS frames, hash of local memory. |
 
 Open PRs/branches at handoff: `gpu-transfers` (this work, see below)
@@ -43,12 +43,17 @@ Per `gpu-renderer.md`:
    per-page tracking instead of whole-memory syncs.
 3. `--renderer cpu|gpu` — done for `bench-gs <trace>`; `bios`/`elf` still
    to do (needs the GS running while the CPU emulates, item 5).
-4. Rasterization in compute: untextured triangles/sprites first (tile
-   binning, 32×32 tiles, one workgroup per tile, primitives in order),
-   using exactly the CPU's `Plane` arithmetic (`i64`, wrapping) and
-   `Edge` coverage. Then textures (`T8`+CLUT, `CT32`, `CT16` first —
-   79/10/11% of SOCOM's textured pixels), then the pixel pipeline
-   (alpha test, blending, fog, FBA, all formats), render to texture.
+4. Rasterization in compute — untextured triangles/sprites and the full
+   pixel pipeline done (`crates/gpu/shaders/draw.wgsl`: one invocation per
+   pixel walking the batch's primitives in order, 8×8 workgroups; no tile
+   binning yet, so cost is pixels × primitives per batch — bin primitives
+   into tiles when measuring says so). Still to do: points and lines
+   (the CPU's `i128` line interpolation), then textures (`T8`+CLUT, `CT32`,
+   `CT16` first — 79/10/11% of SOCOM's textured pixels; the sampler is
+   in `crates/gs/src/texture.rs`, `Draw::setup` has to export the texture
+   state and CLUT), render to texture across batches.
+   WGSL traps found: `i64(u32)` sign-extends on the Intel UHD 630, so
+   64-bit values are assembled from 16-bit halves.
 5. Run the GS on the GPU while the CPU emulates the next field.
 
 ### 3. VU1 native code — large, second biggest cost

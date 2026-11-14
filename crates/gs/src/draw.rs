@@ -664,6 +664,205 @@ impl Draw {
     }
 }
 
+/// An attribute plane (see [`Plane`]) for renderers that evaluate pixels
+/// themselves: at pixel (`x`, `y`) of a primitive whose reference pixel is
+/// (`left`, `top`) of [`Primitive::bounds`], the value in 16-bit fixed point
+/// is `origin + dx·(x − left) + dy·(y − top)` in wrapping `i64` arithmetic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaneSetup {
+    /// Value at the reference pixel.
+    pub origin: i64,
+    /// Change per pixel to the right.
+    pub dx: i64,
+    /// Change per pixel down.
+    pub dy: i64,
+}
+
+impl From<Plane> for PlaneSetup {
+    fn from(plane: Plane) -> Self {
+        Self { origin: plane.origin, dx: plane.dx, dy: plane.dy }
+    }
+}
+
+/// A triangle edge in the form the pixel test needs: the edge value
+/// `w = start + step_x·(x − left) + step_y·(y − top)` is positive inside;
+/// zero counts as inside only when `top_left`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EdgeSetup {
+    /// Edge value at the reference pixel.
+    pub start: i64,
+    /// Change per pixel to the right.
+    pub step_x: i64,
+    /// Change per pixel down.
+    pub step_y: i64,
+    /// Pixels exactly on the edge are inside.
+    pub top_left: bool,
+}
+
+/// The tests and blending a pixel goes through, decoded from the registers
+/// (see [`Primitive`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PixelOps {
+    /// The frame buffer.
+    pub frame: Buffer,
+    /// The depth buffer (only used with `depth`).
+    pub depth_buffer: Buffer,
+    /// `FBMSK`: frame bits left unchanged.
+    pub frame_mask: u32,
+    /// The alpha test, when `TEST.ATE` is set: (`ATST`, `AREF`, `AFAIL`).
+    pub alpha_test: Option<(u8, u8, u8)>,
+    /// `DATE`: the stored alpha bit pixels must match (`DATM`).
+    pub destination_alpha: Option<bool>,
+    /// The depth test, when `TEST.ZTE` is set: (largest depth, `ZTST`,
+    /// writes enabled).
+    pub depth: Option<(u32, u8, bool)>,
+    /// `ALPHA`.
+    pub alpha: u64,
+    /// `FBA`.
+    pub fba: bool,
+    /// `FOGCOL` when fogging.
+    pub fogcol: Option<u64>,
+    /// Alpha blending (`ABE`).
+    pub blend: bool,
+    /// `PABE`.
+    pub pabe: bool,
+    /// `COLCLAMP`.
+    pub colclamp: bool,
+}
+
+/// An untextured triangle or sprite set up so that every pixel can be
+/// evaluated on its own: coverage from [`Primitive::edges`] (or the bounds
+/// alone for a sprite), attributes from planes — the same integer
+/// arithmetic as the CPU rasterizer, so any renderer following it writes
+/// the same pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct Primitive {
+    /// Pixels to visit, inclusive and inside the scissor: left, top, right,
+    /// bottom.
+    pub bounds: [i32; 4],
+    /// The three edges of a triangle; `None` for a sprite, which covers its
+    /// whole bounds.
+    pub edges: Option<[EdgeSetup; 3]>,
+    /// R, G, B, A, Z and fog coefficient.
+    pub planes: [PlaneSetup; 6],
+    /// What happens to each pixel.
+    pub ops: PixelOps,
+}
+
+/// What [`Draw::setup`] makes of a primitive.
+#[derive(Debug, Clone)]
+pub enum Setup {
+    /// It draws no pixels.
+    Nothing,
+    /// It needs something not set up for per-pixel evaluation yet
+    /// (textures, points, lines) or not emulated at all (the frame format).
+    Unsupported,
+    /// Pixels to evaluate.
+    Primitive(Box<Primitive>),
+}
+
+impl Draw {
+    /// Sets the primitive up for per-pixel evaluation, doing the work the
+    /// CPU rasterizer does once per primitive: the edge and attribute
+    /// planes with exact division, the scissor clipping and the decoded
+    /// pixel operations.
+    pub fn setup(&self) -> Setup {
+        let Draw { kind, vertices, count, context, attributes, .. } = *self;
+        if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S)
+            || attributes & attr::TME != 0
+            || !matches!(
+                kind,
+                prim::SPRITE | prim::TRIANGLE | prim::TRIANGLE_STRIP | prim::TRIANGLE_FAN
+            )
+        {
+            return Setup::Unsupported;
+        }
+        let vertices = &vertices[..count];
+        let settings = Settings {
+            fst: attributes & attr::FST != 0,
+            fogcol: (attributes & attr::FGE != 0).then_some(self.fogcol),
+            blend: attributes & attr::ABE != 0,
+            pabe: self.pabe,
+            colclamp: self.colclamp,
+        };
+        let ops = Ops::new(context, settings);
+        let (sx0, sx1, sy0, sy1) = context.scissor();
+        let pixel_ops = PixelOps {
+            frame: ops.frame,
+            depth_buffer: ops.depth_buffer,
+            frame_mask: ops.frame_mask,
+            alpha_test: ops.alpha_test.map(|test| {
+                let fail = match test.fail {
+                    AlphaFail::Keep => 0,
+                    AlphaFail::FrameOnly => 1,
+                    AlphaFail::DepthOnly => 2,
+                    AlphaFail::RgbOnly => 3,
+                };
+                (test.method as u8, test.reference, fail)
+            }),
+            destination_alpha: ops.destination_alpha,
+            depth: ops.depth.map(|depth| (depth.max as u32, depth.method as u8, depth.write)),
+            alpha: ops.alpha,
+            fba: ops.fba,
+            fogcol: ops.fogcol,
+            blend: ops.blend,
+            pabe: ops.pabe,
+            colclamp: ops.colclamp,
+        };
+        if kind == prim::SPRITE {
+            let (a, b) = (vertices[0], vertices[1]);
+            let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+            let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+            let (left, right) = (ceil(x0).max(sx0), ceil(x1).min(sx1 + 1) - 1);
+            let (top, bottom) = (ceil(y0).max(sy0), ceil(y1).min(sy1 + 1) - 1);
+            if left > right || top > bottom {
+                return Setup::Nothing;
+            }
+            // The second vertex's colour, depth and fog, everywhere.
+            let fixed = b.fixed(Coordinates::Uv);
+            let planes = std::array::from_fn(|k| PlaneSetup { origin: fixed[k], dx: 0, dy: 0 });
+            return Setup::Primitive(Box::new(Primitive {
+                bounds: [left, top, right, bottom],
+                edges: None,
+                planes,
+                ops: pixel_ops,
+            }));
+        }
+        // Flat shading takes the colour of the last vertex.
+        let last = vertices[vertices.len() - 1];
+        let flat = |v: Vertex| {
+            if attributes & attr::IIP != 0 { v } else { v.with_colour_of(&last) }
+        };
+        let (a, b, c) = (flat(vertices[0]), flat(vertices[1]), flat(vertices[2]));
+        let area = edge(a, b, c.x, c.y);
+        if area == 0 {
+            return Setup::Nothing;
+        }
+        // Counter-clockwise, as `Target::triangle` does.
+        let (b, c, area) = if area < 0 { (c, b, -area) } else { (b, c, area) };
+        let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+        let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+        let (left, right) = (ceil(x0).max(sx0), (ceil(x1) - 1).min(sx1));
+        let (top, bottom) = (ceil(y0).max(sy0), (ceil(y1) - 1).min(sy1));
+        if left > right || top > bottom {
+            return Setup::Nothing;
+        }
+        let edges = [Edge::new(b, c), Edge::new(c, a), Edge::new(a, b)].map(|e| EdgeSetup {
+            start: e.at(left * 16, top * 16),
+            step_x: e.step_x,
+            step_y: e.step_y,
+            top_left: e.top_left,
+        });
+        let all = planes(a, b, c, area, left, top, Coordinates::Uv);
+        Setup::Primitive(Box::new(Primitive {
+            bounds: [left, top, right, bottom],
+            edges: Some(edges),
+            planes: std::array::from_fn(|k| all[k].into()),
+            ops: pixel_ops,
+        }))
+    }
+}
+
 /// Draws `draw` into `renderer`'s local memory. Returns `false` if the
 /// primitive needs something not emulated yet.
 pub(crate) fn rasterize(renderer: &mut CpuRenderer, draw: &Draw) -> bool {

@@ -14,6 +14,7 @@
 //! addressing is built from — so both agree word for word. Drawing comes
 //! in later milestones.
 
+mod draw;
 mod renderer;
 mod vk;
 
@@ -67,6 +68,9 @@ pub struct Gpu {
     table_starts: [u32; Table::ALL.len()],
     write_pixels: Pipeline,
     read_pixels: Pipeline,
+    draw: Pipeline,
+    /// Primitive records for the draw shader (as big as memory).
+    primitives: vk::Buffer,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -101,6 +105,8 @@ impl Gpu {
             3,
             PIXELS_BYTES,
         )?;
+        let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 3, 16)?;
+        let primitives = vulkan.buffer(bytes, Memory::Device)?;
         let table_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
         staging.write(0, &table_bytes);
         let size = tables.size();
@@ -128,6 +134,8 @@ impl Gpu {
             table_starts,
             write_pixels,
             read_pixels,
+            draw,
+            primitives,
         })
     }
 

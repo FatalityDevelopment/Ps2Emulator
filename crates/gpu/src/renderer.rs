@@ -25,7 +25,7 @@
 //! has no way to report it and there is nothing to continue with.
 
 use ps2_gs::{
-    draw::Draw,
+    draw::{Draw, Primitive, Setup},
     memory::{Buffer, Layout, psm},
     renderer::{CpuRenderer, Renderer},
     texture::Tex0,
@@ -65,6 +65,11 @@ pub struct GpuRenderer {
     cpu_ahead: bool,
     registers: TransferRegisters,
     upload: Option<Upload>,
+    /// Primitives queued for the GPU, drawn in order before anything else
+    /// touches local memory.
+    pending: Vec<Primitive>,
+    /// Primitives drawn on the GPU.
+    gpu_draws: u64,
     /// Uploads that ran on the GPU (for tests and statistics).
     gpu_uploads: u64,
 }
@@ -82,6 +87,8 @@ impl GpuRenderer {
             cpu_ahead: false,
             registers: TransferRegisters::default(),
             upload: None,
+            pending: Vec::new(),
+            gpu_draws: 0,
             gpu_uploads: 0,
         })
     }
@@ -94,6 +101,23 @@ impl GpuRenderer {
     /// Host→local transfers done on the GPU so far.
     pub fn gpu_uploads(&self) -> u64 {
         self.gpu_uploads
+    }
+
+    /// Primitives drawn on the GPU so far.
+    pub fn gpu_draws(&self) -> u64 {
+        self.gpu_draws
+    }
+
+    /// Draws the queued primitives.
+    fn flush_draws(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.push();
+        self.gpu.draw(&self.pending).expect("GPU draw");
+        self.gpu_draws += self.pending.len() as u64;
+        self.pending.clear();
+        self.gpu_ahead = true;
     }
 
     /// Brings the CPU copy up to date.
@@ -115,6 +139,7 @@ impl GpuRenderer {
 
     /// Prepares for the CPU renderer to read local memory.
     fn cpu_read(&mut self) {
+        self.flush_draws();
         self.cut_upload();
         self.pull();
     }
@@ -187,6 +212,7 @@ impl GpuRenderer {
 
     /// Writes a complete upload to the GPU.
     fn finish_upload(&mut self, upload: Upload) {
+        self.flush_draws();
         self.push();
         let count = upload.rect.pixels() as u32;
         self.gpu
@@ -201,6 +227,7 @@ impl GpuRenderer {
     /// rest, exactly as if it had done the transfer all along.
     fn cut_upload(&mut self) {
         let Some(upload) = self.upload.take() else { return };
+        self.flush_draws();
         self.pull();
         self.cpu_ahead = true;
         let latest = self.registers;
@@ -220,6 +247,17 @@ impl GpuRenderer {
 
 impl Renderer for GpuRenderer {
     fn draw(&mut self, draw: &Draw) -> bool {
+        match draw.setup() {
+            Setup::Nothing => return true,
+            Setup::Primitive(primitive) => {
+                // The draw follows the upload in time: whatever has
+                // arrived of it has to be in memory first.
+                self.cut_upload();
+                self.pending.push(*primitive);
+                return true;
+            }
+            Setup::Unsupported => {}
+        }
         self.cpu_read();
         let drawn = self.cpu.draw(draw);
         self.cpu_ahead |= drawn;
@@ -243,6 +281,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn start_transfer(&mut self, direction: u64) {
+        self.flush_draws();
         self.cut_upload();
         if direction & 3 == 0
             && let Some(upload) = Self::gpu_upload(self.registers)
@@ -298,6 +337,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn reset(&mut self) {
+        self.flush_draws();
         self.cut_upload();
         self.cpu.reset();
         self.registers = TransferRegisters::default();
@@ -429,5 +469,121 @@ mod tests {
         assert!(renderer.transfers_quiet(), "done");
         assert_eq!(renderer.gpu_uploads(), 1);
         assert!(renderer.memory().words().iter().any(|&word| word != 0));
+    }
+
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Random registers and primitives: untextured triangles, strips,
+    /// fans and sprites through every pixel operation, into every frame
+    /// and depth format.
+    fn scene(gs: &mut Gs, seed: u64) {
+        let mut rng = Rng(seed);
+        let words: Vec<u32> = (0..ps2_gs::memory::WORDS).map(|_| rng.next() as u32).collect();
+        gs.memory_mut().load_words(&words);
+        let frame_psm = [psm::CT32, psm::CT24, psm::CT16, psm::CT16S][rng.below(4) as usize];
+        let depth_psm = [0, 1, 2, 0xa][rng.below(4) as usize];
+        let mask = if rng.below(3) == 0 { rng.next() & 0xffff_ffff } else { 0 };
+        gs.write_register(reg::FRAME_1, (u64::from(frame_psm) << 24) | (4 << 16) | (mask << 32));
+        gs.write_register(reg::ZBUF_1, 64 | (depth_psm << 24) | (rng.below(4) / 3) << 32);
+        gs.write_register(reg::SCISSOR_1, 3 | (250 << 16) | (5 << 32) | (240 << 48));
+        let ate = rng.below(2);
+        let test = ate
+            | (rng.below(8) << 1)
+            | (rng.below(256) << 4)
+            | (rng.below(4) << 12)
+            | (rng.below(3) / 2) << 14
+            | (rng.below(2) << 15)
+            | (u64::from(rng.below(5) != 0) << 16)
+            | (rng.below(4) << 17);
+        gs.write_register(reg::TEST_1, test);
+        gs.write_register(reg::ALPHA_1, rng.below(256) | (rng.below(256) << 32));
+        gs.write_register(reg::COLCLAMP, rng.below(2));
+        gs.write_register(reg::PABE, rng.below(2));
+        gs.write_register(reg::FBA_1, rng.below(2));
+        gs.write_register(reg::FOGCOL, rng.next() & 0xff_ffff);
+        gs.write_register(reg::PRMODECONT, 1);
+        for _ in 0..40 {
+            let kind = [3, 3, 3, 4, 5, 6][rng.below(6) as usize];
+            let attributes = rng.below(2) << 3 | rng.below(2) << 5 | rng.below(2) << 6;
+            gs.write_register(reg::PRIM, kind | attributes);
+            let vertices = if kind == 6 { 2 } else { 3 + rng.below(3) };
+            for _ in 0..vertices {
+                let channel = |rng: &mut Rng| if rng.below(4) == 0 { 0xff } else { rng.below(256) };
+                let rgba = channel(&mut rng)
+                    | channel(&mut rng) << 8
+                    | channel(&mut rng) << 16
+                    | rng.below(256) << 24;
+                gs.write_register(reg::RGBAQ, rgba);
+                let x = rng.below(300 * 16);
+                let y = rng.below(280 * 16);
+                let z = rng.below(1 << 24);
+                gs.write_register(reg::XYZF2, x | y << 16 | z << 32 | rng.below(256) << 56);
+            }
+        }
+    }
+
+    #[test]
+    fn untextured_primitives_match_the_cpu() {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        for seed in 1..=40u64 {
+            scene(&mut cpu, seed * 0x9e37_79b9);
+            scene(&mut gpu, seed * 0x9e37_79b9);
+            let (a, b) = (cpu.memory().words(), gpu.memory().words());
+            let differing = a.iter().zip(b).filter(|(a, b)| a != b).count();
+            assert_eq!(differing, 0, "scene {seed}");
+        }
+    }
+
+    #[test]
+    fn colour_planes_clamp_whatever_their_low_word() {
+        use ps2_gs::draw::{PixelOps, PlaneSetup};
+        let Ok(mut gpu) = crate::Gpu::new() else { return };
+        let plane = |origin: i64| PlaneSetup { origin, dx: 0, dy: 0 };
+        let primitive = Primitive {
+            bounds: [0, 0, 0, 0],
+            edges: None,
+            planes: [
+                plane((1 << 31) + (100 << 16)),
+                plane(-(1 << 40)),
+                plane(7 << 16),
+                plane(200 << 16),
+                plane(0),
+                plane(0),
+            ],
+            ops: PixelOps {
+                frame: Buffer { base: 0, width: 1, psm: psm::CT32 },
+                depth_buffer: Buffer { base: 0, width: 1, psm: psm::Z32 },
+                frame_mask: 0,
+                alpha_test: None,
+                destination_alpha: None,
+                depth: None,
+                alpha: 0,
+                fba: false,
+                fogcol: None,
+                blend: false,
+                pabe: false,
+                colclamp: false,
+            },
+        };
+        // Bit 31 of a plane's low word set (a sign-extension trap), a
+        // huge negative value, an exact one and an alpha.
+        gpu.draw(&[primitive]).unwrap();
+        let words = gpu.read_memory().unwrap();
+        assert_eq!(words[0], 0xc8_07_00_ff);
     }
 }
