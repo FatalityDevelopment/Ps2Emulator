@@ -1,7 +1,7 @@
 //! EE register state, execution loop and exception entry.
 
 use crate::{
-    Bus, Cop0, EeError, Exception, Fpu, Instruction,
+    Bus, Cop0, EeError, Exception, Fpu, FpuMut, Instruction,
     cop0::{cause, reg, status},
 };
 
@@ -11,9 +11,17 @@ pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
 /// Slots of [`Ee::state`] holding the GPRs: GPR `n` is the doubleword pair
 /// (low, high) at slots `2n` and `2n + 1`.
 pub(crate) const GPR_SLOTS: usize = 64;
-/// Slots of [`Ee::state`] in all: the GPRs, then what compiled code keeps
-/// (see `recompiler`).
-pub(crate) const STATE_SLOTS: usize = GPR_SLOTS + crate::recompiler::EXTRA_SLOTS;
+/// Slots of [`Ee::state`] holding `LO` (low doubleword, then `LO1`).
+pub(crate) const LO_SLOT: usize = GPR_SLOTS;
+/// Slots of [`Ee::state`] holding `HI` (low doubleword, then `HI1`).
+pub(crate) const HI_SLOT: usize = LO_SLOT + 2;
+/// First slot of [`Ee::state`] holding the FPU (see [`crate::fpu::FPU_SLOTS`]).
+pub(crate) const FPU_SLOT: usize = HI_SLOT + 2;
+/// Slots of [`Ee::state`] holding architectural registers.
+pub(crate) const ARCH_SLOTS: usize = FPU_SLOT + crate::fpu::FPU_SLOTS;
+/// Slots of [`Ee::state`] in all: the registers, then what compiled code
+/// keeps (see `recompiler`).
+pub(crate) const STATE_SLOTS: usize = ARCH_SLOTS + crate::recompiler::EXTRA_SLOTS;
 
 /// Reset vector (BIOS entry point).
 const RESET_VECTOR: u32 = 0xbfc0_0000;
@@ -31,11 +39,10 @@ const INTERRUPT_VECTOR_OFFSET: u32 = 0x200;
 /// naturally yields one delay slot.
 #[derive(Clone)]
 pub struct Ee {
-    /// The GPRs (see [`GPR_SLOTS`]), followed by state of compiled code,
-    /// as 64-bit slots that compiled blocks address directly.
+    /// The GPRs (see [`GPR_SLOTS`]), `LO`, `HI` and the FPU, followed by
+    /// state of compiled code, as 64-bit slots that compiled blocks address
+    /// directly.
     pub(crate) state: [u64; STATE_SLOTS],
-    pub(crate) hi: u128,
-    pub(crate) lo: u128,
     /// Funnel shift amount in bytes (0..=15), used by `QFSRV`.
     pub(crate) sa: u32,
     pub(crate) pc: u32,
@@ -47,7 +54,6 @@ pub struct Ee {
     /// Set by a taken branch; the next instruction is its delay slot.
     pub(crate) branch_pending: bool,
     pub(crate) cop0: Cop0,
-    pub(crate) fpu: Fpu,
     pub(crate) scratchpad: Box<[u8; SCRATCHPAD_SIZE]>,
     /// CPCOND0 input line, tested by `BC0T`/`BC0F` (driven by the DMAC).
     pub(crate) cpcond0: bool,
@@ -62,10 +68,10 @@ impl Default for Ee {
 impl Ee {
     /// Creates a core in its power-on state.
     pub fn new() -> Self {
+        let mut state = [0; STATE_SLOTS];
+        state[FPU_SLOT + crate::fpu::FCR31] = u64::from(crate::fpu::FCR31_RESET_VALUE);
         Self {
-            state: [0; STATE_SLOTS],
-            hi: 0,
-            lo: 0,
+            state,
             sa: 0,
             pc: RESET_VECTOR,
             next_pc: RESET_VECTOR.wrapping_add(4),
@@ -73,7 +79,6 @@ impl Ee {
             in_delay_slot: false,
             branch_pending: false,
             cop0: Cop0::default(),
-            fpu: Fpu::default(),
             scratchpad: Box::new([0; SCRATCHPAD_SIZE]),
             cpcond0: false,
         }
@@ -157,12 +162,32 @@ impl Ee {
 
     /// The 128-bit `HI` register (`HI1` is the upper doubleword).
     pub fn hi(&self) -> u128 {
-        self.hi
+        self.pair(HI_SLOT)
     }
 
     /// The 128-bit `LO` register (`LO1` is the upper doubleword).
     pub fn lo(&self) -> u128 {
-        self.lo
+        self.pair(LO_SLOT)
+    }
+
+    pub(crate) fn set_hi(&mut self, value: u128) {
+        self.set_pair(HI_SLOT, value);
+    }
+
+    pub(crate) fn set_lo(&mut self, value: u128) {
+        self.set_pair(LO_SLOT, value);
+    }
+
+    /// The 128-bit value in slots `slot` (low) and `slot + 1` (high).
+    #[inline]
+    fn pair(&self, slot: usize) -> u128 {
+        (u128::from(self.state[slot + 1]) << 64) | u128::from(self.state[slot])
+    }
+
+    #[inline]
+    fn set_pair(&mut self, slot: usize, value: u128) {
+        self.state[slot] = value as u64;
+        self.state[slot + 1] = (value >> 64) as u64;
     }
 
     /// The `SA` shift amount register, in bytes.
@@ -181,13 +206,17 @@ impl Ee {
     }
 
     /// Floating point unit.
-    pub fn fpu(&self) -> &Fpu {
-        &self.fpu
+    #[inline]
+    pub fn fpu(&self) -> Fpu<'_> {
+        let slots = &self.state[FPU_SLOT..ARCH_SLOTS];
+        Fpu::new(slots.try_into().expect("the FPU's slots"))
     }
 
     /// Mutable access to the FPU, for the host and debuggers.
-    pub fn fpu_mut(&mut self) -> &mut Fpu {
-        &mut self.fpu
+    #[inline]
+    pub fn fpu_mut(&mut self) -> FpuMut<'_> {
+        let slots = &mut self.state[FPU_SLOT..ARCH_SLOTS];
+        FpuMut::new(slots.try_into().expect("the FPU's slots"))
     }
 
     /// Scratchpad RAM contents.
@@ -354,11 +383,11 @@ impl std::fmt::Debug for Ee {
             .field("pc", &format_args!("{:#010x}", self.pc))
             .field("next_pc", &format_args!("{:#010x}", self.next_pc))
             .field("gpr", &std::array::from_fn::<u128, 32, _>(|n| self.gpr128(n)))
-            .field("hi", &self.hi)
-            .field("lo", &self.lo)
+            .field("hi", &self.hi())
+            .field("lo", &self.lo())
             .field("sa", &self.sa)
             .field("cop0", &self.cop0)
-            .field("fpu", &self.fpu)
+            .field("fpu", &self.fpu())
             .field("cycles", &self.cop0.cycle)
             .finish_non_exhaustive()
     }

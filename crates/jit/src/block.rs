@@ -100,6 +100,8 @@ pub enum Op {
     Add(Temp, Temp),
     /// `destination -= source`.
     Sub(Temp, Temp),
+    /// `destination *= source` (the low 64 bits of the product).
+    Mul(Temp, Temp),
     /// `destination &= source`.
     And(Temp, Temp),
     /// `destination |= source`.
@@ -571,6 +573,9 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
             Op::Sub(destination, source) => {
                 assembler.alu(Alu::Sub, register(destination)?, register(source)?);
             }
+            Op::Mul(destination, source) => {
+                assembler.imul(register(destination)?, register(source)?);
+            }
             Op::And(destination, source) => {
                 assembler.alu(Alu::And, register(destination)?, register(source)?);
             }
@@ -740,9 +745,10 @@ mod tests {
         fn every_operation_matches_rust_arithmetic() {
             let (x, y) = (0xfedc_ba98_7654_3210u64, 0x0123_4567_89ab_cdefu64);
             type Binary = fn(Temp, Temp) -> Op;
-            let binary: [(Binary, u64); 7] = [
+            let binary: [(Binary, u64); 8] = [
                 (Op::Add, x.wrapping_add(y)),
                 (Op::Sub, x.wrapping_sub(y)),
+                (Op::Mul, x.wrapping_mul(y)),
                 (Op::And, x & y),
                 (Op::Or, x | y),
                 (Op::Xor, x ^ y),
