@@ -327,8 +327,10 @@ impl Gpu {
             });
         }
         // At most the submission's dispatch limit at a time.
+        // The shaders run while the CPU goes on; the next use of the GPU
+        // waits for them.
         for chunk in steps.chunks(32) {
-            self.vulkan.submit(chunk)?;
+            self.vulkan.submit_async(chunk)?;
         }
         Ok(())
     }
