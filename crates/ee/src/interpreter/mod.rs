@@ -103,10 +103,10 @@ impl Ee {
             0x0d => self.raise(Exception::Breakpoint),
             // SYNC: memory ordering is always strict here.
             0x0f => {}
-            0x10 => self.set_gpr64(rd, self.hi as u64),
-            0x11 => self.hi = with_low64(self.hi, s),
-            0x12 => self.set_gpr64(rd, self.lo as u64),
-            0x13 => self.lo = with_low64(self.lo, s),
+            0x10 => self.set_gpr64(rd, self.hi() as u64),
+            0x11 => self.set_hi(with_low64(self.hi(), s)),
+            0x12 => self.set_gpr64(rd, self.lo() as u64),
+            0x13 => self.set_lo(with_low64(self.lo(), s)),
             0x14 => self.set_gpr64(rd, t << (s & 0x3f)),
             0x16 => self.set_gpr64(rd, t >> (s & 0x3f)),
             0x17 => self.set_gpr64(rd, ((t as i64) >> (s & 0x3f)) as u64),
