@@ -9,6 +9,66 @@
 
 use crate::memory::{Buffer, LocalMemory, Texels, Words, psm};
 
+/// How a texture's texels are read and become colours. The common formats
+/// have their own implementation, so that the pixel loops compiled for
+/// them decide nothing per texel; [`AnyFormat`] handles every format.
+pub(crate) trait Fetch {
+    /// The colour of the texel at wrapped coordinates (`u`, `v`).
+    fn fetch(texture: &Texture, u: u32, v: u32) -> u32;
+}
+
+/// Every format, decided per texel from the [`Sampler`].
+pub(crate) struct AnyFormat;
+
+/// `T8` through the expanded palette.
+pub(crate) struct Indexed8;
+
+/// `CT32`: the stored word is the colour.
+pub(crate) struct Rgba32;
+
+/// `CT16`, alpha from `TEXA`.
+pub(crate) struct Rgba16;
+
+impl Fetch for AnyFormat {
+    #[inline(always)]
+    fn fetch(texture: &Texture, u: u32, v: u32) -> u32 {
+        texture.fetch(u, v)
+    }
+}
+
+impl Fetch for Indexed8 {
+    #[inline(always)]
+    fn fetch(texture: &Texture, u: u32, v: u32) -> u32 {
+        let index = Texels::Byte.read(texture.words, texture.sampler.buffer, u, v);
+        texture.clut.palette[(index & 0xff) as usize]
+    }
+}
+
+impl Fetch for Rgba32 {
+    #[inline(always)]
+    fn fetch(texture: &Texture, u: u32, v: u32) -> u32 {
+        let layout = Texels::Word { shift: 0, mask: u32::MAX };
+        layout.read(texture.words, texture.sampler.buffer, u, v)
+    }
+}
+
+impl Fetch for Rgba16 {
+    #[inline(always)]
+    fn fetch(texture: &Texture, u: u32, v: u32) -> u32 {
+        let raw = Texels::CT16.read(texture.words, texture.sampler.buffer, u, v);
+        expand(raw, psm::CT16, texture.sampler.texa)
+    }
+}
+
+/// Which [`Fetch`] implementation a [`Sampler`] can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    Any,
+    Indexed8,
+    Rgba32,
+    Rgba16,
+}
+
 /// A decoded `TEX0` register.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Tex0(pub(crate) u64);
@@ -272,6 +332,17 @@ enum Source {
 }
 
 impl Sampler {
+    /// The most specialised [`Fetch`] that reads this texture exactly as
+    /// [`Texture::fetch`] does.
+    pub(crate) fn format(&self) -> Format {
+        match (self.buffer.psm, self.source) {
+            (psm::T8, Source::Indexed) => Format::Indexed8,
+            (psm::CT32, Source::Rgba) => Format::Rgba32,
+            (psm::CT16, Source::Expand(psm::CT16)) => Format::Rgba16,
+            _ => Format::Any,
+        }
+    }
+
     pub(crate) fn new(state: TextureState) -> Self {
         let TextureState { tex0, tex1, clamp, texa } = state;
         let (width, height) = tex0.size();
@@ -358,14 +429,14 @@ pub(crate) struct Texture<'a> {
 impl Texture<'_> {
     /// Samples at texel coordinates (`u`, `v`), `q` being the perspective
     /// divisor used for the LOD (1 for `UV` coordinates), and applies the
-    /// texture function to the vertex colour.
+    /// texture function to the vertex colour. `K` reads the texels.
     #[inline(always)]
-    pub(crate) fn shade(&self, u: f64, v: f64, q: f64, vertex: u32) -> u32 {
+    pub(crate) fn shade<K: Fetch>(&self, u: f64, v: f64, q: f64, vertex: u32) -> u32 {
         let linear = self.sampler.linear(q);
         let texel = if linear {
-            self.bilinear(self.tap(0, u, true), self.tap(1, v, true))
+            self.bilinear_as::<K>(self.tap(0, u, true), self.tap(1, v, true))
         } else {
-            self.fetch(self.tap(0, u, false).first, self.tap(1, v, false).first)
+            K::fetch(self, self.tap(0, u, false).first, self.tap(1, v, false).first)
         };
         self.apply(texel, vertex)
     }
@@ -396,8 +467,15 @@ impl Texture<'_> {
     /// Bilinear blend of the four texels around a sample.
     #[inline(always)]
     pub(crate) fn bilinear(&self, u: Tap, v: Tap) -> u32 {
-        let top = mix(self.fetch(u.first, v.first), self.fetch(u.second, v.first), u.weight);
-        let bottom = mix(self.fetch(u.first, v.second), self.fetch(u.second, v.second), u.weight);
+        self.bilinear_as::<AnyFormat>(u, v)
+    }
+
+    /// [`Texture::bilinear`] for a texture `K` reads.
+    #[inline(always)]
+    fn bilinear_as<K: Fetch>(&self, u: Tap, v: Tap) -> u32 {
+        let fetch = |u, v| K::fetch(self, u, v);
+        let top = mix(fetch(u.first, v.first), fetch(u.second, v.first), u.weight);
+        let bottom = mix(fetch(u.first, v.second), fetch(u.second, v.second), u.weight);
         mix(top, bottom, v.weight)
     }
 
@@ -628,13 +706,17 @@ mod tests {
         let texture =
             Texture { words: memory.as_words(), clut: &clut, sampler: &Sampler::new(state) };
         let white = 0x8080_8080;
-        assert_eq!(texture.shade(1.5, 0.5, 1.0, white), 0xff00_00ff, "nearest");
-        assert_eq!(texture.shade(3.5, 0.5, 1.0, white) & 0xff, 0xff, "repeat across 2 texels");
+        assert_eq!(texture.shade::<AnyFormat>(1.5, 0.5, 1.0, white), 0xff00_00ff, "nearest");
+        assert_eq!(
+            texture.shade::<AnyFormat>(3.5, 0.5, 1.0, white) & 0xff,
+            0xff,
+            "repeat across 2 texels"
+        );
 
         let linear = TextureState { tex1: 1 << 5, ..state };
         let texture =
             Texture { words: memory.as_words(), clut: &clut, sampler: &Sampler::new(linear) };
-        let red = texture.shade(1.0, 0.5, 1.0, white) & 0xff;
+        let red = texture.shade::<AnyFormat>(1.0, 0.5, 1.0, white) & 0xff;
         assert!((0x7e..=0x80).contains(&red), "halfway between texels: {red:#x}");
 
         let mut memory = LocalMemory::default();
@@ -647,6 +729,6 @@ mod tests {
         let state = TextureState { tex0: indexed, ..TextureState::default() };
         let texture =
             Texture { words: memory.as_words(), clut: &clut, sampler: &Sampler::new(state) };
-        assert_eq!(texture.shade(0.0, 0.0, 1.0, white), 0x8012_3456);
+        assert_eq!(texture.shade::<AnyFormat>(0.0, 0.0, 1.0, white), 0x8012_3456);
     }
 }

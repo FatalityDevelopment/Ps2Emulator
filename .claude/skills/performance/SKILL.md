@@ -161,7 +161,35 @@ Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 In SOCOM II's first mission (Nov 2026, timers around each component)
 host time splits roughly VU1 microprograms 30–50%, GS rasterizer
 30–50%, EE + everything else ~15%, IOP ~2%. The EE is not the
-bottleneck in 3D scenes; the VU interpreter and the GS are.
+bottleneck in 3D scenes; the VU interpreter and the GS are. A sampling
+profile of live play (Nov 2026, after EE block linking) agrees: GS ~45%
+(textured `shaded_span` with a 16-bit depth buffer ~29%, uploads 5%,
+sprites 4%, vertex setup 3%), VU1 ~33%, EE ~10%; gameplay runs at about
+10% of console speed.
+
+**GS traces.** `gsdump <path> <fields>` in the `--interactive` REPL
+records a snapshot of the GS and every input after it
+(`ps2_gs::Trace`); `ps2 bench-gs <path> [--steps N]` replays it N times
+and prints ms per field and a hash of local memory. Rasterizer changes
+are measured on a real trace and must leave the hash unchanged
+(`F:/ps2-scratch/gst/play.gstrace`: 60 fields of SOCOM II's first
+mission, 160 MB, hash `f9a356d50b8b0cb7`). Getting there takes ~15
+minutes of `run`/`tap`/`shot` in the REPL (answer "No" to saving on an
+unformatted card, `start`/`cross` through the intro).
+
+In that trace 79% of textured pixels are bilinear `T8` through the
+CLUT with REPEAT wrapping and MODULATE, 11% bilinear `CT16` clamped and
+10% bilinear `CT32`.
+
+| GS change | trace replay (ms/field, interleaved) |
+|---|---|
+| Texture format as a type parameter of the shaded-span loops (`texture::Fetch`: `Indexed8`, `Rgba32`, `Rgba16`, `AnyFormat`), chosen once per span | 115.3 → 104.4 (median of 5) |
+| Depth test before shading in loops compiled with it (a pixel failing it is dropped whatever its colour) | 116.7 → 99.5 (median of 5) |
+| Both, against the trace tool's build | best 112.3 → 89.3 (7 runs; medians 156 → 120 on a busy machine) |
+
+Tried without a measurable gain: writing uploads through one `Row` per
+line instead of per pixel (the cost is elsewhere in `Transfers::write`),
+and reading a bilinear sample's two texel lines once each for `T8`.
 
 `ps2 bench-vu [--steps RUNS]` runs a vertex transform microprogram
 (load, matrix multiply through ACC, CLIP, DIV/WAITQ, MULq, FTOI4, store,
