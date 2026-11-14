@@ -237,7 +237,7 @@ mod tests {
         let texture = Buffer { base: 0x200, width: 1, psm: psm::CT32 };
         for y in 0..8 {
             for x in 0..8 {
-                gs.memory.write(texture, x, y, 0x8000_0000 | (x * 0x20 + y * 0x2000), 0);
+                gs.memory_mut().write(texture, x, y, 0x8000_0000 | (x * 0x20 + y * 0x2000), 0);
             }
         }
     }
@@ -280,10 +280,10 @@ mod tests {
         let trace = Trace::from_bytes(&trace.to_bytes()).unwrap();
         assert_eq!(trace.fields(), 1);
         let replayed = trace.replay();
-        let differ = replayed.memory.words().iter().zip(gs.memory.words());
+        let differ = replayed.memory().words().iter().zip(gs.memory().words());
         assert_eq!(differ.filter(|(a, b)| a != b).count(), 0, "every pixel");
         assert_eq!(replayed.read64(0x70), 0x1234);
-        assert!(gs.memory.words().iter().filter(|&&w| w != 0).count() > 64, "it drew");
+        assert!(gs.memory().words().iter().filter(|&&w| w != 0).count() > 64, "it drew");
     }
 
     #[test]
