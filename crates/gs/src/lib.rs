@@ -13,10 +13,12 @@ mod gif;
 pub mod memory;
 mod pixel;
 mod texture;
+pub mod trace;
 mod transfer;
 
 pub use display::Frame;
 pub use memory::LocalMemory;
+pub use trace::{Input, Trace};
 pub use transfer::Transfers;
 
 use draw::DrawState;
@@ -111,6 +113,8 @@ pub struct Gs {
     gif_output: Vec<GifOutput>,
     /// A SIGNAL/FINISH event wants the GS interrupt.
     interrupt: bool,
+    /// Inputs received since [`Gs::start_recording`], if recording.
+    recording: Option<Vec<Input>>,
 }
 
 /// The three ways GIF data reaches the GS, each with its own packet state.
@@ -139,6 +143,7 @@ impl Default for Gs {
             gif: Default::default(),
             gif_output: Vec::with_capacity(32),
             interrupt: false,
+            recording: None,
         }
     }
 }
@@ -158,6 +163,11 @@ impl Gs {
 
     /// Writes a 64-bit privileged register.
     pub fn write64(&mut self, offset: u32, value: u64) {
+        self.record(Input::Write64(offset, value));
+        self.apply_write64(offset, value);
+    }
+
+    fn apply_write64(&mut self, offset: u32, value: u64) {
         match offset & !7 {
             reg::CSR => self.write_csr(value),
             reg::IMR => self.imr = value & 0x7f00,
@@ -178,34 +188,38 @@ impl Gs {
     /// `CSR` is special: its event bits are write-1-to-clear, so only the
     /// written half is applied.
     pub fn write32(&mut self, offset: u32, value: u32) {
+        self.record(Input::Write32(offset, value));
         let shift = (offset & 4) * 8;
         let value = u64::from(value) << shift;
         if offset & !7 == reg::CSR {
             self.write_csr(value);
         } else {
             let keep = self.read64(offset) & !(u64::from(u32::MAX) << shift);
-            self.write64(offset, keep | value);
+            self.apply_write64(offset, keep | value);
         }
     }
 
     /// Enters vertical blank. Returns `true` if the GS interrupt fires.
     pub fn vblank_start(&mut self) -> bool {
+        self.record(Input::VblankStart);
         self.csr |= csr::VSINT;
         self.imr & IMR_VSMSK == 0
     }
 
     /// Leaves vertical blank: the next field begins.
     pub fn vblank_end(&mut self) {
+        self.record(Input::VblankEnd);
         self.csr ^= csr::FIELD;
     }
 
     /// Feeds one quadword of GIF data arriving on `path`.
     pub fn write_gif(&mut self, path: GifPath, qword: u128) {
+        self.record(Input::Gif(path, qword));
         let mut output = std::mem::take(&mut self.gif_output);
         self.gif[path as usize].write(qword, &mut output);
         for item in output.drain(..) {
             match item {
-                GifOutput::Register(register, value) => self.write_register(register, value),
+                GifOutput::Register(register, value) => self.apply_register(register, value),
                 GifOutput::Image(data) => {
                     self.transfers.write(&data.to_le_bytes(), &mut self.memory);
                 }
@@ -221,11 +235,13 @@ impl Gs {
 
     /// The next quadword of a local→host transfer, or 0 if none is left.
     pub fn read_download(&mut self) -> u128 {
+        self.record(Input::ReadDownload);
         self.transfers.read_qword(&self.memory).unwrap_or(0)
     }
 
     /// Drops any partly received GIF packets (`GIF_CTRL.RST`).
     pub fn reset_gif(&mut self) {
+        self.record(Input::ResetGif);
         self.gif = Default::default();
     }
 
@@ -237,6 +253,11 @@ impl Gs {
 
     /// Writes a general-purpose register (as A+D or REGLIST data would).
     pub fn write_register(&mut self, register: u8, value: u64) {
+        self.record(Input::Register(register, value));
+        self.apply_register(register, value);
+    }
+
+    fn apply_register(&mut self, register: u8, value: u64) {
         use draw::reg;
         if self.draw.write(register, value, &mut self.memory) {
             return;
@@ -265,7 +286,82 @@ impl Gs {
 
     /// Takes a pending SIGNAL/FINISH interrupt request.
     pub fn take_interrupt(&mut self) -> bool {
+        self.record(Input::TakeInterrupt);
         std::mem::take(&mut self.interrupt)
+    }
+
+    /// Starts recording every input (see [`Trace`]), dropping any earlier
+    /// recording.
+    pub fn start_recording(&mut self) {
+        self.recording = Some(Vec::new());
+    }
+
+    /// Stops recording and returns the inputs since
+    /// [`Gs::start_recording`].
+    pub fn stop_recording(&mut self) -> Vec<Input> {
+        self.recording.take().unwrap_or_default()
+    }
+
+    #[inline]
+    fn record(&mut self, input: Input) {
+        if let Some(recording) = &mut self.recording {
+            recording.push(input);
+        }
+    }
+
+    /// A copy of the GS to start a [`Trace`] from, if it is quiet: no GIF
+    /// packet half received, no transfer in progress and no vertices
+    /// queued. `None` otherwise (try again a little later).
+    pub fn snapshot(&self) -> Option<Gs> {
+        let quiet =
+            self.gif.iter().all(gif::Gif::idle) && self.transfers.quiet() && self.draw.quiet();
+        quiet.then(|| Self { recording: None, ..self.clone() })
+    }
+
+    /// Encodes a quiet GS (see [`Gs::snapshot`]).
+    pub(crate) fn save(&self, w: &mut trace::Writer) {
+        for &value in
+            self.display.iter().chain([&self.csr, &self.imr, &self.busdir, &self.siglblid])
+        {
+            w.u64(value);
+        }
+        for &value in self.general.iter() {
+            w.u64(value);
+        }
+        w.bool(self.interrupt);
+        for gif in &self.gif {
+            w.bool(gif.eop());
+        }
+        for &word in self.memory.words() {
+            w.u32(word);
+        }
+        self.draw.save(w);
+        self.transfers.save(w);
+    }
+
+    /// Decodes what [`Gs::save`] wrote.
+    pub(crate) fn load(r: &mut trace::Reader) -> Result<Gs, String> {
+        let mut gs = Gs::default();
+        for value in gs.display.iter_mut() {
+            *value = r.u64()?;
+        }
+        gs.csr = r.u64()?;
+        gs.imr = r.u64()?;
+        gs.busdir = r.u64()?;
+        gs.siglblid = r.u64()?;
+        for value in gs.general.iter_mut() {
+            *value = r.u64()?;
+        }
+        gs.interrupt = r.bool()?;
+        for gif in &mut gs.gif {
+            gif.set_eop(r.bool()?);
+        }
+        for word in gs.memory.words_mut() {
+            *word = r.u32()?;
+        }
+        gs.draw = draw::DrawState::load(r)?;
+        gs.transfers = Transfers::load(r)?;
+        Ok(gs)
     }
 
     /// The frame the CRTC shows: the enabled read circuits combined by
@@ -292,7 +388,8 @@ impl Gs {
         if value & csr::RESET != 0 {
             // Registers reset; local memory keeps its contents.
             let memory = std::mem::take(&mut self.memory);
-            *self = Self { memory, ..Self::default() };
+            let recording = self.recording.take();
+            *self = Self { memory, recording, ..Self::default() };
             return;
         }
         self.csr &= !(value & csr::EVENTS);

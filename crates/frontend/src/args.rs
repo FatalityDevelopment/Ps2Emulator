@@ -11,12 +11,13 @@ usage:
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
   ps2 bench [--steps N]
-  ps2 bench-gs [--steps N]
+  ps2 bench-gs [<trace>] [--steps N]
   ps2 bench-vu [--steps N]
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
-                     frames to draw for bench-gs (default: 100), programs to run for
+                     frames to draw for bench-gs (default: 100; with a GS trace from
+                     the REPL's `gsdump`, replays of it, default 3), programs to run for
                      bench-vu (default: 2000)
   --trace N          print the last N executed instructions when execution stops
   --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
@@ -44,8 +45,11 @@ pub(crate) enum Command {
         bios: Option<PathBuf>,
     },
     Bench,
-    /// GS rasterizer throughput; `steps` counts frames.
-    BenchGs,
+    /// GS rasterizer throughput; `steps` counts frames, or replays of a
+    /// GS trace.
+    BenchGs {
+        trace: Option<PathBuf>,
+    },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
 }
@@ -113,12 +117,17 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         "bios" => (Command::Bios { path: path()? }, 100_000_000),
         "elf" => (Command::Elf { path: path()?, bios }, 100_000_000),
         "bench" => (Command::Bench, 200_000_000),
-        "bench-gs" => (Command::BenchGs, 100),
+        "bench-gs" => {
+            let trace = positional.pop();
+            let steps = if trace.is_some() { 3 } else { 100 };
+            (Command::BenchGs { trace }, steps)
+        }
         "bench-vu" => (Command::BenchVu, 2000),
         other => return Err(format!("unknown command `{other}`")),
     };
     if window
-        && (trace > 0 || matches!(command, Command::Bench | Command::BenchGs | Command::BenchVu))
+        && (trace > 0
+            || matches!(command, Command::Bench | Command::BenchGs { .. } | Command::BenchVu))
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
     }
@@ -196,7 +205,10 @@ mod tests {
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
-        assert_eq!(parse_str("bench-gs").unwrap().command, Command::BenchGs);
+        assert_eq!(parse_str("bench-gs").unwrap().command, Command::BenchGs { trace: None });
+        let replay = parse_str("bench-gs play.gstrace").unwrap();
+        let trace = Some(PathBuf::from("play.gstrace"));
+        assert_eq!((replay.command, replay.steps), (Command::BenchGs { trace }, 3));
         assert_eq!(parse_str("bench-gs").unwrap().steps, 100);
         let args = parse_str("bios b.bin --memcard card.ps2").unwrap();
         assert_eq!(args.memcard, Some("card.ps2".into()));

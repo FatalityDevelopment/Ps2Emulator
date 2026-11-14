@@ -11,7 +11,10 @@
 
 use crate::memory::{Buffer, HalfRow, LocalMemory, Row, Scanline, WordRow, Words, psm};
 use crate::pixel::{self, AlphaFail};
-use crate::texture::{Clut, Sampler, Tap, Tex0, Texture, TextureState};
+use crate::texture::{
+    AnyFormat, Clut, Fetch, Format, Indexed8, Rgba16, Rgba32, Sampler, Tap, Tex0, Texture,
+    TextureState,
+};
 
 /// General-purpose register addresses (A+D / REGLIST).
 pub mod reg {
@@ -140,6 +143,29 @@ struct Context {
 }
 
 impl Context {
+    fn save(&self, w: &mut crate::trace::Writer) {
+        let Self { xyoffset, scissor, frame, tex0, tex1, clamp, test, alpha, zbuf, fba } = *self;
+        for value in [xyoffset, scissor, frame, tex0, tex1, clamp, test, alpha, zbuf] {
+            w.u64(value);
+        }
+        w.bool(fba);
+    }
+
+    fn load(r: &mut crate::trace::Reader) -> Result<Self, String> {
+        Ok(Self {
+            xyoffset: r.u64()?,
+            scissor: r.u64()?,
+            frame: r.u64()?,
+            tex0: r.u64()?,
+            tex1: r.u64()?,
+            clamp: r.u64()?,
+            test: r.u64()?,
+            alpha: r.u64()?,
+            zbuf: r.u64()?,
+            fba: r.bool()?,
+        })
+    }
+
     /// The frame buffer (`FBP` is in 2048-word pages = 32 blocks).
     fn frame_buffer(&self) -> Buffer {
         Buffer {
@@ -203,6 +229,51 @@ pub struct DrawState {
 }
 
 impl DrawState {
+    /// No vertices waiting for the rest of a primitive.
+    pub(crate) fn quiet(&self) -> bool {
+        self.queue.is_empty() && self.fan_origin.is_none()
+    }
+
+    /// Encodes a quiet `DrawState`.
+    pub(crate) fn save(&self, w: &mut crate::trace::Writer) {
+        let values = [self.prim, self.prmode, self.prmodecont, self.rgbaq, self.st, self.uv];
+        for value in values.into_iter().chain([self.texclut, self.texa, self.fogcol]) {
+            w.u64(value);
+        }
+        w.u8(self.fog);
+        w.bool(self.pabe);
+        w.bool(self.colclamp);
+        for context in &self.contexts {
+            context.save(w);
+        }
+        self.clut.save(w);
+        w.u64(self.skipped);
+        w.u64(self.drawn);
+    }
+
+    pub(crate) fn load(r: &mut crate::trace::Reader) -> Result<Self, String> {
+        let mut state = Self {
+            prim: r.u64()?,
+            prmode: r.u64()?,
+            prmodecont: r.u64()?,
+            rgbaq: r.u64()?,
+            st: r.u64()?,
+            uv: r.u64()?,
+            texclut: r.u64()?,
+            texa: r.u64()?,
+            fogcol: r.u64()?,
+            ..Self::default()
+        };
+        state.fog = r.u8()?;
+        state.pabe = r.bool()?;
+        state.colclamp = r.bool()?;
+        state.contexts = [Context::load(r)?, Context::load(r)?];
+        state.clut = crate::texture::Clut::restore(r)?;
+        state.skipped = r.u64()?;
+        state.drawn = r.u64()?;
+        Ok(state)
+    }
+
     /// Handles a general-purpose register write that affects drawing.
     /// Returns `false` for registers this module does not own.
     pub(crate) fn write(&mut self, register: u8, value: u64, memory: &mut LocalMemory) -> bool {
@@ -433,6 +504,17 @@ mod mode {
 /// Calls pixel loop `$function` instantiated for the scanline types and
 /// operations `$ops` needs.
 macro_rules! dispatch {
+    ($ops:expr, $function:ident[$fetch:ty]($($argument:expr),* $(,)?)) => {
+        match $ops.rows {
+            Rows::Words => {
+                dispatch_mode!($ops.mode, WordRow, WordRow, $function[$fetch]($($argument),*))
+            }
+            Rows::HalfDepth => {
+                dispatch_mode!($ops.mode, WordRow, HalfRow, $function[$fetch]($($argument),*))
+            }
+            Rows::Any => $function::<Row, Row, { mode::GENERAL }, $fetch>($($argument),*),
+        }
+    };
     ($ops:expr, $function:ident($($argument:expr),* $(,)?)) => {
         match $ops.rows {
             Rows::Words => {
@@ -449,6 +531,27 @@ macro_rules! dispatch {
 /// [`dispatch`] for frame lines `$frame` and depth lines `$depth`: one
 /// instance per combination of the [`mode`] bits.
 macro_rules! dispatch_mode {
+    ($mode:expr, $frame:ty, $depth:ty, $function:ident[$fetch:ty]($($argument:expr),*)) => {
+        match $mode {
+            0 => $function::<$frame, $depth, 0, $fetch>($($argument),*),
+            1 => $function::<$frame, $depth, 1, $fetch>($($argument),*),
+            2 => $function::<$frame, $depth, 2, $fetch>($($argument),*),
+            3 => $function::<$frame, $depth, 3, $fetch>($($argument),*),
+            4 => $function::<$frame, $depth, 4, $fetch>($($argument),*),
+            5 => $function::<$frame, $depth, 5, $fetch>($($argument),*),
+            6 => $function::<$frame, $depth, 6, $fetch>($($argument),*),
+            7 => $function::<$frame, $depth, 7, $fetch>($($argument),*),
+            8 => $function::<$frame, $depth, 8, $fetch>($($argument),*),
+            9 => $function::<$frame, $depth, 9, $fetch>($($argument),*),
+            10 => $function::<$frame, $depth, 10, $fetch>($($argument),*),
+            11 => $function::<$frame, $depth, 11, $fetch>($($argument),*),
+            12 => $function::<$frame, $depth, 12, $fetch>($($argument),*),
+            13 => $function::<$frame, $depth, 13, $fetch>($($argument),*),
+            14 => $function::<$frame, $depth, 14, $fetch>($($argument),*),
+            15 => $function::<$frame, $depth, 15, $fetch>($($argument),*),
+            _ => $function::<$frame, $depth, { mode::GENERAL }, $fetch>($($argument),*),
+        }
+    };
     ($mode:expr, $frame:ty, $depth:ty, $function:ident($($argument:expr),*)) => {
         match $mode {
             0 => $function::<$frame, $depth, 0>($($argument),*),
@@ -646,6 +749,20 @@ impl Ops {
         }
     }
 
+    /// Whether depth `z` at pixel `x` fails the depth test (`GEQUAL` or
+    /// `GREATER` against the stored depth).
+    #[inline(always)]
+    fn depth_fails<F: Scanline, D: Scanline>(
+        &self,
+        words: &Words,
+        lines: &Lines<F, D>,
+        x: u32,
+        z: u32,
+    ) -> bool {
+        let stored = lines.depth.read(words, x);
+        z < stored || (self.depth_greater && z == stored)
+    }
+
     /// Runs the per-pixel operations selected by `MODE` on shaded pixel
     /// `x` of `lines` (inside the scissor) and writes it. `colour` is
     /// packed RGBA; `z` comes from [`Ops::depth_value`].
@@ -667,11 +784,8 @@ impl Ops {
         {
             return;
         }
-        if MODE & mode::DEPTH_TEST != 0 {
-            let stored = lines.depth.read(words, x);
-            if z < stored || (self.depth_greater && z == stored) {
-                return;
-            }
+        if MODE & mode::DEPTH_TEST != 0 && self.depth_fails(words, lines, x, z) {
+            return;
         }
         if MODE & mode::DEPTH_WRITE != 0 {
             lines.depth.write(words, x, z, 0);
@@ -767,7 +881,7 @@ impl Shading<'_> {
     /// The vertex colour combined with the texture at `S`/`T`/`Q` (or `UV`
     /// texels with `FST`), if texturing is on.
     #[inline(always)]
-    fn shade(&self, words: &Words, vertex: u32, s: f64, t: f64, q: f64) -> u32 {
+    fn shade<K: Fetch>(&self, words: &Words, vertex: u32, s: f64, t: f64, q: f64) -> u32 {
         let Some(sampler) = self.sampler else { return vertex };
         let (u, v) = if self.fst {
             (s, t)
@@ -776,7 +890,7 @@ impl Shading<'_> {
             let scale = 1.0 / q;
             (s * scale * width, t * scale * height)
         };
-        Texture { words, clut: self.clut, sampler }.shade(u, v, q, vertex)
+        Texture { words, clut: self.clut, sampler }.shade::<K>(u, v, q, vertex)
     }
 }
 
@@ -856,7 +970,7 @@ fn sprite_span<F: Scanline, D: Scanline, const MODE: u8>(
 
 /// Shades and writes the pixels of `span`.
 #[inline(never)]
-fn shaded_span<F: Scanline, D: Scanline, const MODE: u8>(
+fn shaded_span<F: Scanline, D: Scanline, const MODE: u8, K: Fetch>(
     ops: &Ops,
     shading: &Shading,
     words: &mut Words,
@@ -865,20 +979,26 @@ fn shaded_span<F: Scanline, D: Scanline, const MODE: u8>(
     let lines = ops.lines::<F, D>(span.y);
     let Span { first, step, .. } = *span;
     let fogging = ops.fogcol.is_some();
-    let mut n = 0.0;
-    for x in span.x..span.x + span.count {
+    // A pixel failing the depth test is dropped whatever its colour, so
+    // the test can come before the (costly) shading. The general loop
+    // keeps the hardware order.
+    let early_depth = MODE & mode::DEPTH_TEST != 0 && MODE & mode::GENERAL == 0;
+    for (k, x) in (span.x..span.x + span.count).enumerate() {
+        let n = k as f64;
         let at = |k: usize| first[k] + step[k] * n;
+        let z = span.z.unwrap_or_else(|| ops.depth_value(at(value::Z)));
+        if early_depth && ops.depth_fails(words, &lines, x as u32, z) {
+            continue;
+        }
         let mut rgba = match span.colour {
             Some(rgba) => rgba,
             None => pack_colour(at),
         };
-        rgba = shading.shade(words, rgba, at(value::S), at(value::T), at(value::Q));
+        rgba = shading.shade::<K>(words, rgba, at(value::S), at(value::T), at(value::Q));
         if fogging {
             rgba = ops.fogged(rgba, span.fog.unwrap_or_else(|| at(value::F) as u8));
         }
-        let z = span.z.unwrap_or_else(|| ops.depth_value(at(value::Z)));
         ops.write::<F, D, MODE>(words, &lines, x as u32, rgba, z);
-        n += 1.0;
     }
 }
 
@@ -922,7 +1042,14 @@ impl<'a> Target<'a> {
     fn draw_span(&mut self, span: &Span) {
         let shading = Shading { clut: self.clut, sampler: self.texture.as_ref(), fst: self.fst };
         let words = self.memory.words_mut();
-        dispatch!(self.ops, shaded_span(&self.ops, &shading, words, span));
+        let ops = &self.ops;
+        // Each common texture format gets loops of its own (see `Fetch`).
+        match self.texture.as_ref().map_or(Format::Any, Sampler::format) {
+            Format::Indexed8 => dispatch!(ops, shaded_span[Indexed8](ops, &shading, words, span)),
+            Format::Rgba32 => dispatch!(ops, shaded_span[Rgba32](ops, &shading, words, span)),
+            Format::Rgba16 => dispatch!(ops, shaded_span[Rgba16](ops, &shading, words, span)),
+            Format::Any => dispatch!(ops, shaded_span[AnyFormat](ops, &shading, words, span)),
+        }
     }
 
     /// Shades and writes one pixel with attributes `values` (points and

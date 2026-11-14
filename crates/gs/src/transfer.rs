@@ -61,6 +61,28 @@ pub struct Transfers {
 }
 
 impl Transfers {
+    /// No transfer in progress.
+    pub(crate) fn quiet(&self) -> bool {
+        self.upload.is_none() && self.download.is_none()
+    }
+
+    /// Encodes the registers of a quiet `Transfers`.
+    pub(crate) fn save(&self, w: &mut crate::trace::Writer) {
+        for value in [self.bitbltbuf, self.trxpos, self.trxreg, self.skipped] {
+            w.u64(value);
+        }
+    }
+
+    pub(crate) fn load(r: &mut crate::trace::Reader) -> Result<Self, String> {
+        Ok(Self {
+            bitbltbuf: r.u64()?,
+            trxpos: r.u64()?,
+            trxreg: r.u64()?,
+            skipped: r.u64()?,
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn set_bitbltbuf(&mut self, value: u64) {
         self.bitbltbuf = value;
     }

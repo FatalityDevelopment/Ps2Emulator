@@ -100,6 +100,21 @@ impl Gif {
         self.tag.is_none() && self.eop
     }
 
+    /// Between packets: no tag being worked through.
+    pub(crate) fn idle(&self) -> bool {
+        self.tag.is_none()
+    }
+
+    /// Whether the last tag had `EOP` set (all that is left of an idle
+    /// parser's state: the rest is reset by the next tag).
+    pub(crate) fn eop(&self) -> bool {
+        self.eop
+    }
+
+    pub(crate) fn set_eop(&mut self, eop: bool) {
+        self.eop = eop;
+    }
+
     fn start(&mut self, qword: u128, out: &mut Vec<GifOutput>) {
         let low = qword as u64;
         self.eop = (low >> 15) & 1 != 0;
