@@ -248,7 +248,7 @@ fn gs_dump(system: &mut System, argument: &str) -> Result<(), String> {
     let result = system.run(fields * field);
     let inputs = system.bus.gs.stop_recording();
     result.map_err(|e| e.to_string())?;
-    let trace = ps2_gs::Trace { start, inputs };
+    let mut trace = ps2_gs::Trace { start, inputs };
     let bytes = trace.to_bytes();
     std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
     println!(

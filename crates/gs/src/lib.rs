@@ -94,7 +94,7 @@ const SMODE2_FIELD_MODE: u64 = 0b11;
 const DISPLAY_REGISTERS: usize = (reg::BGCOLOR / 0x10) as usize + 1;
 
 /// GS state.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Gs {
     display: [u64; DISPLAY_REGISTERS],
     csr: u64,
@@ -283,7 +283,7 @@ impl Gs {
     }
 
     /// Local memory (frame and texture buffers) as drawn so far.
-    pub fn memory(&self) -> &LocalMemory {
+    pub fn memory(&mut self) -> &LocalMemory {
         self.renderer.memory()
     }
 
@@ -320,15 +320,33 @@ impl Gs {
     /// A copy of the GS to start a [`Trace`] from, if it is quiet: no GIF
     /// packet half received, no transfer in progress and no vertices
     /// queued. `None` otherwise (try again a little later).
-    pub fn snapshot(&self) -> Option<Gs> {
+    pub fn snapshot(&mut self) -> Option<Gs> {
         let quiet = self.gif.iter().all(gif::Gif::idle)
             && self.renderer.transfers_quiet()
             && self.draw.quiet();
-        quiet.then(|| Self { recording: None, ..self.clone() })
+        quiet.then(|| self.copy())
+    }
+
+    /// A copy on the CPU renderer, without the recording.
+    pub(crate) fn copy(&mut self) -> Gs {
+        Gs {
+            display: self.display,
+            csr: self.csr,
+            imr: self.imr,
+            busdir: self.busdir,
+            siglblid: self.siglblid,
+            draw: self.draw.clone(),
+            renderer: Box::new(self.renderer.to_cpu()),
+            general: self.general.clone(),
+            gif: self.gif.clone(),
+            gif_output: self.gif_output.clone(),
+            interrupt: self.interrupt,
+            recording: None,
+        }
     }
 
     /// Encodes a quiet GS (see [`Gs::snapshot`]).
-    pub(crate) fn save(&self, w: &mut trace::Writer) {
+    pub(crate) fn save(&mut self, w: &mut trace::Writer) {
         for &value in
             self.display.iter().chain([&self.csr, &self.imr, &self.busdir, &self.siglblid])
         {
@@ -387,7 +405,7 @@ impl Gs {
 
     /// The frame the CRTC shows: the enabled read circuits combined by
     /// the merge circuit (see `display`).
-    pub fn frame(&self) -> Option<Frame> {
+    pub fn frame(&mut self) -> Option<Frame> {
         let output = display::Output {
             pmode: self.display[PMODE_INDEX],
             circuit1: (self.display[DISPFB1_INDEX], self.display[DISPLAY1_INDEX]),

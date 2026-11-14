@@ -95,7 +95,7 @@ fn store(system: &mut System, addr: u32, qwords: &[u128]) {
     }
 }
 
-fn pixel(system: &System, x: usize, y: usize) -> [u8; 4] {
+fn pixel(system: &mut System, x: usize, y: usize) -> [u8; 4] {
     let frame = system.bus.gs.frame().expect("display enabled");
     frame.rgba[(y * frame.width as usize + x) * 4..][..4].try_into().unwrap()
 }
@@ -119,7 +119,7 @@ fn direct_through_the_vif1_fifo_draws_on_path2() {
     for q in packet {
         system.bus.write128(VIF1_FIFO, q);
     }
-    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff]);
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn vif1_chain_dma_transfers_tag_vifcodes() {
     system.bus.write32(VIF1_TADR, 0x20000);
     system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_CHAIN | CHCR_TTE | CHCR_DIR);
     system.run(10).unwrap();
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff]);
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
 }
 
@@ -185,10 +185,10 @@ fn vif1_mfifo_waits_for_spr_data_and_reports_empty() {
     fill_mfifo(&mut system, first);
     assert_ne!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "waiting for data");
     assert_ne!(system.bus.read32(D_STAT) & D_STAT_MEIS, 0);
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0, 0xff], "not drawn yet");
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0, 0xff], "not drawn yet");
 
     fill_mfifo(&mut system, rest);
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff]);
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
     assert_eq!(system.bus.read32(VIF1_TADR), system.bus.read32(SPR_FROM_MADR), "ring drained");
 }
@@ -202,7 +202,7 @@ fn vif1_mfifo_reads_tags_and_data_across_the_ring_end() {
     fill_mfifo(&mut system, &chain);
     let filled = 0x10_0000 + 16 * (chain.len() as u32 - 2);
     assert_eq!(system.bus.read32(SPR_FROM_MADR), filled);
-    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0xff, 0, 0xff]);
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
     assert_eq!(system.bus.read32(VIF1_TADR), filled);
 }
@@ -227,7 +227,7 @@ fn vif1_normal_dma_is_one_block_while_the_mfifo_is_enabled() {
     system.bus.write32(VIF1_QWC, data.len() as u32);
     system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
     system.run(10).unwrap();
-    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff]);
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
     assert_eq!(system.bus.read32(VIF1_TADR), 0x10_0000, "ring untouched");
     assert_eq!(system.bus.read32(D_STAT) & D_STAT_MEIS, 0);
@@ -255,7 +255,7 @@ fn a_new_transfer_does_not_inherit_an_aborted_mfifo_drain() {
     system.bus.write32(VIF1_QWC, data.len() as u32);
     system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
     system.run(10).unwrap();
-    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0xff, 0, 0xff]);
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "one block, then done");
     assert_eq!(system.bus.read32(VIF1_TADR), 0x10_0000, "no tag was read");
 }
@@ -305,11 +305,11 @@ fn mskpath3_holds_gif_dma_back() {
     system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_DIR);
     system.run(10).unwrap();
     assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "waiting on the mask");
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0, 0xff]);
 
     system.bus.write128(VIF1_FIFO, qword([mskpath3(false), NOP, NOP, NOP]));
     system.run(10).unwrap();
-    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0xff, 0, 0xff]);
 }
 
 /// Upper NOP / lower NOP / E bit.
@@ -361,8 +361,8 @@ fn vu1_microprogram_transforms_a_vertex_and_xgkicks_it() {
     system.run(10).unwrap();
 
     assert!(!system.bus.vu_core[1].running());
-    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff], "drawn from the transformed vertex");
-    assert_eq!(pixel(&system, 5, 5), [0, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff], "drawn from the transformed vertex");
+    assert_eq!(pixel(&mut system, 5, 5), [0, 0, 0, 0xff]);
 }
 
 /// GIF A+D packet writing `(register, value)` pairs.
