@@ -31,10 +31,10 @@ impl Ee {
             0x04 => self.op_plzcw(i),
             0x08 => self.mmi0(i),
             0x09 => self.mmi2(i),
-            0x10 => self.set_gpr64(i.rd(), (self.hi >> 64) as u64),
-            0x11 => self.hi = with_high64(self.hi, self.gpr64(i.rs())),
-            0x12 => self.set_gpr64(i.rd(), (self.lo >> 64) as u64),
-            0x13 => self.lo = with_high64(self.lo, self.gpr64(i.rs())),
+            0x10 => self.set_gpr64(i.rd(), (self.hi() >> 64) as u64),
+            0x11 => self.set_hi(with_high64(self.hi(), self.gpr64(i.rs()))),
+            0x12 => self.set_gpr64(i.rd(), (self.lo() >> 64) as u64),
+            0x13 => self.set_lo(with_high64(self.lo(), self.gpr64(i.rs()))),
             0x18 => self.op_mult(i, 1),
             0x19 => self.op_multu(i, 1),
             0x1a => self.op_div(i, 1),
@@ -129,8 +129,8 @@ impl Ee {
             0x02 => self.variable_shift(i, |w, n| w << n),
             0x03 => self.variable_shift(i, |w, n| w >> n),
             0x04 => self.multiply_words(i, true, u64::wrapping_sub),
-            0x08 => self.set_gpr128(i.rd(), self.hi),
-            0x09 => self.set_gpr128(i.rd(), self.lo),
+            0x08 => self.set_gpr128(i.rd(), self.hi()),
+            0x09 => self.set_gpr128(i.rd(), self.lo()),
             0x0a => {
                 let (s, t) = (halves(s), halves(t));
                 let result = from_fn(|n| if n % 2 == 0 { t[n / 2] } else { s[4 + n / 2] });
@@ -161,8 +161,8 @@ impl Ee {
         match i.sa() {
             0x00 => self.multiply_words(i, false, u64::wrapping_add),
             0x03 => self.variable_shift(i, |w, n| ((w as i32) >> n) as u32),
-            0x08 => self.hi = s,
-            0x09 => self.lo = s,
+            0x08 => self.set_hi(s),
+            0x09 => self.set_lo(s),
             0x0a => {
                 let (s, t) = (halves(s), halves(t));
                 let result = from_fn(|n| if n % 2 == 0 { t[n] } else { s[n - 1] });
@@ -195,7 +195,7 @@ impl Ee {
 
     /// `PMFHL.fmt`: gathers HI/LO lanes into `rd`.
     fn op_pmfhl(&mut self, i: Instruction) {
-        let (lo, hi) = (words(self.lo), words(self.hi));
+        let (lo, hi) = (words(self.lo()), words(self.hi()));
         let result = match i.sa() {
             0x00 => from_words([lo[0], hi[0], lo[2], hi[2]]),
             0x01 => from_words([lo[1], hi[1], lo[3], hi[3]]),
@@ -207,7 +207,7 @@ impl Ee {
                 from_doubles([clamp(0), clamp(2)])
             }
             0x03 => {
-                let (lo, hi) = (halves(self.lo), halves(self.hi));
+                let (lo, hi) = (halves(self.lo()), halves(self.hi()));
                 from_halves([lo[0], lo[2], hi[0], hi[2], lo[4], lo[6], hi[4], hi[6]])
             }
             0x04 => {
@@ -224,10 +224,10 @@ impl Ee {
     /// `PMTHL.LW`: scatters `rs` words into the low words of HI/LO pairs.
     fn op_pmthl_lw(&mut self, i: Instruction) {
         let s = words(self.gpr128(i.rs()));
-        let (mut lo, mut hi) = (words(self.lo), words(self.hi));
+        let (mut lo, mut hi) = (words(self.lo()), words(self.hi()));
         (lo[0], hi[0], lo[2], hi[2]) = (s[0], s[1], s[2], s[3]);
-        self.lo = from_words(lo);
-        self.hi = from_words(hi);
+        self.set_lo(from_words(lo));
+        self.set_hi(from_words(hi));
     }
 
     /// `PSLLH`/`PSRLH`/`PSRAH`: constant halfword shifts by `sa & 0xf`.
@@ -255,7 +255,7 @@ impl Ee {
     /// `combine` merges the previous `HI:LO` pair with the 64-bit product.
     fn multiply_words(&mut self, i: Instruction, signed: bool, combine: impl Fn(u64, u64) -> u64) {
         let (s, t) = (words(self.gpr128(i.rs())), words(self.gpr128(i.rt())));
-        let (lo, hi) = (words(self.lo), words(self.hi));
+        let (lo, hi) = (words(self.lo()), words(self.hi()));
         let result = [0, 2].map(|n| {
             let product = if signed {
                 (i64::from(s[n] as i32) * i64::from(t[n] as i32)) as u64
@@ -264,8 +264,8 @@ impl Ee {
             };
             combine((u64::from(hi[n]) << 32) | u64::from(lo[n]), product)
         });
-        self.lo = from_doubles(result.map(|r| sext(r as u32)));
-        self.hi = from_doubles(result.map(|r| sext((r >> 32) as u32)));
+        self.set_lo(from_doubles(result.map(|r| sext(r as u32))));
+        self.set_hi(from_doubles(result.map(|r| sext((r >> 32) as u32))));
         self.set_gpr128(i.rd(), from_doubles(result));
     }
 
@@ -273,16 +273,16 @@ impl Ee {
     fn divide_words(&mut self, i: Instruction, divide: fn(u32, u32) -> (u32, u32)) {
         let (s, t) = (words(self.gpr128(i.rs())), words(self.gpr128(i.rt())));
         let [(q0, r0), (q1, r1)] = [0, 2].map(|n| divide(s[n], t[n]));
-        self.lo = from_doubles([sext(q0), sext(q1)]);
-        self.hi = from_doubles([sext(r0), sext(r1)]);
+        self.set_lo(from_doubles([sext(q0), sext(q1)]));
+        self.set_hi(from_doubles([sext(r0), sext(r1)]));
     }
 
     /// `PDIVBW`: divides each `rs` word by the halfword `rt.h[0]`.
     fn op_pdivbw(&mut self, i: Instruction) {
         let divisor = i32::from(halves(self.gpr128(i.rt()))[0] as i16) as u32;
         let results = words(self.gpr128(i.rs())).map(|w| signed_divide(w, divisor));
-        self.lo = from_words(results.map(|(q, _)| q));
-        self.hi = from_words(results.map(|(_, r)| r));
+        self.set_lo(from_words(results.map(|(q, _)| q)));
+        self.set_hi(from_words(results.map(|(_, r)| r)));
     }
 
     /// Halfword multiplies (`PMULTH`, `PMADDH`, `PMSUBH`).
@@ -291,7 +291,7 @@ impl Ee {
     /// products' accumulated values.
     fn multiply_halves(&mut self, i: Instruction, combine: impl Fn(i32, i32) -> i32) {
         let products = self.halfword_products(i);
-        let (lo, hi) = (words(self.lo), words(self.hi));
+        let (lo, hi) = (words(self.lo()), words(self.hi()));
         let lo = from_fn(|n| combine(lo[n] as i32, products[LO_LANES[n]]) as u32);
         let hi = from_fn(|n| combine(hi[n] as i32, products[HI_LANES[n]]) as u32);
         self.write_halfword_results(i, lo, hi);
@@ -321,8 +321,8 @@ impl Ee {
     }
 
     fn write_halfword_results(&mut self, i: Instruction, lo: [u32; 4], hi: [u32; 4]) {
-        self.lo = from_words(lo);
-        self.hi = from_words(hi);
+        self.set_lo(from_words(lo));
+        self.set_hi(from_words(hi));
         self.set_gpr128(i.rd(), from_words([lo[0], hi[0], lo[2], hi[2]]));
     }
 }

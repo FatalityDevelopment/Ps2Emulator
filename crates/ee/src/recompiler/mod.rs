@@ -4,10 +4,12 @@
 //! delay slot of the first branch, stopping earlier before an instruction
 //! it does not compile, at the end of the 4 KiB page or after
 //! [`MAX_BLOCK`] instructions. [`lower`] decides what compiles: integer
-//! arithmetic, branches and jumps, and loads and stores. Everything else
-//! (coprocessors, HI/LO, MMI, traps, system calls) is left to the
-//! interpreter, which stays the reference: a block must leave exactly the
-//! state stepping its instructions would.
+//! arithmetic, branches and jumps, loads and stores, multiplies and HI/LO
+//! moves, and the FPU's moves, loads, stores, compares and branches.
+//! Everything else (FPU arithmetic, COP0, COP2, most of MMI, divides,
+//! traps, system calls) is left to the interpreter, which stays the
+//! reference: a block must leave exactly the state stepping its
+//! instructions would.
 //!
 //! An exit that continues at a known address is *linked* to the block
 //! there once both exist: it jumps straight into that block instead of
@@ -41,7 +43,7 @@ use ps2_jit::{Arena, BlockId, Layout, LinkId};
 
 use crate::{
     Bus, Ee, EeError,
-    cpu::{GPR_SLOTS, STATE_SLOTS},
+    cpu::{ARCH_SLOTS, STATE_SLOTS},
     memory::Target,
 };
 
@@ -55,7 +57,7 @@ const PAGE_WORDS: usize = CODE_PAGE_SIZE / 4;
 /// [`CODE_LINE_SLOTS`].
 const MAX_RAM: usize = 32 << 20;
 /// First slot of the bitmap of RAM lines that blocks were built from.
-const CODE_LINES: usize = GPR_SLOTS;
+const CODE_LINES: usize = ARCH_SLOTS;
 /// Slots of that bitmap.
 const CODE_LINE_SLOTS: usize = MAX_RAM / CODE_LINE_SIZE / 64;
 /// Slot holding whether the branch of the block is taken (non-zero),
@@ -65,8 +67,11 @@ const BRANCH_TAKEN: usize = CODE_LINES + CODE_LINE_SLOTS;
 const BRANCH_TARGET: usize = BRANCH_TAKEN + 1;
 /// Slot holding the cycles blocks may still run.
 const BUDGET: usize = BRANCH_TARGET + 1;
-/// Slots of [`Ee`] state after the GPRs that blocks use.
-pub(crate) const EXTRA_SLOTS: usize = CODE_LINE_SLOTS + 3;
+/// Slot holding whether COP1 is usable (non-zero), set before blocks run:
+/// only interpreted instructions change `Status`.
+const COP1_USABLE: usize = BUDGET + 1;
+/// Slots of [`Ee`] state after the registers that blocks use.
+pub(crate) const EXTRA_SLOTS: usize = CODE_LINE_SLOTS + 4;
 /// Longest block, in instructions.
 const MAX_BLOCK: usize = 64;
 /// Native code kept before every block is dropped to make room.
@@ -206,6 +211,7 @@ impl Recompiler {
         }
         let budget = stop - ee.cop0.cycle;
         ee.state[BUDGET] = budget;
+        ee.state[COP1_USABLE] = u64::from(ee.cop0.coprocessor_usable(1));
         // The unlinked exit the last block left through, if any.
         let mut exit: Option<LinkId> = None;
         loop {
