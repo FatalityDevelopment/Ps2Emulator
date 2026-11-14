@@ -93,6 +93,16 @@ pub struct Gpu {
     palettes: vk::Buffer,
     /// Per-tile primitive lists for the draw shader.
     bins: vk::Buffer,
+    /// Two host slots for batch inputs, used in turn so one can be filled
+    /// while the GPU copies from the other.
+    batch_staging: [vk::Buffer; 2],
+    /// The slot the next batch uses.
+    slot: usize,
+    /// Scratch vectors of `draw`, kept to avoid allocating per batch.
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    lists: Vec<u32>,
+    fill: Vec<u32>,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -130,6 +140,9 @@ impl Gpu {
         let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 5, 20)?;
         let primitives = vulkan.buffer(bytes, Memory::Device)?;
         let bins = vulkan.buffer(bytes, Memory::Device)?;
+        let slot_bytes = draw::SLOT_BYTES as u64;
+        let batch_staging =
+            [vulkan.buffer(slot_bytes, Memory::Host)?, vulkan.buffer(slot_bytes, Memory::Host)?];
         let palettes = vulkan.buffer((draw::PALETTES * 1024) as u64, Memory::Device)?;
         let table_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
         staging.write(0, &table_bytes);
@@ -162,6 +175,12 @@ impl Gpu {
             primitives,
             palettes,
             bins,
+            batch_staging,
+            slot: 0,
+            bytes: Vec::new(),
+            offsets: Vec::new(),
+            lists: Vec::new(),
+            fill: Vec::new(),
         })
     }
 
