@@ -111,11 +111,11 @@ crates/frontend  `--renderer cpu|gpu`; GPU falls back to CPU (with a
 
 ## Milestones (each a PR, each checked on traces)
 
-0. **Prerequisites.** Approve the `unsafe` exemption for `crates/gpu`
-   (CLAUDE.md). Pick the shader toolchain: GLSL compiled with `glslang`
-   (Vulkan SDK needed on the build machine) or WGSL through `naga` (pure
-   Rust; check it covers subgroups and 8/16-bit storage). CI must build
-   it; CI machines have no GPU, so GPU tests skip without a device.
+0. **Prerequisites.** Done: the `unsafe` exemption for `crates/gpu` is
+   in CLAUDE.md, and shaders are WGSL compiled by `naga` at build time
+   (pure Rust, so CI compiles and validates them; it supports the `i64`
+   the planes need and subgroups). CI has no GPU: GPU tests skip without
+   a Vulkan device.
 1. **`Renderer` trait** in `crates/gs` with the current rasterizer as
    `CpuRenderer`. No behaviour change: every trace hash stays the same.
 2. **Fixed-point GS arithmetic** in the CPU renderer (see above). Done;
@@ -124,6 +124,11 @@ crates/frontend  `--renderer cpu|gpu`; GPU falls back to CPU (with a
 3. **`crates/gpu` skeleton:** instance/device selection, the memory
    buffer, uploads/downloads/local copies and display reads on the GPU,
    draws still on the CPU. Trace replays must match the CPU mode.
+   *First half done:* the crate (`ash`, loaded at run time; WGSL shaders
+   compiled and validated by `naga` at build time, no SDK), GS memory on
+   the GPU, and `PSMCT32` uploads swizzled by a shader that matches
+   `LocalMemory::write` word for word. Next: the other formats, local
+   copies, downloads, and a `GpuRenderer` behind `--renderer gpu`.
 4. **Untextured triangles and sprites** (flat and Gouraud), depth test
    and write, scissor, frame masks, in compute with tile binning.
 5. **Texturing:** the formats SOCOM uses first (`T8` + CLUT, `CT32`,

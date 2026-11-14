@@ -1,0 +1,35 @@
+[package]
+name = "ps2-gpu"
+description = "Vulkan compute backend for the PS2 emulator's GS (see docs/gpu-renderer.md)"
+version.workspace = true
+edition.workspace = true
+# naga needs 1.87 and ps2-gs's `if let` chains 1.88 (the workspace's 1.85
+# predates both).
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Loaded at run time (`Entry::load`): builds and tests run without Vulkan.
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+ps2-gs = { path = "../gs" }
+
+[build-dependencies]
+# Compiles and validates the WGSL shaders to SPIR-V: no SDK needed.
+naga = { version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }
+
+# Not `workspace = true`: the workspace forbids unsafe code, and every
+# Vulkan call needs it. Everything else matches the workspace; unsafe
+# stays denied outside `vk.rs`, which opts in explicitly.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+cast_lossless = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+undocumented_unsafe_blocks = "deny"
