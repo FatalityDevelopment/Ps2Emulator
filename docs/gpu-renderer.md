@@ -127,8 +127,12 @@ crates/frontend  `--renderer cpu|gpu`; GPU falls back to CPU (with a
    *First half done:* the crate (`ash`, loaded at run time; WGSL shaders
    compiled and validated by `naga` at build time, no SDK), GS memory on
    the GPU, and `PSMCT32` uploads swizzled by a shader that matches
-   `LocalMemory::write` word for word. Next: the other formats, local
-   copies, downloads, and a `GpuRenderer` behind `--renderer gpu`.
+   `LocalMemory::write` word for word. *Second half done:* every storage
+   format (`memory::Layout` describes the addressing as data), pixel
+   reads, and local copies (refused when source and destination share a
+   page), all matching the CPU. The `GpuRenderer` itself moves to
+   milestone 4: with drawing still on the CPU it would only shuttle
+   memory between the two.
 4. **Untextured triangles and sprites** (flat and Gouraud), depth test
    and write, scissor, frame masks, in compute with tile binning.
 5. **Texturing:** the formats SOCOM uses first (`T8` + CLUT, `CT32`,
