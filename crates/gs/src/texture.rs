@@ -113,6 +113,24 @@ impl std::fmt::Debug for Clut {
 }
 
 impl Clut {
+    /// Encodes the CLUT (the expanded palette is rebuilt when needed).
+    pub(crate) fn save(&self, w: &mut crate::trace::Writer) {
+        for &entry in self.ram.iter() {
+            w.u16(entry);
+        }
+        w.u32(self.cbp[0]);
+        w.u32(self.cbp[1]);
+    }
+
+    pub(crate) fn restore(r: &mut crate::trace::Reader) -> Result<Self, String> {
+        let mut clut = Self::default();
+        for entry in clut.ram.iter_mut() {
+            *entry = r.u16()?;
+        }
+        clut.cbp = [r.u32()?, r.u32()?];
+        Ok(clut)
+    }
+
     /// Applies a `TEX0`/`TEX2` write: loads the CLUT from local memory if
     /// `CLD` asks for it (only for indexed formats, as PCSX2 checks).
     pub(crate) fn write_tex0(&mut self, tex0: Tex0, texclut: u64, memory: &LocalMemory) {

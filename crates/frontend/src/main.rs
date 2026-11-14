@@ -36,8 +36,11 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    if args.command == Command::BenchGs {
-        bench_gs(args.steps);
+    if let Command::BenchGs { trace } = &args.command {
+        match trace {
+            Some(path) => replay_gs(path, args.steps)?,
+            None => bench_gs(args.steps),
+        }
         return Ok(());
     }
     if args.command == Command::BenchVu {
@@ -58,7 +61,7 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
-        Command::BenchGs | Command::BenchVu => unreachable!("handled above"),
+        Command::BenchGs { .. } | Command::BenchVu => unreachable!("handled above"),
     };
     if args.interpreter {
         system.set_recompiler(false);
@@ -84,7 +87,7 @@ fn run(args: &Args) -> Result<(), String> {
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs | Command::BenchVu => None,
+            Command::Bench | Command::BenchGs { .. } | Command::BenchVu => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name)?;
@@ -122,6 +125,32 @@ fn bench_gs(frames: u64) {
         frames as f64 / seconds,
         seconds * 1e9 / pixels as f64
     );
+}
+
+/// Replays the GS trace at `path` `runs` times and prints the time per
+/// field and a hash of local memory at the end, which a change to the
+/// rasterizer must leave as it was.
+fn replay_gs(path: &Path, runs: u64) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let trace =
+        ps2_gs::Trace::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let fields = trace.fields().max(1);
+    println!("{}: {fields} fields, {} inputs", path.display(), trace.inputs.len());
+    for run in 1..=runs {
+        let started = Instant::now();
+        let gs = trace.replay();
+        let seconds = started.elapsed().as_secs_f64();
+        // FNV-1a over local memory.
+        let hash = gs.memory.words().iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &word| {
+            (hash ^ u64::from(word)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        println!(
+            "replay {run}: {seconds:.3}s ({:.2} ms/field), memory {hash:016x}, {} primitives",
+            seconds * 1e3 / fields as f64,
+            gs.draw.drawn
+        );
+    }
+    Ok(())
 }
 
 /// Runs the VU benchmark program `runs` times and prints the interpreter
