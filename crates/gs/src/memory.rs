@@ -841,6 +841,12 @@ impl LocalMemory {
         &self.words[..]
     }
 
+    /// The raw words, writable: for a renderer that keeps memory elsewhere
+    /// and brings parts of this copy up to date.
+    pub fn raw_words_mut(&mut self) -> &mut [u32] {
+        &mut self.words[..]
+    }
+
     /// Replaces every word (tools comparing renderers, save states).
     ///
     /// # Panics
