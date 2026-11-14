@@ -8,14 +8,26 @@
 use ps2_jit::{Label, Op, Temp, Width};
 
 use super::{
-    BRANCH_TAKEN, BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, DELAY_SLOT,
+    BRANCH_TAKEN, BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, COP1_USABLE,
+    DELAY_SLOT,
 };
-use crate::{Instruction, cpu::sign_extend32};
+use crate::{
+    Instruction,
+    cpu::{FPU_SLOT, HI_SLOT, LO_SLOT, sign_extend32},
+    fpu::{self, FCR0_REVISION, FCR31_WRITABLE, SIGN, flag},
+};
 
 const A: Temp = Temp(0);
 const B: Temp = Temp(1);
 const C: Temp = Temp(2);
 const D: Temp = Temp(3);
+
+/// Slot of FPR `n`.
+const fn fpr(n: usize) -> usize {
+    FPU_SLOT + n
+}
+/// Slot of FCR31.
+const FCR31: usize = FPU_SLOT + fpu::FCR31;
 
 /// Return address register of `JAL` and the linking branches.
 const RA: usize = 31;
@@ -88,6 +100,10 @@ enum Condition {
     GreaterThanZero,
     LessThanZero,
     GreaterOrEqualZero,
+    /// The FPU condition flag is clear (`BC1F`).
+    FpuFalse,
+    /// The FPU condition flag is set (`BC1T`).
+    FpuTrue,
 }
 
 /// Where a branch goes.
@@ -142,6 +158,13 @@ impl Branch {
             },
             0x02 => jump(Destination::Region, None),
             0x03 => jump(Destination::Region, Some(RA)),
+            0x11 if i.rs() == 0x08 => match i.rt() {
+                0x00 => branch(FpuFalse, false, None),
+                0x01 => branch(FpuTrue, false, None),
+                0x02 => branch(FpuFalse, true, None),
+                0x03 => branch(FpuTrue, true, None),
+                _ => return None,
+            },
             0x04 => branch(Equal, false, None),
             0x05 => branch(NotEqual, false, None),
             0x06 => branch(LessOrEqualZero, false, None),
@@ -373,6 +396,14 @@ impl Builder {
                 }
                 // SYNC: memory ordering is always strict.
                 0x0f => {}
+                // MFHI, MTHI, MFLO, MTLO
+                0x10 => self.move_from(rd, HI_SLOT),
+                0x11 => self.move_to(HI_SLOT, i.rs()),
+                0x12 => self.move_from(rd, LO_SLOT),
+                0x13 => self.move_to(LO_SLOT, i.rs()),
+                // MULT, MULTU
+                0x18 => self.multiply(i, 0, true, false),
+                0x19 => self.multiply(i, 0, false, false),
                 // DSLLV, DSRLV, DSRAV
                 0x14 => {
                     self.shift_by(i, None, 0x3f, Op::ShiftLeftBy);
@@ -478,6 +509,23 @@ impl Builder {
                 self.immediate(i, i.simm64(), Op::Add);
                 self.set(rt, A);
             }
+            0x11 => return self.cop1(i, exit),
+            0x1c => match i.funct() {
+                // MADD, MADDU
+                0x00 => self.multiply(i, 0, true, true),
+                0x01 => self.multiply(i, 0, false, true),
+                // MFHI1, MTHI1, MFLO1, MTLO1
+                0x10 => self.move_from(rd, HI_SLOT + 1),
+                0x11 => self.move_to(HI_SLOT + 1, i.rs()),
+                0x12 => self.move_from(rd, LO_SLOT + 1),
+                0x13 => self.move_to(LO_SLOT + 1, i.rs()),
+                // MULT1, MULTU1, MADD1, MADDU1
+                0x18 => self.multiply(i, 1, true, false),
+                0x19 => self.multiply(i, 1, false, false),
+                0x20 => self.multiply(i, 1, true, true),
+                0x21 => self.multiply(i, 1, false, true),
+                _ => return false,
+            },
             0x1e => self.load_quad(i, exit),
             0x1f => self.store_quad(i, exit),
             0x20 => self.load(i, Width::Byte, true, exit),
@@ -491,8 +539,228 @@ impl Builder {
             0x2b => self.store(i, Width::Word, exit),
             // CACHE and PREF: caches are not modelled.
             0x2f | 0x33 => {}
+            0x31 => {
+                // LWC1
+                self.require_cop1(exit);
+                self.address(i);
+                self.require_ram(4, exit);
+                self.op(Op::LoadMemory { temp: B, address: A, width: Width::Word, signed: false });
+                self.op(Op::Store(fpr(rt), B));
+            }
             0x37 => self.load(i, Width::Double, false, exit),
+            0x39 => {
+                // SWC1
+                self.require_cop1(exit);
+                self.address(i);
+                self.require_ram(4, exit);
+                self.require_data_line(exit);
+                self.op(Op::Load(B, fpr(rt)));
+                self.op(Op::StoreMemory { address: A, value: B, width: Width::Word });
+            }
             0x3f => self.store(i, Width::Double, exit),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `GPR[rd] = state[slot]` (`MFHI` and the like).
+    fn move_from(&mut self, rd: usize, slot: usize) {
+        self.op(Op::Load(A, slot));
+        self.set(rd, A);
+    }
+
+    /// `state[slot] = GPR[rs]` (`MTHI` and the like).
+    fn move_to(&mut self, slot: usize, rs: usize) {
+        self.get(A, rs);
+        self.op(Op::Store(slot, A));
+    }
+
+    /// `MULT`/`MULTU` (and `MADD`/`MADDU` with `accumulate`) on pipeline
+    /// `pipe`: the 64-bit result splits into sign-extended words in the
+    /// pipeline's halves of LO and HI, and LO's goes to `rd` too.
+    fn multiply(&mut self, i: Instruction, pipe: usize, signed: bool, accumulate: bool) {
+        let extend = if signed { Op::SignExtend32 } else { Op::ZeroExtend32 };
+        self.get(A, i.rs());
+        self.op(extend(A));
+        self.get(B, i.rt());
+        self.op(extend(B));
+        self.op(Op::Mul(A, B));
+        if accumulate {
+            // HI:LO from the low words of the pipeline's halves.
+            self.op(Op::Load(C, LO_SLOT + pipe));
+            self.op(Op::ZeroExtend32(C));
+            self.op(Op::Load(D, HI_SLOT + pipe));
+            self.op(Op::ShiftLeft(D, 32));
+            self.op(Op::Or(C, D));
+            self.op(Op::Add(A, C));
+        }
+        self.op(Op::Move(B, A));
+        self.op(Op::SignExtend32(B));
+        self.op(Op::Store(LO_SLOT + pipe, B));
+        self.op(Op::ShiftRight(A, 32));
+        self.op(Op::SignExtend32(A));
+        self.op(Op::Store(HI_SLOT + pipe, A));
+        self.set(i.rd(), B);
+    }
+
+    /// Leaves through `exit` unless COP1 is usable (the interpreter then
+    /// raises the exception).
+    fn require_cop1(&mut self, exit: Label) {
+        self.op(Op::Load(A, COP1_USABLE));
+        self.op(Op::JumpIfZero(A, exit));
+    }
+
+    /// `FCR31 = FCR31 & !flags | temp << bit` for a 0/1 `temp` (`bit` is
+    /// that of `flags`, or `flags` is cleared when `temp` is `None`).
+    fn set_fcr31(&mut self, flags: u32, value: Option<Temp>) {
+        self.op(Op::Load(C, FCR31));
+        self.op(Op::Const(D, u64::from(!flags)));
+        self.op(Op::And(C, D));
+        if let Some(value) = value {
+            self.op(Op::ShiftLeft(value, flags.trailing_zeros() as u8));
+            self.op(Op::Or(C, value));
+        }
+        self.op(Op::Store(FCR31, C));
+    }
+
+    /// `temp` = FPR `reg` as a signed key ordered like the PS2 operand it
+    /// holds (see `fpu::operand`): zero and denormals are 0 whatever their
+    /// sign, an all-ones exponent is the largest magnitude, and otherwise
+    /// the magnitude bits, negated for a negative value. Uses `C` and `D`.
+    fn float_key(&mut self, temp: Temp, reg: usize) {
+        let (nonzero, normal, done) = (self.label(), self.label(), self.label());
+        self.op(Op::Load(temp, fpr(reg)));
+        self.op(Op::Move(C, temp));
+        self.op(Op::Const(D, 0x7f80_0000));
+        self.op(Op::And(C, D));
+        self.op(Op::JumpIfNotZero(C, nonzero));
+        self.op(Op::Const(temp, 0));
+        self.op(Op::Jump(done));
+        self.op(Op::Label(nonzero));
+        self.op(Op::Xor(C, D));
+        self.op(Op::JumpIfNotZero(C, normal));
+        self.op(Op::Const(D, u64::from(SIGN)));
+        self.op(Op::And(temp, D));
+        self.op(Op::Const(D, 0x7f7f_ffff));
+        self.op(Op::Or(temp, D));
+        self.op(Op::Label(normal));
+        self.op(Op::Move(C, temp));
+        self.op(Op::ShiftRight(C, 31));
+        self.op(Op::Const(D, u64::from(!SIGN)));
+        self.op(Op::And(temp, D));
+        self.op(Op::JumpIfZero(C, done));
+        self.op(Op::Const(C, 0));
+        self.op(Op::Sub(C, temp));
+        self.op(Op::Move(temp, C));
+        self.op(Op::Label(done));
+    }
+
+    /// COP1 (opcode 0x11), but for the arithmetic (left to the interpreter).
+    fn cop1(&mut self, i: Instruction, exit: Label) -> bool {
+        let (rt, fs, ft, fd) = (i.rt(), i.fs(), i.ft(), i.fd());
+        self.require_cop1(exit);
+        match i.rs() {
+            // MFC1
+            0x00 => {
+                self.op(Op::Load(A, fpr(fs)));
+                self.set32(rt, A);
+            }
+            // CFC1
+            0x02 => {
+                match fs {
+                    31 => self.op(Op::Load(A, FCR31)),
+                    0 => self.op(Op::Const(A, u64::from(FCR0_REVISION))),
+                    _ => self.op(Op::Const(A, 0)),
+                }
+                self.set32(rt, A);
+            }
+            // MTC1
+            0x04 => {
+                self.get(A, rt);
+                self.op(Op::ZeroExtend32(A));
+                self.op(Op::Store(fpr(fs), A));
+            }
+            // CTC1
+            0x06 => {
+                if fs == 31 {
+                    self.get(A, rt);
+                    self.op(Op::Const(B, u64::from(FCR31_WRITABLE)));
+                    self.op(Op::And(A, B));
+                    self.op(Op::Load(C, FCR31));
+                    self.op(Op::Const(B, u64::from(!FCR31_WRITABLE)));
+                    self.op(Op::And(C, B));
+                    self.op(Op::Or(A, C));
+                    self.op(Op::Store(FCR31, A));
+                }
+            }
+            0x10 => match i.funct() {
+                // ABS.S, NEG.S: bitwise, clearing O and U.
+                0x05 | 0x07 => {
+                    self.set_fcr31(flag::O | flag::U, None);
+                    self.op(Op::Load(A, fpr(fs)));
+                    if i.funct() == 0x05 {
+                        self.op(Op::Const(B, u64::from(!SIGN)));
+                        self.op(Op::And(A, B));
+                    } else {
+                        self.op(Op::Const(B, u64::from(SIGN)));
+                        self.op(Op::Xor(A, B));
+                    }
+                    self.op(Op::Store(fpr(fd), A));
+                }
+                // MOV.S
+                0x06 => {
+                    self.op(Op::Load(A, fpr(fs)));
+                    self.op(Op::Store(fpr(fd), A));
+                }
+                // MAX.S, MIN.S: raw bits compared as sign-magnitude
+                // integers, clearing O and U.
+                0x28 | 0x29 => {
+                    self.set_fcr31(flag::O | flag::U, None);
+                    let keep = self.label();
+                    self.op(Op::Load(A, fpr(fs)));
+                    self.op(Op::SignExtend32(A));
+                    self.op(Op::Load(B, fpr(ft)));
+                    self.op(Op::SignExtend32(B));
+                    // Both negative: the other way round.
+                    self.op(Op::Move(C, A));
+                    self.op(Op::And(C, B));
+                    self.op(Op::ShiftRight(C, 63));
+                    self.op(Op::Move(D, A));
+                    self.op(Op::SetLess(D, B));
+                    self.op(Op::Xor(D, C));
+                    if i.funct() == 0x29 {
+                        self.op(Op::Const(C, 1));
+                        self.op(Op::Xor(D, C));
+                    }
+                    self.op(Op::JumpIfZero(D, keep));
+                    self.op(Op::Move(A, B));
+                    self.op(Op::Label(keep));
+                    self.op(Op::ZeroExtend32(A));
+                    self.op(Op::Store(fpr(fd), A));
+                }
+                // C.F.S
+                0x30 => self.set_fcr31(flag::C, None),
+                // C.EQ.S, C.LT.S, C.LE.S
+                0x32 | 0x34 | 0x36 => {
+                    self.float_key(A, fs);
+                    self.float_key(B, ft);
+                    match i.funct() {
+                        0x32 => {
+                            self.op(Op::Xor(A, B));
+                            self.op(Op::Const(B, 1));
+                            self.op(Op::SetLessUnsigned(A, B));
+                        }
+                        0x34 => self.op(Op::SetLess(A, B)),
+                        _ => {
+                            self.op(Op::SetLess(B, A));
+                            self.op(Op::Const(A, 1));
+                            self.op(Op::Xor(A, B));
+                        }
+                    }
+                    self.set_fcr31(flag::C, Some(A));
+                }
+                _ => return false,
+            },
             _ => return false,
         }
         true
@@ -596,9 +864,22 @@ impl Builder {
     ) -> bool {
         use Condition::*;
         let slot = pc.wrapping_add(4);
+        if matches!(branch.condition, FpuFalse | FpuTrue) {
+            let exit = self.stub(Stub::Return { count: k, pc });
+            self.require_cop1(exit);
+        }
         // Decide first: the link may overwrite an operand.
         match branch.condition {
             Always => self.op(Op::Const(A, 1)),
+            FpuFalse | FpuTrue => {
+                self.op(Op::Load(A, FCR31));
+                self.op(Op::ShiftRight(A, flag::C.trailing_zeros() as u8));
+                self.op(Op::Const(B, 1));
+                self.op(Op::And(A, B));
+                if branch.condition == FpuFalse {
+                    self.op(Op::Xor(A, B));
+                }
+            }
             Equal | NotEqual => {
                 self.binary(i, Op::Xor);
                 if branch.condition == Equal {

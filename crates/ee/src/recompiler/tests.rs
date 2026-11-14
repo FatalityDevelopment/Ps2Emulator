@@ -148,11 +148,48 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
             let rt = if op == 0x1f || op >= 0x28 && op != 0x37 { src(rng) } else { dest(rng) };
             i(op, base, rt, offset)
         }
+        // Multiplies, HI/LO and the FPU's moves, loads, stores and compares.
+        80..=87 => {
+            let (fs, ft, fd) = (rng.below(32), rng.below(32), rng.below(32));
+            let cop1 = |rs: u32, rt: u32, fs: u32, fd: u32, funct: u32| {
+                (0x11 << 26) | r(rs, rt, fs, fd, funct)
+            };
+            match rng.below(4) {
+                0 => {
+                    let funct = rng.pick(&[0x10, 0x11, 0x12, 0x13, 0x18, 0x19]);
+                    r(src(rng), src(rng), dest(rng), 0, funct)
+                }
+                1 => {
+                    let funct =
+                        rng.pick(&[0x00, 0x01, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x20, 0x21]);
+                    (0x1c << 26) | r(src(rng), src(rng), dest(rng), 0, funct)
+                }
+                2 => match rng.below(5) {
+                    0 => cop1(0x00, dest(rng), fs, 0, 0),
+                    1 => cop1(0x04, src(rng), fs, 0, 0),
+                    2 => cop1(0x02, dest(rng), rng.pick(&[0, 31, 5]), 0, 0),
+                    3 => cop1(0x06, src(rng), 31, 0, 0),
+                    _ => {
+                        let op = rng.pick(&[0x31, 0x39]);
+                        let mut offset = rng.below(64) * 4;
+                        if rng.below(16) == 0 {
+                            offset += 2;
+                        }
+                        i(op, rng.pick(&BASES), ft, offset)
+                    }
+                },
+                _ => {
+                    let funct = rng.pick(&[0x05, 0x06, 0x07, 0x28, 0x29, 0x30, 0x32, 0x34, 0x36]);
+                    cop1(0x10, ft, fs, fd, funct)
+                }
+            }
+        }
         // Branches and jumps inside the program.
-        80..=93 => {
+        88..=95 => {
             let target = rng.below(u64::from(len));
             let offset = target.wrapping_sub(at + 1);
-            match rng.below(8) {
+            match rng.below(9) {
+                8 => (0x11 << 26) | (0x08 << 21) | (rng.below(4) << 16) | (offset & 0xffff),
                 0 => (0x02 << 26) | (((CODE & 0x0fff_ffff) >> 2) + target),
                 1 => (0x03 << 26) | (((CODE & 0x0fff_ffff) >> 2) + target),
                 2 => r(31, 0, 0, 0, 0x08),
@@ -166,12 +203,12 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
                 }
             }
         }
-        // Instructions left to the interpreter: MULT, MFLO, PADDW, DIVU.
+        // Instructions left to the interpreter: PADDW, DIVU, ADD.S, MADD.S.
         _ => rng.pick(&[
-            r(1, 2, 0, 0, 0x18),
-            r(0, 0, 3, 0, 0x12),
             (0x1c << 26) | r(4, 5, 6, 0x00, 0x08),
             r(3, 4, 0, 0, 0x1b),
+            (0x11 << 26) | r(0x10, 2, 1, 3, 0x00),
+            (0x11 << 26) | r(0x10, 5, 4, 6, 0x1c),
         ]),
     }
 }
@@ -190,6 +227,19 @@ fn machine(program: &[u32], rng: &mut Rng) -> (Ee, CountingBus) {
     ee.set_gpr(21, 0x7000_0000);
     ee.set_gpr(22, u128::from(CODE));
     ee.set_gpr(31, u128::from(CODE));
+    // FPRs with the values PS2 floats treat specially; now and then COP1
+    // unusable.
+    let specials =
+        [0, 0x8000_0000, 1, 0x8000_0001, 0x7f80_0000, 0xff80_0001, 0x3f80_0000, 0xbf80_0000];
+    for n in 0..32 {
+        let value = if rng.below(2) == 0 { rng.pick(&specials) } else { rng.next() as u32 };
+        ee.fpu_mut().set_reg(n, value);
+    }
+    ee.fpu_mut().set_acc(rng.next() as u32);
+    ee.fpu_mut().set_control(31, rng.next() as u32);
+    if rng.below(8) == 0 {
+        ee.cop0.write(reg::STATUS, STATUS_KERNEL & !(1 << 29));
+    }
     // Settle COP0's event time, which starts out due.
     ee.cop0.service();
     (ee, bus)
@@ -296,7 +346,7 @@ fn linked_blocks_run_without_returning() {
         0,                     // nop
         i(0x05, 2, 0, 0xfffc), // bnez  v0, loop
         0,                     // nop
-        r(2, 3, 0, 0, 0x18),   // mult  v0, v1 (interpreted: the chain ends)
+        r(2, 3, 0, 0, 0x1a),   // div   v0, v1 (interpreted: the chain ends)
     ];
     let mut rng = Rng(3);
     let (mut ee, mut bus) = machine(&program, &mut rng);

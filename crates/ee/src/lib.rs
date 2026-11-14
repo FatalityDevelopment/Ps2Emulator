@@ -31,6 +31,6 @@ pub use cpu::{Ee, SCRATCHPAD_SIZE};
 pub use disasm::disassemble;
 pub use error::EeError;
 pub use exception::Exception;
-pub use fpu::Fpu;
+pub use fpu::{Fpu, FpuMut};
 pub use instruction::Instruction;
 pub use recompiler::{CODE_LINE_SIZE, CODE_PAGE_SIZE, Recompiler};

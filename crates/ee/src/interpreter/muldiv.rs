@@ -43,8 +43,8 @@ impl Ee {
     /// The 64-bit value `HI:LO` formed from the low words of a pipeline.
     fn hilo_accumulator(&self, pipe: usize) -> u64 {
         let shift = 64 * pipe;
-        let lo = (self.lo >> shift) as u32;
-        let hi = (self.hi >> shift) as u32;
+        let lo = (self.lo() >> shift) as u32;
+        let hi = (self.hi() >> shift) as u32;
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
@@ -58,11 +58,11 @@ impl Ee {
     /// Writes sign-extended words into one pipeline's half of LO and HI.
     pub(super) fn set_hilo(&mut self, pipe: usize, lo: u32, hi: u32) {
         if pipe == 0 {
-            self.lo = with_low64(self.lo, sext(lo));
-            self.hi = with_low64(self.hi, sext(hi));
+            self.set_lo(with_low64(self.lo(), sext(lo)));
+            self.set_hi(with_low64(self.hi(), sext(hi)));
         } else {
-            self.lo = with_high64(self.lo, sext(lo));
-            self.hi = with_high64(self.hi, sext(hi));
+            self.set_lo(with_high64(self.lo(), sext(lo)));
+            self.set_hi(with_high64(self.hi(), sext(hi)));
         }
     }
 }

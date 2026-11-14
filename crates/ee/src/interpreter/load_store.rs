@@ -89,13 +89,13 @@ impl Ee {
             return;
         }
         if let Some(value) = self.load::<u32, B>(bus, self.effective_address(i)) {
-            self.fpu.set_reg(i.ft(), value);
+            self.fpu_mut().set_reg(i.ft(), value);
         }
     }
 
     pub(super) fn op_swc1<B: Bus>(&mut self, bus: &mut B, i: Instruction) {
         if self.require_coprocessor(1) {
-            let value = self.fpu.reg(i.ft());
+            let value = self.fpu().reg(i.ft());
             self.store(bus, self.effective_address(i), value);
         }
     }

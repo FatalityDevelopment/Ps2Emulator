@@ -25,9 +25,9 @@ pub(crate) mod flag {
     pub(crate) const C: u32 = 1 << 23;
 }
 
-const FCR0_REVISION: u32 = 0x2e30;
+pub(crate) const FCR0_REVISION: u32 = 0x2e30;
 const FCR31_RESET: u32 = 0x0100_0001;
-const FCR31_WRITABLE: u32 =
+pub(crate) const FCR31_WRITABLE: u32 =
     flag::C | flag::I | flag::D | flag::O | flag::U | flag::SI | flag::SD | flag::SO | flag::SU;
 
 pub(crate) const SIGN: u32 = 0x8000_0000;
@@ -36,59 +36,116 @@ const MAX_MAGNITUDE: u32 = 0x7f7f_ffff;
 /// Smallest magnitude that overflows the PS2 float range (2^128).
 const OVERFLOW_THRESHOLD: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
 
-/// COP1 register file.
-#[derive(Debug, Clone)]
-pub struct Fpu {
-    regs: [u32; 32],
-    acc: u32,
-    fcr31: u32,
+/// Slots of `Ee::state` the FPU occupies: the 32 FPRs, then `ACC`, then
+/// FCR31, each in the low word of its slot (so compiled code reaches them
+/// like the GPRs).
+pub(crate) const FPU_SLOTS: usize = 34;
+/// Slot of `ACC`, from the first FPU slot.
+pub(crate) const ACC: usize = 32;
+/// Slot of FCR31, from the first FPU slot.
+pub(crate) const FCR31: usize = 33;
+/// FCR31 at reset.
+pub(crate) const FCR31_RESET_VALUE: u32 = FCR31_RESET;
+
+/// COP1 register file (see [`crate::Ee::fpu`]).
+#[derive(Clone, Copy)]
+pub struct Fpu<'a> {
+    slots: &'a [u64; FPU_SLOTS],
 }
 
-impl Default for Fpu {
-    fn default() -> Self {
-        Self { regs: [0; 32], acc: 0, fcr31: FCR31_RESET }
+/// Mutable COP1 register file (see [`crate::Ee::fpu_mut`]).
+pub struct FpuMut<'a> {
+    slots: &'a mut [u64; FPU_SLOTS],
+}
+
+impl<'a> Fpu<'a> {
+    pub(crate) fn new(slots: &'a [u64; FPU_SLOTS]) -> Self {
+        Self { slots }
     }
-}
 
-impl Fpu {
     /// Raw bits of FPR `index`.
     pub fn reg(&self, index: usize) -> u32 {
-        self.regs[index]
-    }
-
-    /// Sets the raw bits of FPR `index`.
-    pub fn set_reg(&mut self, index: usize, bits: u32) {
-        self.regs[index] = bits;
+        self.slots[index] as u32
     }
 
     /// Raw bits of the accumulator `ACC`.
     pub fn acc(&self) -> u32 {
-        self.acc
-    }
-
-    pub(crate) fn set_acc(&mut self, bits: u32) {
-        self.acc = bits;
+        self.slots[ACC] as u32
     }
 
     /// Control register as read by `CFC1`.
     pub fn control(&self, index: usize) -> u32 {
         match index {
             0 => FCR0_REVISION,
-            31 => self.fcr31,
+            31 => self.slots[FCR31] as u32,
             _ => 0,
-        }
-    }
-
-    /// Control register write as done by `CTC1`.
-    pub fn set_control(&mut self, index: usize, value: u32) {
-        if index == 31 {
-            self.fcr31 = (self.fcr31 & !FCR31_WRITABLE) | (value & FCR31_WRITABLE);
         }
     }
 
     /// Value of the condition flag tested by `BC1T`/`BC1F`.
     pub fn condition(&self) -> bool {
-        self.fcr31 & flag::C != 0
+        self.control(31) & flag::C != 0
+    }
+
+    /// FPR `index` as an operand value (see [`operand`]).
+    pub(crate) fn value(&self, index: usize) -> f64 {
+        operand(self.reg(index))
+    }
+
+    pub(crate) fn acc_value(&self) -> f64 {
+        operand(self.acc())
+    }
+}
+
+impl std::fmt::Debug for Fpu<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fpu")
+            .field("regs", &std::array::from_fn::<u32, 32, _>(|n| self.reg(n)))
+            .field("acc", &self.acc())
+            .field("fcr31", &self.control(31))
+            .finish()
+    }
+}
+
+impl<'a> FpuMut<'a> {
+    pub(crate) fn new(slots: &'a mut [u64; FPU_SLOTS]) -> Self {
+        Self { slots }
+    }
+
+    fn view(&self) -> Fpu<'_> {
+        Fpu { slots: self.slots }
+    }
+
+    /// Raw bits of FPR `index`.
+    pub fn reg(&self, index: usize) -> u32 {
+        self.view().reg(index)
+    }
+
+    /// Sets the raw bits of FPR `index`.
+    pub fn set_reg(&mut self, index: usize, bits: u32) {
+        self.slots[index] = u64::from(bits);
+    }
+
+    /// Raw bits of the accumulator `ACC`.
+    pub fn acc(&self) -> u32 {
+        self.view().acc()
+    }
+
+    pub(crate) fn set_acc(&mut self, bits: u32) {
+        self.slots[ACC] = u64::from(bits);
+    }
+
+    /// Control register as read by `CFC1`.
+    pub fn control(&self, index: usize) -> u32 {
+        self.view().control(index)
+    }
+
+    /// Control register write as done by `CTC1`.
+    pub fn set_control(&mut self, index: usize, value: u32) {
+        if index == 31 {
+            let fcr31 = self.control(31);
+            self.slots[FCR31] = u64::from((fcr31 & !FCR31_WRITABLE) | (value & FCR31_WRITABLE));
+        }
     }
 
     pub(crate) fn set_condition(&mut self, value: bool) {
@@ -96,31 +153,21 @@ impl Fpu {
     }
 
     pub(crate) fn set_flags(&mut self, flags: u32, value: bool) {
-        if value {
-            self.fcr31 |= flags;
-        } else {
-            self.fcr31 &= !flags;
-        }
-    }
-
-    /// FPR `index` as an operand value (see [`operand`]).
-    pub(crate) fn value(&self, index: usize) -> f64 {
-        operand(self.regs[index])
-    }
-
-    pub(crate) fn acc_value(&self) -> f64 {
-        operand(self.acc)
+        let fcr31 = self.control(31);
+        let fcr31 = if value { fcr31 | flags } else { fcr31 & !flags };
+        self.slots[FCR31] = u64::from(fcr31);
     }
 
     /// Rounds `exact` into PS2 format, updating the O/U and sticky flags.
     pub(crate) fn round(&mut self, exact: f64) -> u32 {
-        self.fcr31 &= !(flag::O | flag::U);
+        let mut fcr31 = self.control(31) & !(flag::O | flag::U);
         let (bits, status) = round_toward_zero(exact);
         match status {
-            Rounding::Overflow => self.fcr31 |= flag::O | flag::SO,
-            Rounding::Underflow => self.fcr31 |= flag::U | flag::SU,
+            Rounding::Overflow => fcr31 |= flag::O | flag::SO,
+            Rounding::Underflow => fcr31 |= flag::U | flag::SU,
             Rounding::Exact => {}
         }
+        self.slots[FCR31] = u64::from(fcr31);
         bits
     }
 }
@@ -204,7 +251,9 @@ mod tests {
 
     #[test]
     fn control_register_writes_are_masked() {
-        let mut fpu = Fpu::default();
+        let mut slots = [0; FPU_SLOTS];
+        slots[FCR31] = u64::from(FCR31_RESET);
+        let mut fpu = FpuMut::new(&mut slots);
         fpu.set_control(31, 0xffff_ffff);
         assert_eq!(fpu.control(31), FCR31_RESET | FCR31_WRITABLE);
         assert_eq!(fpu.control(0), FCR0_REVISION);

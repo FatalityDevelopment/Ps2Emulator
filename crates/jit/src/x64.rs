@@ -154,6 +154,17 @@ impl Assembler {
         self.code.len()
     }
 
+    /// `imul destination, source` (64-bit, low half of the product).
+    pub(crate) fn imul(&mut self, destination: Reg, source: Reg) {
+        let (reg, rm) = (destination as u8, source as u8);
+        self.code.extend([
+            0x48 | ((reg >> 3) << 2) | (rm >> 3),
+            0x0f,
+            0xaf,
+            0xc0 | ((reg & 7) << 3) | (rm & 7),
+        ]);
+    }
+
     /// `mov destination, source`.
     pub(crate) fn mov(&mut self, destination: Reg, source: Reg) {
         self.register_form(0x89, source, destination);
@@ -465,6 +476,8 @@ mod tests {
             [0x49, 0xba, 0, 0, 0, 0, 0, 1, 0, 0]
         );
         assert_eq!(assemble(|a| a.jump_through(Reg::Rcx)), [0xff, 0x21]);
+        assert_eq!(assemble(|a| a.imul(Reg::Rax, Reg::Rdx)), [0x48, 0x0f, 0xaf, 0xc2]);
+        assert_eq!(assemble(|a| a.imul(Reg::R9, Reg::R11)), [0x4d, 0x0f, 0xaf, 0xcb]);
         assert_eq!(assemble(|a| a.jump_through(Reg::R11)), [0x41, 0xff, 0x23]);
         let mut assembler = Assembler::default();
         assembler.ret();
