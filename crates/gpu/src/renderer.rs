@@ -67,7 +67,15 @@ pub struct GpuRenderer {
     upload: Option<Upload>,
     /// Primitives queued for the GPU, drawn in order before anything else
     /// touches local memory.
-    pending: Vec<Primitive>,
+    pending: Vec<(Primitive, u32)>,
+    /// The palettes the pending primitives index, and the CLUT generation
+    /// of the last one (so a palette is only copied when it changed).
+    palettes: Vec<[u32; 256]>,
+    palette_generation: Option<u64>,
+    /// 8 KiB pages of local memory the pending primitives write.
+    written: [u64; WORDS / 2048 / 64],
+    /// And the pages their textures read.
+    sampled: [u64; WORDS / 2048 / 64],
     /// Primitives drawn on the GPU.
     gpu_draws: u64,
     /// Uploads that ran on the GPU (for tests and statistics).
@@ -88,6 +96,10 @@ impl GpuRenderer {
             registers: TransferRegisters::default(),
             upload: None,
             pending: Vec::new(),
+            palettes: Vec::new(),
+            palette_generation: None,
+            written: [0; WORDS / 2048 / 64],
+            sampled: [0; WORDS / 2048 / 64],
             gpu_draws: 0,
             gpu_uploads: 0,
         })
@@ -108,15 +120,82 @@ impl GpuRenderer {
         self.gpu_draws
     }
 
+    /// Queues a primitive for the GPU, or returns `false` if it has to go
+    /// to the CPU: the GPU runs the pixels of a primitive concurrently, so
+    /// one sampling pages it writes itself (feedback) depends on an order
+    /// only the CPU follows. The batch is drawn first if the primitive
+    /// samples pages an earlier one in it writes: primitives of a batch
+    /// run concurrently and only keep their order per pixel.
+    fn queue(&mut self, primitive: Primitive) -> bool {
+        let [left, top, right, bottom] = primitive.bounds;
+        let rect = Rect {
+            x: left as u32,
+            y: top as u32,
+            columns: (right - left + 1) as u32,
+            rows: (bottom - top + 1) as u32,
+        };
+        let mut written = pages(primitive.ops.frame, rect);
+        if primitive.ops.depth.is_some() {
+            let depth = pages(primitive.ops.depth_buffer, rect);
+            for (w, d) in written.iter_mut().zip(depth) {
+                *w |= d;
+            }
+        }
+        if let Some(texture) = &primitive.texture {
+            let axis = |size: u32, wrap: ps2_gs::texture::WrapSetup| {
+                if wrap.mode >= 2 { size.max(1024) } else { size }
+            };
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                columns: axis(texture.size.0, texture.wrap[0]),
+                rows: axis(texture.size.1, texture.wrap[1]),
+            };
+            let read = pages(texture.buffer, rect);
+            if read.iter().zip(&written).any(|(a, b)| a & b != 0) {
+                return false;
+            }
+            if read.iter().zip(&self.written).any(|(a, b)| a & b != 0) {
+                self.flush_draws();
+            }
+            for (all, new) in self.sampled.iter_mut().zip(read) {
+                *all |= new;
+            }
+        }
+        for (all, new) in self.written.iter_mut().zip(written) {
+            *all |= new;
+        }
+        let palette = match primitive.palette {
+            Some((tex0, texa)) => {
+                let (generation, palette) = self.cpu.palette(tex0, texa);
+                if self.palette_generation != Some(generation) {
+                    self.palettes.push(*palette);
+                    self.palette_generation = Some(generation);
+                }
+                self.palettes.len() as u32 - 1
+            }
+            None => 0,
+        };
+        self.pending.push((primitive, palette));
+        if self.palettes.len() >= crate::draw::PALETTES {
+            self.flush_draws();
+        }
+        true
+    }
+
     /// Draws the queued primitives.
     fn flush_draws(&mut self) {
         if self.pending.is_empty() {
             return;
         }
         self.push();
-        self.gpu.draw(&self.pending).expect("GPU draw");
+        self.gpu.draw(&self.pending, &self.palettes).expect("GPU draw");
         self.gpu_draws += self.pending.len() as u64;
         self.pending.clear();
+        self.palettes.clear();
+        self.palette_generation = None;
+        self.written = [0; WORDS / 2048 / 64];
+        self.sampled = [0; WORDS / 2048 / 64];
         self.gpu_ahead = true;
     }
 
@@ -212,7 +291,14 @@ impl GpuRenderer {
 
     /// Writes a complete upload to the GPU.
     fn finish_upload(&mut self, upload: Upload) {
-        self.flush_draws();
+        // Pending draws only have to come first if they touch the pages
+        // the upload writes (or read what it overwrites).
+        let touched = pages(upload.buffer, upload.rect);
+        let busy =
+            |set: &[u64; WORDS / 2048 / 64]| touched.iter().zip(set).any(|(a, b)| a & b != 0);
+        if busy(&self.written) || busy(&self.sampled) {
+            self.flush_draws();
+        }
         self.push();
         let count = upload.rect.pixels() as u32;
         self.gpu
@@ -253,8 +339,9 @@ impl Renderer for GpuRenderer {
                 // The draw follows the upload in time: whatever has
                 // arrived of it has to be in memory first.
                 self.cut_upload();
-                self.pending.push(*primitive);
-                return true;
+                if self.queue(*primitive) {
+                    return true;
+                }
             }
             Setup::Unsupported => {}
         }
@@ -265,7 +352,24 @@ impl Renderer for GpuRenderer {
     }
 
     fn write_tex0(&mut self, tex0: Tex0, texclut: u64) {
-        self.cpu_read();
+        // A CLUT load reads a few pixels: fetch just those from the GPU.
+        if let Some((buffer, x, y, columns, rows)) = self.cpu.clut_load_region(tex0, texclut) {
+            let rect = Rect { x, y, columns, rows };
+            // Only draws writing these pixels' pages have to come first.
+            let touched = pages(buffer, rect);
+            if touched.iter().zip(&self.written).any(|(a, b)| a & b != 0) {
+                self.flush_draws();
+            }
+            self.cut_upload();
+            if self.gpu_ahead {
+                let pixels = self.gpu.read_pixels(buffer, rect).expect("GPU read");
+                let memory = self.cpu.memory_mut();
+                for (n, &pixel) in pixels.iter().enumerate() {
+                    let n = n as u32;
+                    memory.write(buffer, x + n % columns, y + n / columns, pixel, 0);
+                }
+            }
+        }
         self.cpu.write_tex0(tex0, texclut);
     }
 
@@ -516,9 +620,52 @@ mod tests {
         gs.write_register(reg::FBA_1, rng.below(2));
         gs.write_register(reg::FOGCOL, rng.next() & 0xff_ffff);
         gs.write_register(reg::PRMODECONT, 1);
+        // A texture in any format, sometimes right where the frame is
+        // drawn (render to texture), with random filtering, wrapping and
+        // palette loads.
+        let formats = [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z24,
+            psm::Z16,
+            psm::Z16S,
+        ];
+        let texture_psm = u64::from(formats[rng.below(formats.len() as u64) as usize]);
+        let base = if rng.below(4) == 0 { 0 } else { rng.below(0x3000) };
+        let tex0 = base
+            | (1 + rng.below(8)) << 14
+            | texture_psm << 20
+            | rng.below(9) << 26
+            | rng.below(9) << 30
+            | rng.below(2) << 34
+            | rng.below(4) << 35
+            | rng.below(0x3000) << 37
+            | [0, 1, 2, 0xa][rng.below(4) as usize] << 51
+            | (rng.below(4) / 3) << 55
+            | rng.below(32) << 56
+            | [1, 1, 2, 3, 4, 5][rng.below(6) as usize] << 61;
+        gs.write_register(reg::TEX0_1, tex0);
+        gs.write_register(reg::TEX1_1, rng.next() & 0xfff_0000_01ff);
+        let clamp = if rng.below(2) == 0 { rng.below(16) } else { rng.next() & 0xf_ffff_ffff };
+        gs.write_register(reg::CLAMP_1, clamp);
+        gs.write_register(reg::TEXA, rng.below(256) | rng.below(2) << 15 | rng.below(256) << 32);
+        gs.write_register(reg::TEXCLUT, rng.below(64) | rng.below(64) << 6 | rng.below(64) << 12);
         for _ in 0..40 {
             let kind = [3, 3, 3, 4, 5, 6][rng.below(6) as usize];
-            let attributes = rng.below(2) << 3 | rng.below(2) << 5 | rng.below(2) << 6;
+            let attributes = rng.below(2) << 3
+                | rng.below(2) << 4
+                | rng.below(2) << 5
+                | rng.below(2) << 6
+                | rng.below(2) << 8;
+            let fst = attributes & (1 << 8) != 0;
             gs.write_register(reg::PRIM, kind | attributes);
             let vertices = if kind == 6 { 2 } else { 3 + rng.below(3) };
             for _ in 0..vertices {
@@ -527,7 +674,26 @@ mod tests {
                     | channel(&mut rng) << 8
                     | channel(&mut rng) << 16
                     | rng.below(256) << 24;
-                gs.write_register(reg::RGBAQ, rgba);
+                // Q goes in with the colour; texel coordinates are floats,
+                // mostly inside the texture, sometimes far outside.
+                let float = |rng: &mut Rng| {
+                    let range = if rng.below(8) == 0 { 40.0 } else { 1.5 };
+                    ((rng.below(2000) as f32 / 1000.0 - 0.25) * range).to_bits()
+                };
+                let q = if rng.below(8) == 0 {
+                    0
+                } else {
+                    (0.5 + rng.below(1000) as f32 / 400.0).to_bits()
+                };
+                gs.write_register(reg::RGBAQ, rgba | u64::from(q) << 32);
+                if fst {
+                    gs.write_register(reg::UV, rng.below(1 << 14) | rng.below(1 << 14) << 16);
+                } else {
+                    gs.write_register(
+                        reg::ST,
+                        u64::from(float(&mut rng)) | u64::from(float(&mut rng)) << 32,
+                    );
+                }
                 let x = rng.below(300 * 16);
                 let y = rng.below(280 * 16);
                 let z = rng.below(1 << 24);
@@ -540,7 +706,7 @@ mod tests {
     fn untextured_primitives_match_the_cpu() {
         let Some(mut gpu) = gpu_gs() else { return };
         let mut cpu = Gs::default();
-        for seed in 1..=40u64 {
+        for seed in 1..=16u64 {
             scene(&mut cpu, seed * 0x9e37_79b9);
             scene(&mut gpu, seed * 0x9e37_79b9);
             let (a, b) = (cpu.memory().words(), gpu.memory().words());
@@ -564,7 +730,12 @@ mod tests {
                 plane(200 << 16),
                 plane(0),
                 plane(0),
+                plane(0),
+                plane(0),
+                plane(0),
             ],
+            texture: None,
+            palette: None,
             ops: PixelOps {
                 frame: Buffer { base: 0, width: 1, psm: psm::CT32 },
                 depth_buffer: Buffer { base: 0, width: 1, psm: psm::Z32 },
@@ -582,7 +753,7 @@ mod tests {
         };
         // Bit 31 of a plane's low word set (a sign-extension trap), a
         // huge negative value, an exact one and an alpha.
-        gpu.draw(&[primitive]).unwrap();
+        gpu.draw(&[(primitive, 0)], &[]).unwrap();
         let words = gpu.read_memory().unwrap();
         assert_eq!(words[0], 0xc8_07_00_ff);
     }

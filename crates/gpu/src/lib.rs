@@ -71,6 +71,10 @@ pub struct Gpu {
     draw: Pipeline,
     /// Primitive records for the draw shader (as big as memory).
     primitives: vk::Buffer,
+    /// Expanded CLUT palettes for the draw shader.
+    palettes: vk::Buffer,
+    /// Per-tile primitive lists for the draw shader.
+    bins: vk::Buffer,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -105,8 +109,10 @@ impl Gpu {
             3,
             PIXELS_BYTES,
         )?;
-        let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 3, 16)?;
+        let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 5, 20)?;
         let primitives = vulkan.buffer(bytes, Memory::Device)?;
+        let bins = vulkan.buffer(bytes, Memory::Device)?;
+        let palettes = vulkan.buffer((draw::PALETTES * 1024) as u64, Memory::Device)?;
         let table_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
         staging.write(0, &table_bytes);
         let size = tables.size();
@@ -136,6 +142,8 @@ impl Gpu {
             read_pixels,
             draw,
             primitives,
+            palettes,
+            bins,
         })
     }
 
