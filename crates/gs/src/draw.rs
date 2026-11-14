@@ -11,6 +11,7 @@
 
 use crate::memory::{Buffer, HalfRow, LocalMemory, Row, Scanline, WordRow, Words, psm};
 use crate::pixel::{self, AlphaFail};
+use crate::renderer::{CpuRenderer, Renderer};
 use crate::texture::{
     AnyFormat, Clut, Fetch, Format, Indexed8, Rgba16, Rgba32, Sampler, Tap, Tex0, Texture,
     TextureState,
@@ -215,13 +216,10 @@ pub struct DrawState {
     pabe: bool,
     colclamp: bool,
     contexts: [Context; 2],
-    clut: Clut,
     /// Vertices since the last kick (strips/fans keep history).
     queue: Vec<Vertex>,
     /// First vertex of a fan.
     fan_origin: Option<Vertex>,
-    /// Scratch space for the per-column texture taps of a sprite.
-    taps: Vec<Tap>,
     /// Draws skipped because they need unimplemented features.
     pub skipped: u64,
     /// Primitives drawn.
@@ -234,8 +232,9 @@ impl DrawState {
         self.queue.is_empty() && self.fan_origin.is_none()
     }
 
-    /// Encodes a quiet `DrawState`.
-    pub(crate) fn save(&self, w: &mut crate::trace::Writer) {
+    /// Encodes a quiet `DrawState`, with the renderer's `clut` where the
+    /// format has always kept it.
+    pub(crate) fn save(&self, w: &mut crate::trace::Writer, clut: &Clut) {
         let values = [self.prim, self.prmode, self.prmodecont, self.rgbaq, self.st, self.uv];
         for value in values.into_iter().chain([self.texclut, self.texa, self.fogcol]) {
             w.u64(value);
@@ -246,12 +245,13 @@ impl DrawState {
         for context in &self.contexts {
             context.save(w);
         }
-        self.clut.save(w);
+        clut.save(w);
         w.u64(self.skipped);
         w.u64(self.drawn);
     }
 
-    pub(crate) fn load(r: &mut crate::trace::Reader) -> Result<Self, String> {
+    /// Decodes what [`DrawState::save`] wrote, and the CLUT.
+    pub(crate) fn load(r: &mut crate::trace::Reader) -> Result<(Self, Clut), String> {
         let mut state = Self {
             prim: r.u64()?,
             prmode: r.u64()?,
@@ -268,15 +268,15 @@ impl DrawState {
         state.pabe = r.bool()?;
         state.colclamp = r.bool()?;
         state.contexts = [Context::load(r)?, Context::load(r)?];
-        state.clut = crate::texture::Clut::restore(r)?;
+        let clut = crate::texture::Clut::restore(r)?;
         state.skipped = r.u64()?;
         state.drawn = r.u64()?;
-        Ok(state)
+        Ok((state, clut))
     }
 
     /// Handles a general-purpose register write that affects drawing.
     /// Returns `false` for registers this module does not own.
-    pub(crate) fn write(&mut self, register: u8, value: u64, memory: &mut LocalMemory) -> bool {
+    pub(crate) fn write(&mut self, register: u8, value: u64, renderer: &mut dyn Renderer) -> bool {
         let context = usize::from(register & 1);
         match register {
             reg::PRIM => {
@@ -287,18 +287,18 @@ impl DrawState {
             reg::RGBAQ => self.rgbaq = value,
             reg::ST => self.st = value,
             reg::UV => self.uv = value,
-            reg::XYZ2 | reg::XYZF2 => self.vertex(value, register == reg::XYZF2, true, memory),
-            reg::XYZ3 | reg::XYZF3 => self.vertex(value, register == reg::XYZF3, false, memory),
+            reg::XYZ2 | reg::XYZF2 => self.vertex(value, register == reg::XYZF2, true, renderer),
+            reg::XYZ3 | reg::XYZF3 => self.vertex(value, register == reg::XYZF3, false, renderer),
             reg::TEX0_1 | reg::TEX0_2 => {
                 self.contexts[context].tex0 = value;
-                self.clut.write_tex0(Tex0(value), self.texclut, memory);
+                renderer.write_tex0(Tex0(value), self.texclut);
             }
             reg::TEX2_1 | reg::TEX2_2 => {
                 // TEX2 sits at odd/even like TEX0 but starts at 0x16.
                 let context = usize::from(register == reg::TEX2_2);
                 let tex0 = &mut self.contexts[context].tex0;
                 *tex0 = (*tex0 & !Tex0::TEX2_BITS) | (value & Tex0::TEX2_BITS);
-                self.clut.write_tex0(Tex0(*tex0), self.texclut, memory);
+                renderer.write_tex0(Tex0(*tex0), self.texclut);
             }
             reg::CLAMP_1 | reg::CLAMP_2 => self.contexts[context].clamp = value,
             reg::TEX1_1 | reg::TEX1_2 => self.contexts[context].tex1 = value,
@@ -340,7 +340,7 @@ impl DrawState {
 
     /// Adds a vertex from `XYZ(F)2/3`; `kick` draws when a primitive is
     /// complete.
-    fn vertex(&mut self, value: u64, fog: bool, kick: bool, memory: &mut LocalMemory) {
+    fn vertex(&mut self, value: u64, fog: bool, kick: bool, renderer: &mut dyn Renderer) {
         let (ofx, ofy) = self.context().offset();
         let x = (value & 0xffff) as i32 - ofx;
         let y = ((value >> 16) & 0xffff) as i32 - ofy;
@@ -395,7 +395,7 @@ impl DrawState {
                     needed
                 }
             };
-            self.draw(kind, &vertices[..count], memory);
+            self.draw(kind, vertices, count, renderer);
         }
         // Keep history for strips and fans, start over otherwise.
         match kind {
@@ -406,44 +406,84 @@ impl DrawState {
         }
     }
 
-    fn draw(&mut self, kind: u8, vertices: &[Vertex], memory: &mut LocalMemory) {
-        let context = self.context();
-        if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) {
-            self.skipped += 1;
-            return;
-        }
-        let attributes = self.attributes();
-        let texture = (attributes & attr::TME != 0).then(|| {
-            self.clut.prepare(Tex0(context.tex0), self.texa);
-            Sampler::new(TextureState {
-                tex0: Tex0(context.tex0),
-                tex1: context.tex1,
-                clamp: context.clamp,
-                texa: self.texa,
-            })
-        });
-        let settings = Settings {
-            fst: attributes & attr::FST != 0,
-            fogcol: (attributes & attr::FGE != 0).then_some(self.fogcol),
-            blend: attributes & attr::ABE != 0,
+    /// Hands a complete primitive to the renderer.
+    fn draw(&mut self, kind: u8, vertices: [Vertex; 3], count: usize, renderer: &mut dyn Renderer) {
+        let draw = Draw {
+            kind,
+            vertices,
+            count,
+            context: self.context(),
+            attributes: self.attributes(),
+            texa: self.texa,
+            fogcol: self.fogcol,
             pabe: self.pabe,
             colclamp: self.colclamp,
         };
-        let mut target =
-            Target::new(memory, &self.clut, context, texture, settings, &mut self.taps);
-        // Flat shading takes the colour of the last vertex.
-        let last = vertices[vertices.len() - 1];
-        let flat = |v: Vertex| {
-            if attributes & attr::IIP != 0 { v } else { v.with_colour_of(&last) }
-        };
-        match kind {
-            prim::POINT => target.point(vertices[0]),
-            prim::LINE | prim::LINE_STRIP => target.line(flat(vertices[0]), flat(vertices[1])),
-            prim::SPRITE => target.sprite(vertices[0], vertices[1]),
-            _ => target.triangle(flat(vertices[0]), flat(vertices[1]), flat(vertices[2])),
+        if renderer.draw(&draw) {
+            self.drawn += 1;
+        } else {
+            self.skipped += 1;
         }
-        self.drawn += 1;
     }
+}
+
+/// A complete primitive with every register drawing it reads, as the
+/// front end hands it to a [`Renderer`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Draw {
+    /// `PRIM` type (`prim::POINT` ... `prim::SPRITE`).
+    kind: u8,
+    /// The first `count` are the primitive's (a fan's origin first).
+    vertices: [Vertex; 3],
+    count: usize,
+    /// The context `PRIM.CTXT` selects.
+    context: Context,
+    /// `PRIM` or `PRMODE` attribute bits.
+    attributes: u64,
+    texa: u64,
+    fogcol: u64,
+    pabe: bool,
+    colclamp: bool,
+}
+
+/// Draws `draw` into `renderer`'s local memory. Returns `false` if the
+/// primitive needs something not emulated yet.
+pub(crate) fn rasterize(renderer: &mut CpuRenderer, draw: &Draw) -> bool {
+    let Draw { kind, vertices, count, context, attributes, texa, .. } = *draw;
+    if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) {
+        return false;
+    }
+    let vertices = &vertices[..count];
+    let texture = (attributes & attr::TME != 0).then(|| {
+        renderer.clut.prepare(Tex0(context.tex0), texa);
+        Sampler::new(TextureState {
+            tex0: Tex0(context.tex0),
+            tex1: context.tex1,
+            clamp: context.clamp,
+            texa,
+        })
+    });
+    let settings = Settings {
+        fst: attributes & attr::FST != 0,
+        fogcol: (attributes & attr::FGE != 0).then_some(draw.fogcol),
+        blend: attributes & attr::ABE != 0,
+        pabe: draw.pabe,
+        colclamp: draw.colclamp,
+    };
+    let CpuRenderer { memory, clut, taps, .. } = renderer;
+    let mut target = Target::new(memory, clut, context, texture, settings, taps);
+    // Flat shading takes the colour of the last vertex.
+    let last = vertices[vertices.len() - 1];
+    let flat = |v: Vertex| {
+        if attributes & attr::IIP != 0 { v } else { v.with_colour_of(&last) }
+    };
+    match kind {
+        prim::POINT => target.point(vertices[0]),
+        prim::LINE | prim::LINE_STRIP => target.line(flat(vertices[0]), flat(vertices[1])),
+        prim::SPRITE => target.sprite(vertices[0], vertices[1]),
+        _ => target.triangle(flat(vertices[0]), flat(vertices[1]), flat(vertices[2])),
+    }
+    true
 }
 
 /// The depth test of a primitive with `TEST.ZTE` set.
@@ -1343,9 +1383,9 @@ mod tests {
     const FRAME: u64 = 10 << 16; // FBP 0, FBW 10 (640 pixels), PSMCT32
     const SCISSOR_640X448: u64 = (639 << 16) | (447 << 48);
 
-    fn state() -> (DrawState, LocalMemory) {
+    fn state() -> (DrawState, CpuRenderer) {
         let mut state = DrawState::default();
-        let mut memory = LocalMemory::default();
+        let mut memory = CpuRenderer::default();
         state.write(reg::FRAME_1, FRAME, &mut memory);
         state.write(reg::SCISSOR_1, SCISSOR_640X448, &mut memory);
         state.write(reg::PRMODECONT, 1, &mut memory);
@@ -1356,8 +1396,8 @@ mod tests {
         (((y * 16) as u64) << 16) | (x * 16) as u64
     }
 
-    fn pixel(memory: &LocalMemory, x: u32, y: u32) -> u32 {
-        memory.read_32(0, 10, x, y)
+    fn pixel(memory: &CpuRenderer, x: u32, y: u32) -> u32 {
+        memory.memory.read_32(0, 10, x, y)
     }
 
     #[test]
@@ -1466,15 +1506,19 @@ mod tests {
         state.write(reg::RGBAQ, 0x80ff_80ff, &mut memory);
         state.write(reg::XYZ2, xyz(1, 1), &mut memory);
         let buffer = Buffer { base: 0, width: 10, psm: psm::CT16 };
-        assert_eq!(memory.read(buffer, 1, 1), 0x8000 | (0x1f << 10) | (0x10 << 5), "red masked");
+        assert_eq!(
+            memory.memory.read(buffer, 1, 1),
+            0x8000 | (0x1f << 10) | (0x10 << 5),
+            "red masked"
+        );
     }
 
     /// A 4×4 CT32 texture at block 0x1000 whose texel (x, y) is 0x80_yy_xx.
-    fn checker(memory: &mut LocalMemory, state: &mut DrawState) {
+    fn checker(memory: &mut CpuRenderer, state: &mut DrawState) {
         let texture = Buffer { base: 0x1000, width: 1, psm: psm::CT32 };
         for y in 0..4 {
             for x in 0..4 {
-                memory.write(texture, x, y, 0x8000_0000 | (y << 8) | x, 0);
+                memory.memory.write(texture, x, y, 0x8000_0000 | (y << 8) | x, 0);
             }
         }
         // TBP0 0x1000, TBW 1, CT32, 4×4, TCC, decal.
@@ -1546,7 +1590,7 @@ mod tests {
     }
 
     /// Draws a 4×4 sprite at (`x`, `y`) with colour `rgba` and depth `z`.
-    fn square(state: &mut DrawState, memory: &mut LocalMemory, x: i32, y: i32, rgba: u64, z: u64) {
+    fn square(state: &mut DrawState, memory: &mut CpuRenderer, x: i32, y: i32, rgba: u64, z: u64) {
         state.write(reg::RGBAQ, rgba, memory);
         state.write(reg::XYZ2, xyz(x, y) | (z << 32), memory);
         state.write(reg::XYZ2, xyz(x + 4, y + 4) | (z << 32), memory);
@@ -1565,11 +1609,11 @@ mod tests {
         square(&mut state, &mut memory, 0, 0, 0x33, 100);
         assert_eq!(pixel(&memory, 1, 1), 0x33, "GEQUAL passes on equal depth");
         let depth = Buffer { base: 0x100 * 32, width: 10, psm: psm::Z32 };
-        assert_eq!(memory.read(depth, 1, 1), 100);
+        assert_eq!(memory.memory.read(depth, 1, 1), 100);
 
         state.write(reg::ZBUF_1, zbuf | (1 << 32), &mut memory);
         square(&mut state, &mut memory, 0, 0, 0x44, 200);
-        assert_eq!((pixel(&memory, 1, 1), memory.read(depth, 1, 1)), (0x44, 100));
+        assert_eq!((pixel(&memory, 1, 1), memory.memory.read(depth, 1, 1)), (0x44, 100));
     }
 
     #[test]
@@ -1598,16 +1642,32 @@ mod tests {
         let test = |afail: u64| 1 | (5 << 1) | (0x80 << 4) | (afail << 12) | (1 << 16) | (1 << 17);
         state.write(reg::TEST_1, test(0), &mut memory);
         square(&mut state, &mut memory, 0, 0, 0x1000_0011, 7);
-        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x8000_00ff, 0), "KEEP");
+        assert_eq!(
+            (pixel(&memory, 0, 0), memory.memory.read(depth, 0, 0)),
+            (0x8000_00ff, 0),
+            "KEEP"
+        );
         state.write(reg::TEST_1, test(2), &mut memory);
         square(&mut state, &mut memory, 0, 0, 0x1000_0011, 7);
-        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x8000_00ff, 7), "ZB_ONLY");
+        assert_eq!(
+            (pixel(&memory, 0, 0), memory.memory.read(depth, 0, 0)),
+            (0x8000_00ff, 7),
+            "ZB_ONLY"
+        );
         state.write(reg::TEST_1, test(3), &mut memory);
         square(&mut state, &mut memory, 0, 0, 0x1000_0022, 9);
-        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x8000_0022, 7), "RGB_ONLY");
+        assert_eq!(
+            (pixel(&memory, 0, 0), memory.memory.read(depth, 0, 0)),
+            (0x8000_0022, 7),
+            "RGB_ONLY"
+        );
         state.write(reg::TEST_1, test(1), &mut memory);
         square(&mut state, &mut memory, 0, 0, 0x1000_0033, 9);
-        assert_eq!((pixel(&memory, 0, 0), memory.read(depth, 0, 0)), (0x1000_0033, 7), "FB_ONLY");
+        assert_eq!(
+            (pixel(&memory, 0, 0), memory.memory.read(depth, 0, 0)),
+            (0x1000_0033, 7),
+            "FB_ONLY"
+        );
     }
 
     #[test]
@@ -1668,7 +1728,7 @@ mod tests {
         for y in 0..16 {
             for x in 0..16 {
                 let texel = 0x8000_0000 | ((x ^ y) << 16) | ((y * 17) << 8) | (x * 13);
-                memory.write(texture, x, y, texel, 0);
+                memory.memory.write(texture, x, y, texel, 0);
             }
         }
         // TBP0 0x1000, TBW 1, CT32, 16×16, TCC, modulate.
@@ -1741,7 +1801,7 @@ mod tests {
         state.write(reg::FRAME_1, 0x80 | (10 << 16) | (0x02 << 24), &mut memory);
         state.write(reg::PRIM, u64::from(prim::SPRITE) | attr::ABE, &mut memory);
         square(&mut state, &mut memory, 30, 30, 0x40ff_8040, 0);
-        memory
+        memory.memory
     }
 
     #[test]

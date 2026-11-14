@@ -141,7 +141,7 @@ fn replay_gs(path: &Path, runs: u64) -> Result<(), String> {
         let gs = trace.replay();
         let seconds = started.elapsed().as_secs_f64();
         // FNV-1a over local memory.
-        let hash = gs.memory.words().iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &word| {
+        let hash = gs.memory().words().iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &word| {
             (hash ^ u64::from(word)).wrapping_mul(0x0000_0100_0000_01b3)
         });
         println!(

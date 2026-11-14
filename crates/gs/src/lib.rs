@@ -12,6 +12,8 @@ pub mod draw;
 mod gif;
 pub mod memory;
 mod pixel;
+mod renderer;
+use renderer::{CpuRenderer, Renderer};
 mod texture;
 pub mod trace;
 mod transfer;
@@ -99,12 +101,11 @@ pub struct Gs {
     imr: u64,
     busdir: u64,
     siglblid: u64,
-    /// Drawing registers and rasterizer state.
+    /// Drawing registers and primitive assembly.
     pub draw: DrawState,
-    /// Host↔local transfers.
-    pub transfers: Transfers,
-    /// Local memory (frame/texture buffers).
-    pub memory: LocalMemory,
+    /// Local memory and everything that works on it: drawing, the CLUT,
+    /// transfers (see `renderer`).
+    renderer: Box<dyn Renderer>,
     /// Registers stored but not interpreted yet (textures, tests, ...).
     general: Box<[u64; 0x80]>,
     /// One packet parser per path: packets of different paths interleave
@@ -137,8 +138,7 @@ impl Default for Gs {
             busdir: 0,
             siglblid: 0,
             draw: DrawState::default(),
-            transfers: Transfers::default(),
-            memory: LocalMemory::default(),
+            renderer: Box::new(CpuRenderer::default()),
             general: Box::new([0; 0x80]),
             gif: Default::default(),
             gif_output: Vec::with_capacity(32),
@@ -220,9 +220,7 @@ impl Gs {
         for item in output.drain(..) {
             match item {
                 GifOutput::Register(register, value) => self.apply_register(register, value),
-                GifOutput::Image(data) => {
-                    self.transfers.write(&data.to_le_bytes(), &mut self.memory);
-                }
+                GifOutput::Image(data) => self.renderer.write_transfer(&data.to_le_bytes()),
             }
         }
         self.gif_output = output;
@@ -230,13 +228,13 @@ impl Gs {
 
     /// Quadwords left to read from a local→host transfer (`TRXDIR` = 1).
     pub fn download_qwords(&self) -> u32 {
-        self.transfers.download_qwords()
+        self.renderer.download_qwords()
     }
 
     /// The next quadword of a local→host transfer, or 0 if none is left.
     pub fn read_download(&mut self) -> u128 {
         self.record(Input::ReadDownload);
-        self.transfers.read_qword(&self.memory).unwrap_or(0)
+        self.renderer.read_download().unwrap_or(0)
     }
 
     /// Drops any partly received GIF packets (`GIF_CTRL.RST`).
@@ -259,15 +257,15 @@ impl Gs {
 
     fn apply_register(&mut self, register: u8, value: u64) {
         use draw::reg;
-        if self.draw.write(register, value, &mut self.memory) {
+        if self.draw.write(register, value, &mut *self.renderer) {
             return;
         }
         match register {
-            reg::BITBLTBUF => self.transfers.set_bitbltbuf(value),
-            reg::TRXPOS => self.transfers.set_trxpos(value),
-            reg::TRXREG => self.transfers.set_trxreg(value),
-            reg::TRXDIR => self.transfers.start(value, &mut self.memory),
-            reg::HWREG => self.transfers.write(&value.to_le_bytes(), &mut self.memory),
+            reg::BITBLTBUF | reg::TRXPOS | reg::TRXREG => {
+                self.renderer.set_transfer_register(register, value);
+            }
+            reg::TRXDIR => self.renderer.start_transfer(value),
+            reg::HWREG => self.renderer.write_transfer(&value.to_le_bytes()),
             reg::SIGNAL => {
                 let mask = (value >> 32) as u32;
                 let id = (self.siglblid as u32 & !mask) | (value as u32 & mask);
@@ -282,6 +280,16 @@ impl Gs {
             }
             _ => self.general[usize::from(register & 0x7f)] = value,
         }
+    }
+
+    /// Local memory (frame and texture buffers) as drawn so far.
+    pub fn memory(&self) -> &LocalMemory {
+        self.renderer.memory()
+    }
+
+    /// Mutable local memory, for the host (test images, debuggers).
+    pub fn memory_mut(&mut self) -> &mut LocalMemory {
+        self.renderer.memory_mut()
     }
 
     /// Takes a pending SIGNAL/FINISH interrupt request.
@@ -313,8 +321,9 @@ impl Gs {
     /// packet half received, no transfer in progress and no vertices
     /// queued. `None` otherwise (try again a little later).
     pub fn snapshot(&self) -> Option<Gs> {
-        let quiet =
-            self.gif.iter().all(gif::Gif::idle) && self.transfers.quiet() && self.draw.quiet();
+        let quiet = self.gif.iter().all(gif::Gif::idle)
+            && self.renderer.transfers_quiet()
+            && self.draw.quiet();
         quiet.then(|| Self { recording: None, ..self.clone() })
     }
 
@@ -332,11 +341,12 @@ impl Gs {
         for gif in &self.gif {
             w.bool(gif.eop());
         }
-        for &word in self.memory.words() {
+        let cpu = self.renderer.to_cpu();
+        for &word in cpu.memory.words() {
             w.u32(word);
         }
-        self.draw.save(w);
-        self.transfers.save(w);
+        self.draw.save(w, &cpu.clut);
+        cpu.transfers.save(w);
     }
 
     /// Decodes what [`Gs::save`] wrote.
@@ -356,11 +366,14 @@ impl Gs {
         for gif in &mut gs.gif {
             gif.set_eop(r.bool()?);
         }
-        for word in gs.memory.words_mut() {
+        let mut memory = LocalMemory::default();
+        for word in memory.words_mut() {
             *word = r.u32()?;
         }
-        gs.draw = draw::DrawState::load(r)?;
-        gs.transfers = Transfers::load(r)?;
+        let (draw, clut) = draw::DrawState::load(r)?;
+        gs.draw = draw;
+        let transfers = Transfers::load(r)?;
+        gs.renderer = Box::new(CpuRenderer { memory, clut, transfers, taps: Vec::new() });
         Ok(gs)
     }
 
@@ -374,7 +387,7 @@ impl Gs {
             bgcolor: self.display[BGCOLOR_INDEX],
             field_mode: self.display[SMODE2_INDEX] & SMODE2_FIELD_MODE == SMODE2_FIELD_MODE,
         };
-        display::output(&self.memory, output)
+        display::output(self.renderer.memory(), output)
     }
 
     fn raise(&mut self, event: u64, mask: u64) {
@@ -387,9 +400,11 @@ impl Gs {
     fn write_csr(&mut self, value: u64) {
         if value & csr::RESET != 0 {
             // Registers reset; local memory keeps its contents.
-            let memory = std::mem::take(&mut self.memory);
+            let mut renderer =
+                std::mem::replace(&mut self.renderer, Box::new(CpuRenderer::default()));
+            renderer.reset();
             let recording = self.recording.take();
-            *self = Self { memory, recording, ..Self::default() };
+            *self = Self { renderer, recording, ..Self::default() };
             return;
         }
         self.csr &= !(value & csr::EVENTS);
@@ -466,16 +481,16 @@ mod tests {
         gs.write_register(gp::TRXDIR, 0);
         gs.write_register(gp::HWREG, 0x2222_2222_1111_1111);
         gs.write_register(gp::HWREG, 0x4444_4444_3333_3333);
-        assert_eq!(gs.memory.read_32(0, 1, 10, 20), 0x1111_1111);
-        assert_eq!(gs.memory.read_32(0, 1, 11, 20), 0x2222_2222);
-        assert_eq!(gs.memory.read_32(0, 1, 10, 21), 0x3333_3333);
-        assert_eq!(gs.memory.read_32(0, 1, 11, 21), 0x4444_4444);
+        assert_eq!(gs.memory().read_32(0, 1, 10, 20), 0x1111_1111);
+        assert_eq!(gs.memory().read_32(0, 1, 11, 20), 0x2222_2222);
+        assert_eq!(gs.memory().read_32(0, 1, 10, 21), 0x3333_3333);
+        assert_eq!(gs.memory().read_32(0, 1, 11, 21), 0x4444_4444);
 
         // Local→local copy of that rectangle to (0, 0).
         gs.write_register(gp::BITBLTBUF, 1 << 16 | 1 << 48);
         gs.write_register(gp::TRXPOS, 10 | (20 << 16));
         gs.write_register(gp::TRXDIR, 2);
-        assert_eq!(gs.memory.read_32(0, 1, 1, 1), 0x4444_4444);
+        assert_eq!(gs.memory().read_32(0, 1, 1, 1), 0x4444_4444);
     }
 
     #[test]
@@ -486,7 +501,7 @@ mod tests {
         gs.write_register(draw::reg::TRXDIR, 0);
         gs.write_register(draw::reg::HWREG, 0xabcd);
         gs.write64(reg::CSR, csr::RESET);
-        assert_eq!(gs.memory.read_32(0, 1, 0, 0), 0xabcd);
+        assert_eq!(gs.memory().read_32(0, 1, 0, 0), 0xabcd);
         assert_eq!(gs.read64(reg::IMR), IMR_RESET);
     }
 

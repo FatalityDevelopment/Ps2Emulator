@@ -39,7 +39,7 @@ pub(crate) fn gs() -> Gs {
     for y in 0..256 {
         for x in 0..256 {
             let texel = 0x8000_0000 | ((x ^ y) << 16) | (y << 8) | x;
-            gs.memory.write(texture, x, y, texel, 0);
+            gs.memory_mut().write(texture, x, y, texel, 0);
         }
     }
     gs.write_register(reg::FRAME_1, 10 << 16); // FBP 0, FBW 10, PSMCT32
