@@ -13,6 +13,10 @@ const BOOTSTRAP_VECTOR: u32 = 0xbfc0_0180;
 const IMPORT_STUB_SLOT: u32 = 0x2400;
 /// Start of KSEG2, which is not mirrored onto physical memory.
 const KSEG2: u32 = 0xc000_0000;
+/// End of IOP RAM (physical), which reads without side effects.
+const RAM_END: u32 = 0x0020_0000;
+/// `beq $zero, $zero, .`: a branch to itself.
+const BRANCH_TO_SELF: u32 = 0x1000_ffff;
 
 /// A load whose result becomes visible one instruction late.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,6 +97,44 @@ impl Iop {
             self.gpr[load.reg] = load.value;
         }
         self.cycles += 1;
+    }
+
+    /// Skips up to `cycles` cycles if the core is spinning in a jump to
+    /// itself with a `nop` delay slot (`j .` or `b .` in RAM, the kernel's
+    /// idle loop) and no interrupt can be taken: then two steps leave every
+    /// register as it was, and only the cycle count moves. Returns the
+    /// cycles skipped, an even number (0 when not idle); stepping the rest
+    /// one at a time gives exactly the state stepping all of them would.
+    ///
+    /// The caller guarantees that nothing outside the core changes its
+    /// interrupt line meanwhile (the loop itself touches no device).
+    pub fn skip_idle<B: Bus>(&mut self, bus: &mut B, cycles: u64) -> u64 {
+        // The loop's jump, whether it runs next or its slot does.
+        let head = if self.branch_pending { self.next_pc } else { self.pc };
+        let addr = Self::translate(head);
+        let position = if self.branch_pending {
+            self.pc == head.wrapping_add(4)
+        } else {
+            self.next_pc == head.wrapping_add(4)
+        };
+        let idle = position
+            && self.next_load.reg == 0
+            && !self.cop0.interrupt_pending()
+            && head % 4 == 0
+            && addr < RAM_END - 4
+            && bus.read32(addr + 4) == 0
+            && {
+                let word = bus.read32(addr);
+                let jump_to_self = word >> 26 == 0x02
+                    && (head.wrapping_add(4) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2) == head;
+                jump_to_self || word == BRANCH_TO_SELF
+            };
+        if !idle {
+            return 0;
+        }
+        let skipped = cycles & !1;
+        self.cycles += skipped;
+        skipped
     }
 
     /// Executes `count` instructions.

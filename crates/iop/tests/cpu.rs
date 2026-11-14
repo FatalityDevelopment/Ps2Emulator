@@ -245,3 +245,36 @@ fn plain_jump_is_not_an_import_call() {
     iop.run(&mut bus, 2);
     assert!(bus.calls.is_empty());
 }
+
+#[test]
+fn idle_loops_skip_whole_trips_round() {
+    let jump_to_self = (0x02 << 26) | ((CODE >> 2) & 0x03ff_ffff);
+    let branch_to_self = i(0x04, 0, 0, 0xffff);
+    for head in [jump_to_self, branch_to_self] {
+        // From the jump and from its delay slot.
+        for before in 0..2 {
+            let (mut stepped, mut ram) = setup(&[head, NOP]);
+            let mut skipped = stepped.clone();
+            for _ in 0..before + 9 {
+                stepped.step(&mut ram);
+            }
+            for _ in 0..before {
+                skipped.step(&mut ram);
+            }
+            assert_eq!(skipped.skip_idle(&mut ram, 9), 8);
+            skipped.step(&mut ram);
+            assert_eq!(format!("{skipped:?}"), format!("{stepped:?}"), "{head:#x} from {before}");
+        }
+    }
+
+    // Not idle: something in the slot, an interrupt to take, a loop that
+    // goes elsewhere.
+    let (mut iop, mut ram) = setup(&[jump_to_self, addiu(T0, T0, 1)]);
+    assert_eq!(iop.skip_idle(&mut ram, 10), 0);
+    let (mut iop, mut ram) = setup(&[jump_to_self, NOP]);
+    iop.cop0_mut().write(cop0_reg::STATUS, 1 | (1 << 10));
+    iop.set_interrupt(true);
+    assert_eq!(iop.skip_idle(&mut ram, 10), 0);
+    let (mut iop, mut ram) = setup(&[jump_to_self + 1, NOP]);
+    assert_eq!(iop.skip_idle(&mut ram, 10), 0);
+}
