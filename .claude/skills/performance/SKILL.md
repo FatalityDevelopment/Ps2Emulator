@@ -148,6 +148,14 @@ stays consistent. So "EE cycles" and "instructions executed" differ:
 a game is slow. The batch cadence (an IOP sync every 256 cycles) limits a
 skip to 256 cycles, so the IOP's own work bounds idle speed.
 
+The IOP idles too: in SOCOM II's boot 91% of its instructions were the
+kernel's `j .; nop` idle loop. `Iop::skip_idle` (tried at the start of
+each `System::run_iop` batch) skips whole trips round a jump or branch to
+itself with a `nop` slot while no interrupt can be taken: two steps there
+change nothing but the cycle count, and the line only changes between
+batches. IOP share of SOCOM samples 16.7% → 2.5%; boot at 3 G cycles
+39.5 s → 36.9 s (median of 5, interleaved); frames identical.
+
 Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 
 | EE change | `bench` (MIPS, median of 7) | SOCOM II boot, 3 G cycles |
