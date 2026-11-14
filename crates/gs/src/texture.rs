@@ -427,6 +427,10 @@ pub enum FilterSetup {
     },
 }
 
+/// Texel indices read along one axis, inclusive: one range, or two when
+/// the primitive wraps around the texture's edge.
+pub type TexelRanges = [Option<(u32, u32)>; 2];
+
 /// A primitive's texture, decoded for per-pixel evaluation.
 #[derive(Debug, Clone, Copy)]
 pub struct TextureSetup {
@@ -448,12 +452,54 @@ pub struct TextureSetup {
     pub fst: bool,
     /// The filter choice.
     pub filter: FilterSetup,
+    /// Texels the primitive can read, for U then V (a superset; the whole
+    /// texture or wrap region when that is all that can be said).
+    pub region: [TexelRanges; 2],
+}
+
+impl TextureSetup {
+    /// The texels a primitive reads, from the texel indices it reaches on
+    /// each axis before wrapping (inclusive, the bilinear neighbour
+    /// included; `None` when nothing is known), through the wrap modes.
+    pub fn wrap_texels(&self, texels: Option<[(i64, i64); 2]>) -> [TexelRanges; 2] {
+        wrap_texels(self.size, self.wrap, texels)
+    }
+}
+
+/// [`TextureSetup::wrap_texels`] for a texture of `size` wrapping as `wrap`.
+fn wrap_texels(
+    size: (u32, u32),
+    wrap: [WrapSetup; 2],
+    texels: Option<[(i64, i64); 2]>,
+) -> [TexelRanges; 2] {
+    let axis = |n: usize| -> TexelRanges {
+        let size = i64::from(if n == 0 { size.0 } else { size.1 });
+        let WrapSetup { mode, min, max } = wrap[n];
+        let (min, max) = (i64::from(min), i64::from(max));
+        let whole = match mode {
+            0 | 1 => (0, size - 1),
+            2 => (min, max.max(min)),
+            // `(coord & MIN) | MAX` lies between MAX and MIN | MAX.
+            _ => (max, min | max),
+        };
+        let range = |(lo, hi): (i64, i64)| Some((lo as u32, hi as u32));
+        let Some((lo, hi)) = texels.map(|t| t[n]) else { return [range(whole), None] };
+        match mode {
+            0 if hi - lo + 1 < size => {
+                let (a, b) = (lo.rem_euclid(size), hi.rem_euclid(size));
+                if a <= b { [range((a, b)), None] } else { [range((a, size - 1)), range((0, b))] }
+            }
+            1 | 2 => [range((lo.clamp(whole.0, whole.1), hi.clamp(whole.0, whole.1))), None],
+            _ => [range(whole), None],
+        }
+    };
+    [axis(0), axis(1)]
 }
 
 impl Sampler {
     /// The sampler as per-pixel evaluation needs it; `lod` is the
     /// primitive's filter choice.
-    pub(crate) fn setup(&self, fst: bool, lod: Lod) -> TextureSetup {
+    pub(crate) fn setup(&self, fst: bool, lod: Lod, region: [TexelRanges; 2]) -> TextureSetup {
         let wrap = self.wrap.map(|(mode, min, max)| WrapSetup { mode: mode as u8, min, max });
         TextureSetup {
             buffer: self.buffer,
@@ -472,6 +518,7 @@ impl Sampler {
             size: (self.size.0 as u32, self.size.1 as u32),
             wrap,
             fst,
+            region,
             filter: match lod {
                 Lod::Fixed(linear) => FilterSetup::Fixed(linear),
                 Lod::ByQ { threshold, magnify, minify } => {
@@ -479,6 +526,12 @@ impl Sampler {
                 }
             },
         }
+    }
+
+    /// The texels a primitive reads (see [`TextureSetup::wrap_texels`]).
+    pub(crate) fn region(&self, texels: Option<[(i64, i64); 2]>) -> [TexelRanges; 2] {
+        let wrap = self.wrap.map(|(mode, min, max)| WrapSetup { mode: mode as u8, min, max });
+        wrap_texels((self.size.0 as u32, self.size.1 as u32), wrap, texels)
     }
 
     /// The most specialised [`Fetch`] that reads this texture exactly as

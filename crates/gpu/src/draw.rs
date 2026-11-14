@@ -8,7 +8,7 @@ use ps2_gs::{
     texture::{FilterSetup, TextureSource},
 };
 
-use crate::{Error, Gpu, vk::Step};
+use crate::{Error, Gpu, WORDS, vk::Step};
 
 /// Words of a primitive record.
 pub(crate) const STRIDE: usize = 136;
@@ -19,10 +19,39 @@ fn whole(fixed: i64, limit: u32) -> u32 {
 }
 /// Palettes (256 colours) the shader can address per batch.
 pub(crate) const PALETTES: usize = 1024;
+/// Where a batch's tile lists and palettes start in its staging slot (the
+/// records come first, at most as big as local memory).
+pub(crate) const BINS_AT: usize = WORDS * 4;
+pub(crate) const PALETTES_AT: usize = BINS_AT + WORDS * 4;
+/// Bytes of a staging slot.
+pub(crate) const SLOT_BYTES: usize = PALETTES_AT + PALETTES * 1024;
 /// Pixels along a tile's side (the shader's workgroup).
 const TILE: i32 = 8;
 /// Words of the tile lists of a batch: offsets, then primitive numbers.
 pub(crate) const BIN_ENTRIES: usize = (1 << 20) - 65_537;
+
+/// Whether a triangle can cover a pixel of the tile whose first pixel is
+/// (`x`, `y`) (always for other primitives): an edge with all four corner
+/// pixels outside has the whole tile outside, the tile being convex and
+/// the edge value linear. Keeps the shader from visiting tiles a triangle's
+/// bounds touch but the triangle misses (half of a diagonal one's).
+fn touches(primitive: &Primitive, x: i32, y: i32) -> bool {
+    let Some(edges) = &primitive.edges else { return true };
+    let [left, top, right, bottom] = primitive.bounds;
+    // The tile's corner pixels, clipped to the bounds, relative to the
+    // reference pixel (left, top).
+    let (x0, x1) = (i64::from(x.max(left) - left), i64::from((x + TILE - 1).min(right) - left));
+    let (y0, y1) = (i64::from(y.max(top) - top), i64::from((y + TILE - 1).min(bottom) - top));
+    edges.iter().all(|edge| {
+        let at = |x: i64, y: i64| {
+            edge.start
+                .wrapping_add(edge.step_x.wrapping_mul(x))
+                .wrapping_add(edge.step_y.wrapping_mul(y))
+        };
+        let inside = |w: i64| w > 0 || (w == 0 && edge.top_left);
+        inside(at(x0, y0)) || inside(at(x1, y0)) || inside(at(x0, y1)) || inside(at(x1, y1))
+    })
+}
 
 /// Tiles `primitive`'s bounds touch.
 fn tile_count(primitive: &Primitive) -> usize {
@@ -206,18 +235,6 @@ impl Gpu {
             primitives.iter().all(|&(_, palette)| (palette as usize) < palettes.len().max(1)),
             "palette numbers in range"
         );
-        if !palettes.is_empty() {
-            let bytes: Vec<u8> =
-                palettes.iter().flatten().flat_map(|colour| colour.to_le_bytes()).collect();
-            self.staging.write(0, &bytes);
-            self.vulkan.submit(&[Step::Copy {
-                from: &self.staging,
-                from_offset: 0,
-                to: &self.palettes,
-                to_offset: 0,
-                size: bytes.len() as u64,
-            }])?;
-        }
         // Batches as large as the primitive records and the tile lists
         // (one entry per tile a primitive's bounds touch) allow.
         let capacity = self.primitives.size() as usize / (STRIDE * 4);
@@ -226,15 +243,23 @@ impl Gpu {
         for (n, (primitive, _)) in primitives.iter().enumerate() {
             let tiles = tile_count(primitive);
             if n - start == capacity || entries + tiles > BIN_ENTRIES {
-                self.draw_batch(&primitives[start..n])?;
+                self.draw_batch(&primitives[start..n], palettes)?;
                 (start, entries) = (n, 0);
             }
             entries += tiles;
         }
-        self.draw_batch(&primitives[start..])
+        self.draw_batch(&primitives[start..], palettes)
     }
 
-    fn draw_batch(&mut self, batch: &[(Primitive, u32)]) -> Result<(), Error> {
+    /// Draws one batch. Its records, tile lists and palettes go into the
+    /// host staging slot the previous batch is not using, and the copies
+    /// and dispatches are submitted without waiting: the CPU prepares the
+    /// next batch while the GPU draws this one.
+    fn draw_batch(
+        &mut self,
+        batch: &[(Primitive, u32)],
+        palettes: &[[u32; 256]],
+    ) -> Result<(), Error> {
         // The pixels any primitive touches, in whole tiles.
         let bounds = batch.iter().map(|(p, _)| p.bounds);
         let left = bounds.clone().map(|b| b[0]).min().unwrap_or(0).max(0) / TILE * TILE;
@@ -246,25 +271,27 @@ impl Gpu {
         }
         let tiles_x = ((right - left) / TILE + 1) as u32;
         let tiles_y = ((bottom - top) / TILE + 1) as u32;
+        let slot = self.slot;
+        self.slot ^= 1;
+        if self.batch_staging[slot].is_busy() {
+            self.vulkan.wait()?;
+        }
 
-        let words: Vec<u8> = batch
-            .iter()
-            .flat_map(|(primitive, palette)| self.encode(primitive, *palette))
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        self.staging.write(0, &words);
-        self.vulkan.submit(&[Step::Copy {
-            from: &self.staging,
-            from_offset: 0,
-            to: &self.primitives,
-            to_offset: 0,
-            size: words.len() as u64,
-        }])?;
+        // Records.
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.clear();
+        for (primitive, palette) in batch {
+            bytes.extend(self.encode(primitive, *palette).iter().flat_map(|w| w.to_le_bytes()));
+        }
+        let records = bytes.len();
+        self.batch_staging[slot].write(0, &bytes);
 
         // Each tile's primitives in order: offsets for `tiles` tiles plus
         // one, then the lists.
         let tiles = (tiles_x * tiles_y) as usize;
-        let mut offsets = vec![0u32; tiles + 1];
+        let mut offsets = std::mem::take(&mut self.offsets);
+        offsets.clear();
+        offsets.resize(tiles + 1, 0);
         let tile_range = |p: &Primitive| {
             let [l, t, r, b] = p.bounds;
             let columns = (l.max(left) - left) / TILE..=(r - left) / TILE;
@@ -275,50 +302,86 @@ impl Gpu {
             let (columns, rows) = tile_range(primitive);
             for row in rows {
                 for column in columns.clone() {
-                    offsets[row as usize * tiles_x as usize + column as usize + 1] += 1;
+                    if touches(primitive, left + column * TILE, top + row * TILE) {
+                        offsets[row as usize * tiles_x as usize + column as usize + 1] += 1;
+                    }
                 }
             }
         }
         for n in 0..tiles {
             offsets[n + 1] += offsets[n];
         }
-        let mut lists = vec![0u32; offsets[tiles] as usize];
-        let mut fill = offsets.clone();
+        let mut lists = std::mem::take(&mut self.lists);
+        lists.clear();
+        lists.resize(offsets[tiles] as usize, 0);
+        let mut fill = std::mem::take(&mut self.fill);
+        fill.clear();
+        fill.extend_from_slice(&offsets);
         for (n, (primitive, _)) in batch.iter().enumerate() {
             let (columns, rows) = tile_range(primitive);
             for row in rows {
                 for column in columns.clone() {
-                    let tile = row as usize * tiles_x as usize + column as usize;
-                    lists[fill[tile] as usize] = n as u32;
-                    fill[tile] += 1;
+                    if touches(primitive, left + column * TILE, top + row * TILE) {
+                        let tile = row as usize * tiles_x as usize + column as usize;
+                        lists[fill[tile] as usize] = n as u32;
+                        fill[tile] += 1;
+                    }
                 }
             }
         }
-        let bins: Vec<u8> =
-            offsets.iter().chain(&lists).flat_map(|word| word.to_le_bytes()).collect();
-        self.staging.write(0, &bins);
-        self.vulkan.submit(&[Step::Copy {
-            from: &self.staging,
-            from_offset: 0,
-            to: &self.bins,
-            to_offset: 0,
-            size: bins.len() as u64,
-        }])?;
+        bytes.clear();
+        bytes.extend(offsets.iter().chain(&lists).flat_map(|word| word.to_le_bytes()));
+        let bins = bytes.len();
+        self.batch_staging[slot].write(BINS_AT, &bytes);
+        bytes.clear();
+        bytes.extend(palettes.iter().flatten().flat_map(|colour| colour.to_le_bytes()));
+        let palette_bytes = bytes.len();
+        self.batch_staging[slot].write(PALETTES_AT, &bytes);
+        (self.bytes, self.offsets, self.lists, self.fill) = (bytes, offsets, lists, fill);
 
+        let staging = &self.batch_staging[slot];
+        let mut steps = vec![
+            Step::Copy {
+                from: staging,
+                from_offset: 0,
+                to: &self.primitives,
+                to_offset: 0,
+                size: records as u64,
+            },
+            Step::Copy {
+                from: staging,
+                from_offset: BINS_AT as u64,
+                to: &self.bins,
+                to_offset: 0,
+                size: bins as u64,
+            },
+        ];
+        if palette_bytes > 0 {
+            steps.push(Step::Copy {
+                from: staging,
+                from_offset: PALETTES_AT as u64,
+                to: &self.palettes,
+                to_offset: 0,
+                size: palette_bytes as u64,
+            });
+        }
         // Bands of tile rows, as many as a dispatch can hold.
         let rows_per_dispatch = (self.vulkan.max_groups() / tiles_x).max(1);
         let buffers = [&self.memory, &self.tables, &self.primitives, &self.palettes, &self.bins];
-        let mut steps = Vec::new();
-        let immediates: Vec<Vec<u8>> = (0..tiles_y)
-            .step_by(rows_per_dispatch as usize)
-            .map(|row| {
-                [left as u32, top as u32, tiles_x, tiles_y, row]
-                    .iter()
-                    .flat_map(|word| word.to_le_bytes())
-                    .collect()
+        let bands: Vec<u32> = (0..tiles_y).step_by(rows_per_dispatch as usize).collect();
+        let immediates: Vec<[u8; 20]> = bands
+            .iter()
+            .map(|&row| {
+                let mut out = [0; 20];
+                for (chunk, word) in
+                    out.chunks_mut(4).zip([left as u32, top as u32, tiles_x, tiles_y, row])
+                {
+                    chunk.copy_from_slice(&word.to_le_bytes());
+                }
+                out
             })
             .collect();
-        for (n, row) in (0..tiles_y).step_by(rows_per_dispatch as usize).enumerate() {
+        for (n, &row) in bands.iter().enumerate() {
             steps.push(Step::Dispatch {
                 pipeline: &self.draw,
                 buffers: &buffers,
@@ -326,12 +389,8 @@ impl Gpu {
                 groups: (tiles_y - row).min(rows_per_dispatch) * tiles_x,
             });
         }
-        // At most the submission's dispatch limit at a time.
         // The shaders run while the CPU goes on; the next use of the GPU
         // waits for them.
-        for chunk in steps.chunks(32) {
-            self.vulkan.submit_async(chunk)?;
-        }
-        Ok(())
+        self.vulkan.submit_async(&steps)
     }
 }

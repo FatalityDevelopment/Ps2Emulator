@@ -170,17 +170,20 @@ impl GpuRenderer {
     }
 
     /// Queues a primitive for the GPU, or returns `false` if it has to go
-    /// to the CPU: the GPU runs the pixels of a primitive concurrently, so
-    /// one sampling pages it writes itself (feedback) depends on an order
-    /// only the CPU follows. The batch is drawn first if the primitive
-    /// samples pages an earlier one in it writes: primitives of a batch
-    /// run concurrently and only keep their order per pixel.
+    /// to the CPU. The GPU runs the pixels of a primitive concurrently, so
+    /// one sampling pages it writes itself (feedback) is split into bands
+    /// of rows that do not ([`GpuRenderer::queue_rows`]). Primitives of a
+    /// batch run concurrently too and only keep their order per pixel, so
+    /// the batch is drawn first if this one samples pages an earlier one
+    /// writes, or writes pages an earlier one samples.
     fn queue(&mut self, primitive: Primitive) -> bool {
         let (written, read) = Self::primitive_pages(&primitive);
         if overlap(&read, &written) {
-            return false;
+            return self.queue_rows(primitive);
         }
-        if overlap(&read, &self.written) {
+        // Read after write, and write after read: pixels of one batch run
+        // concurrently, so either order needs the batch drawn first.
+        if overlap(&read, &self.written) || overlap(&written, &self.sampled) {
             self.flush_draws();
         }
         add(&mut self.sampled, &read);
@@ -203,6 +206,74 @@ impl GpuRenderer {
         true
     }
 
+    /// Queues a primitive that samples pages it writes as bands of rows
+    /// that do not, top to bottom (the CPU's order), halving bands until
+    /// they are free of feedback; `false` if a single row still is (the
+    /// CPU renderer then draws the whole primitive).
+    fn queue_rows(&mut self, primitive: Primitive) -> bool {
+        let mut bands = Vec::new();
+        let [_, top, _, bottom] = primitive.bounds;
+        if !Self::bands(&primitive, top, bottom, &mut bands) {
+            return false;
+        }
+        for band in bands {
+            let queued = self.queue(band);
+            debug_assert!(queued, "bands are free of feedback");
+        }
+        true
+    }
+
+    /// Appends to `bands` rows `top..=bottom` of `primitive` as bands that
+    /// sample none of the pages they write; `false` if impossible.
+    fn bands(primitive: &Primitive, top: i32, bottom: i32, bands: &mut Vec<Primitive>) -> bool {
+        let Some(band) = primitive.rows(top, bottom) else { return false };
+        let (written, read) = Self::primitive_pages(&band);
+        if !overlap(&read, &written) {
+            bands.push(band);
+            return true;
+        }
+        if top == bottom {
+            return false;
+        }
+        let middle = top + (bottom - top) / 2;
+        Self::bands(primitive, top, middle, bands)
+            && Self::bands(primitive, middle + 1, bottom, bands)
+    }
+
+    /// Does a local→local copy on the GPU when that saves reading pages
+    /// back (the source or destination was drawn on the GPU) and the
+    /// parallel copy is exact (same pixel size, no shared page); returns
+    /// whether it did.
+    fn gpu_copy(&mut self) -> bool {
+        let (source, from) = self.registers.source();
+        let (destination, to) = self.registers.destination();
+        let bits = psm::bits_per_pixel;
+        if from.pixels() == 0 || bits(source.psm) != bits(destination.psm) {
+            return false;
+        }
+        let (read, written) = (rect_pages(source, from), rect_pages(destination, to));
+        let mut both = read;
+        add(&mut both, &written);
+        if !overlap(&both, &self.gpu_dirty) && !overlap(&both, &self.written) {
+            return false;
+        }
+        // Pending draws touching either side come first, and the GPU needs
+        // what the CPU wrote there.
+        self.flush_if_busy(&both);
+        self.push();
+        let copied = self
+            .gpu
+            .copy(source, (from.x, from.y), destination, (to.x, to.y), (from.columns, from.rows))
+            .expect("GPU copy");
+        if !copied {
+            return false;
+        }
+        add(&mut self.gpu_dirty, &written);
+        // The CPU renderer's transfer state is idle, as after a copy.
+        self.cpu.start_transfer(3);
+        true
+    }
+
     /// The pages a primitive writes, and the pages its texture reads.
     fn primitive_pages(primitive: &Primitive) -> (Pages, Pages) {
         let [left, top, right, bottom] = primitive.bounds;
@@ -213,21 +284,18 @@ impl GpuRenderer {
             rows: (bottom - top + 1) as u32,
         };
         let mut written = pages(primitive.ops.frame, rect);
-        if primitive.ops.depth.is_some() {
+        if primitive.ops.depth.is_some_and(|(_, _, write)| write) {
             add(&mut written, &pages(primitive.ops.depth_buffer, rect));
         }
         let mut read = NONE;
         if let Some(texture) = &primitive.texture {
-            let axis = |size: u32, wrap: ps2_gs::texture::WrapSetup| {
-                if wrap.mode >= 2 { size.max(1024) } else { size }
-            };
-            let rect = Rect {
-                x: 0,
-                y: 0,
-                columns: axis(texture.size.0, texture.wrap[0]),
-                rows: axis(texture.size.1, texture.wrap[1]),
-            };
-            read = pages(texture.buffer, rect);
+            let [columns, rows] = texture.region;
+            for (x0, x1) in columns.into_iter().flatten() {
+                for (y0, y1) in rows.into_iter().flatten() {
+                    let rect = Rect { x: x0, y: y0, columns: x1 - x0 + 1, rows: y1 - y0 + 1 };
+                    add(&mut read, &pages(texture.buffer, rect));
+                }
+            }
         }
         (written, read)
     }
@@ -322,7 +390,7 @@ impl Renderer for GpuRenderer {
         match draw.setup() {
             Setup::Nothing => return true,
             Setup::Primitive(primitive) => {
-                if self.cpu.transfers_quiet() && self.queue(*primitive) {
+                if self.cpu.transfers_quiet() && self.queue(primitive) {
                     return true;
                 }
                 let (written, read) = Self::primitive_pages(&primitive);
@@ -369,12 +437,18 @@ impl Renderer for GpuRenderer {
                 self.transfer_pages = touched;
             }
             2 => {
+                if self.gpu_copy() {
+                    return;
+                }
                 let (buffer, rect) = self.registers.destination();
                 touched = rect_pages(buffer, rect);
                 let (buffer, rect) = self.registers.source();
                 add(&mut touched, &rect_pages(buffer, rect));
             }
-            1 => self.cpu_read(&ALL),
+            1 => {
+                let (buffer, rect) = self.registers.source();
+                self.cpu_read(&rect_pages(buffer, rect));
+            }
             _ => {}
         }
         // A copy writes only its destination, but reading the source

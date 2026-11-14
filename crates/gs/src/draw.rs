@@ -773,6 +773,9 @@ pub struct Primitive {
 }
 
 /// What [`Draw::setup`] makes of a primitive.
+// Returned once per primitive and matched at once: boxing the large
+// variant would cost a heap allocation per primitive instead.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Setup {
     /// It draws no pixels.
@@ -780,7 +783,7 @@ pub enum Setup {
     /// It needs something not emulated at all (the frame format).
     Unsupported,
     /// Pixels to evaluate.
-    Primitive(Box<Primitive>),
+    Primitive(Primitive),
 }
 
 impl Draw {
@@ -816,13 +819,32 @@ impl Draw {
         let tex0 = Tex0(context.tex0);
         let palette = (sampler.is_some() && tex0.indexed()).then_some((tex0, self.texa));
         // The texture setup for vertices whose coordinates scale together.
-        let texture = |coordinates: Coordinates| {
+        // The texture setup of primitive `p`, whose vertices' coordinates
+        // scale together as `coordinates`.
+        let texture = |p: &Primitive, coordinates: Coordinates, vertices: &[Vertex]| {
             sampler.map(|sampler| {
                 let lod = match coordinates {
                     Coordinates::Uv => Lod::Fixed(sampler.linear(1.0)),
                     Coordinates::Stq { scale } => sampler.lod(scale),
                 };
-                sampler.setup(settings.fst, lod)
+                // Coordinates with 8 fraction bits each axis reaches: exactly
+                // from the planes for `UV`; from the vertices with two texels
+                // of margin for `STQ` (float bounds of an integer division).
+                let texels = match coordinates {
+                    Coordinates::Uv => Some(uv_texels(p, lod == Lod::Fixed(true))),
+                    Coordinates::Stq { .. } => {
+                        let extent = texel_range(false, vertices, sampler.size());
+                        let fixed = |(lo, hi): (f64, f64)| {
+                            (
+                                ((lo - 2.0) * 256.0).floor() as i64,
+                                ((hi + 2.0) * 256.0).floor() as i64,
+                            )
+                        };
+                        extent.map(|e| e.map(|range| tap_texels(fixed(range), true)))
+                    }
+                };
+                let region = sampler.region(texels);
+                sampler.setup(settings.fst, lod, region)
             })
         };
         let pixel_ops = PixelOps {
@@ -860,15 +882,17 @@ impl Draw {
             }
             let coordinates = Coordinates::of(settings.fst, &[v]);
             let fixed = v.fixed(coordinates);
-            return Setup::Primitive(Box::new(Primitive {
+            let mut primitive = Primitive {
                 bounds: [x, y, x, y],
                 edges: None,
                 line: None,
                 planes: std::array::from_fn(|k| PlaneSetup { origin: fixed[k], dx: 0, dy: 0 }),
-                texture: texture(coordinates),
+                texture: None,
                 palette,
                 ops: pixel_ops,
-            }));
+            };
+            primitive.texture = texture(&primitive, coordinates, &[v]);
+            return Setup::Primitive(primitive);
         }
         if matches!(kind, prim::LINE | prim::LINE_STRIP) {
             let (a, b) = (flat(vertices[0]), flat(vertices[1]));
@@ -883,7 +907,7 @@ impl Draw {
             }
             let coordinates = Coordinates::of(settings.fst, &[a, b]);
             let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
-            return Setup::Primitive(Box::new(Primitive {
+            let mut primitive = Primitive {
                 bounds: [left, top, right, bottom],
                 edges: None,
                 line: Some(LineSetup { start: (a.x, a.y), delta: (dx, dy), steps }),
@@ -892,10 +916,12 @@ impl Draw {
                     dx: to[k] - from[k],
                     dy: 0,
                 }),
-                texture: texture(coordinates),
+                texture: None,
                 palette,
                 ops: pixel_ops,
-            }));
+            };
+            primitive.texture = texture(&primitive, coordinates, &[a, b]);
+            return Setup::Primitive(primitive);
         }
         if kind == prim::SPRITE {
             let (a, b) = (vertices[0], vertices[1]);
@@ -919,15 +945,17 @@ impl Draw {
             let t = ramp(from[FIXED_T], to[FIXED_T], a.y, b.y, top);
             planes[FIXED_S] = PlaneSetup { origin: s.origin, dx: s.dx, dy: 0 };
             planes[FIXED_T] = PlaneSetup { origin: t.origin, dx: 0, dy: t.dx };
-            return Setup::Primitive(Box::new(Primitive {
+            let mut primitive = Primitive {
                 bounds: [left, top, right, bottom],
                 edges: None,
                 line: None,
                 planes,
-                texture: texture(coordinates),
+                texture: None,
                 palette,
                 ops: pixel_ops,
-            }));
+            };
+            primitive.texture = texture(&primitive, coordinates, &[a, b]);
+            return Setup::Primitive(primitive);
         }
         let (a, b, c) = (flat(vertices[0]), flat(vertices[1]), flat(vertices[2]));
         let area = edge(a, b, c.x, c.y);
@@ -951,16 +979,122 @@ impl Draw {
         });
         let coordinates = Coordinates::of(settings.fst, &[a, b, c]);
         let all = planes(a, b, c, area, left, top, coordinates);
-        Setup::Primitive(Box::new(Primitive {
+        let mut primitive = Primitive {
             bounds: [left, top, right, bottom],
             edges: Some(edges),
             line: None,
             planes: all.map(Into::into),
-            texture: texture(coordinates),
+            texture: None,
             palette,
             ops: pixel_ops,
-        }))
+        };
+        primitive.texture = texture(&primitive, coordinates, &[a, b, c]);
+        Setup::Primitive(primitive)
     }
+}
+
+/// The texels the taps of coordinates `lo..=hi` (8 fraction bits) fetch,
+/// with the bilinear neighbour if `linear`.
+fn tap_texels((lo, hi): (i64, i64), linear: bool) -> (i64, i64) {
+    if linear {
+        (lo.saturating_sub(128) >> 8, (hi.saturating_sub(128) >> 8) + 1)
+    } else {
+        (lo >> 8, hi >> 8)
+    }
+}
+
+/// The texels a `UV`-textured primitive fetches on each axis, before
+/// wrapping.
+fn uv_texels(p: &Primitive, linear: bool) -> [(i64, i64); 2] {
+    uv_extent(p).map(|range| tap_texels(range, linear))
+}
+
+impl Primitive {
+    /// The rows `top..=bottom` of the primitive (inside its bounds) as a
+    /// primitive of its own that draws exactly those pixels the same way:
+    /// the planes and edges are moved to the new reference pixel with the
+    /// same wrapping arithmetic, and a `UV` texture's region narrows to
+    /// what those rows read. `None` for a line, whose steps are not rows.
+    pub fn rows(&self, top: i32, bottom: i32) -> Option<Primitive> {
+        if self.line.is_some() {
+            return None;
+        }
+        let [left, old_top, right, old_bottom] = self.bounds;
+        assert!(old_top <= top && top <= bottom && bottom <= old_bottom, "rows inside the bounds");
+        let down = i64::from(top - old_top);
+        let mut p = *self;
+        p.bounds = [left, top, right, bottom];
+        for plane in &mut p.planes {
+            plane.origin = plane.origin.wrapping_add(plane.dy.wrapping_mul(down));
+        }
+        if let Some(edges) = &mut p.edges {
+            for edge in edges {
+                edge.start = edge.start.wrapping_add(edge.step_y.wrapping_mul(down));
+            }
+        }
+        if let Some(mut texture) = p.texture
+            && texture.fst
+        {
+            let linear = texture.filter == crate::texture::FilterSetup::Fixed(true);
+            texture.region = texture.wrap_texels(Some(uv_texels(&p, linear)));
+            p.texture = Some(texture);
+        }
+        Some(p)
+    }
+}
+
+/// The `UV` coordinates (with 8 fraction bits) primitive `p` reaches on
+/// each axis: its S and T planes are affine over its bounds, so the extremes
+/// are at the corners (for a line, at its two ends).
+fn uv_extent(p: &Primitive) -> [(i64, i64); 2] {
+    let [left, top, right, bottom] = p.bounds;
+    let (w, h) = (i64::from(right - left), i64::from(bottom - top));
+    let extent = |plane: PlaneSetup| {
+        let values: [i64; 4] = if p.line.is_some() {
+            [plane.origin, plane.origin.wrapping_add(plane.dx), plane.origin, plane.origin]
+        } else {
+            let at = |x: i64, y: i64| {
+                plane
+                    .origin
+                    .wrapping_add(plane.dx.wrapping_mul(x))
+                    .wrapping_add(plane.dy.wrapping_mul(y))
+            };
+            [at(0, 0), at(w, 0), at(0, h), at(w, h)]
+        };
+        // 12.4 texels with 16 fraction bits to 8 fraction bits.
+        let values = values.map(|v| v >> 12);
+        (*values.iter().min().expect("four"), *values.iter().max().expect("four"))
+    };
+    [extent(p.planes[FIXED_S]), extent(p.planes[FIXED_T])]
+}
+
+/// The range of texel coordinates (U and V, divided by `Q` and scaled by
+/// the texture `size` for `STQ`) over `vertices`, or `None` where the
+/// division can go anywhere (a `Q` that is zero, changes sign or is not
+/// finite). Between the vertices `S/Q` stays inside this range because
+/// `S`, `T` and `Q` are interpolated linearly and `Q` keeps its sign.
+fn texel_range(fst: bool, vertices: &[Vertex], size: (i64, i64)) -> Option<[(f64, f64); 2]> {
+    let mut range = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+    let (mut positive, mut negative) = (false, false);
+    for v in vertices {
+        let (u, w) = if fst {
+            (v.values[value::S], v.values[value::T])
+        } else {
+            let q = v.values[value::Q];
+            if !q.is_finite() || q == 0.0 {
+                return None;
+            }
+            (positive, negative) = (positive || q > 0.0, negative || q < 0.0);
+            let (w, h) = (size.0 as f64, size.1 as f64);
+            (v.values[value::S] / q * w, v.values[value::T] / q * h)
+        };
+        if !u.is_finite() || !w.is_finite() {
+            return None;
+        }
+        range[0] = (range[0].0.min(u), range[0].1.max(u));
+        range[1] = (range[1].0.min(w), range[1].1.max(w));
+    }
+    (!(positive && negative)).then_some(range)
 }
 
 /// Draws `draw` into `renderer`'s local memory. Returns `false` if the
