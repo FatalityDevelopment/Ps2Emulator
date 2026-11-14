@@ -313,6 +313,11 @@ impl Vulkan {
         Self { shared, name, queue, memory_types, pool, commands, descriptors, fence, max_groups }
     }
 
+    /// Largest workgroup count of a dispatch.
+    pub(crate) fn max_groups(&self) -> u32 {
+        self.max_groups
+    }
+
     /// The device's name.
     pub(crate) fn name(&self) -> &str {
         &self.name
