@@ -12,9 +12,9 @@ pub mod draw;
 mod gif;
 pub mod memory;
 mod pixel;
-mod renderer;
+pub mod renderer;
 use renderer::{CpuRenderer, Renderer};
-mod texture;
+pub mod texture;
 pub mod trace;
 mod transfer;
 
@@ -375,6 +375,14 @@ impl Gs {
         let transfers = Transfers::load(r)?;
         gs.renderer = Box::new(CpuRenderer { memory, clut, transfers, taps: Vec::new() });
         Ok(gs)
+    }
+
+    /// Replaces the renderer, handing it the local memory, CLUT and
+    /// transfer state of the current one (a GPU renderer starts from what
+    /// the CPU one holds).
+    pub fn set_renderer(&mut self, make: impl FnOnce(renderer::CpuRenderer) -> Box<dyn Renderer>) {
+        let cpu = self.renderer.to_cpu();
+        self.renderer = make(cpu);
     }
 
     /// The frame the CRTC shows: the enabled read circuits combined by

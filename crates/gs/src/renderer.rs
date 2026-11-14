@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Works on local memory for the front end, in the order the GS would.
-pub(crate) trait Renderer: std::fmt::Debug + Send {
+pub trait Renderer: std::fmt::Debug + Send {
     /// Draws a primitive. Returns `false` if it was skipped because it
     /// needs something not emulated yet.
     fn draw(&mut self, draw: &Draw) -> bool;
@@ -69,7 +69,7 @@ impl Clone for Box<dyn Renderer> {
 /// The software renderer: local memory, the CLUT and transfers on the
 /// CPU, primitives drawn by the rasterizer in [`crate::draw`].
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CpuRenderer {
+pub struct CpuRenderer {
     pub(crate) memory: LocalMemory,
     pub(crate) clut: Clut,
     pub(crate) transfers: Transfers,

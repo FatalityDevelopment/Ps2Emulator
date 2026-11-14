@@ -231,7 +231,7 @@ fn whole(fixed: i64, max: i64) -> i64 {
 
 /// A vertex in window coordinates (12.4 fixed point) with its attributes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Vertex {
+pub struct Vertex {
     x: i32,
     y: i32,
     /// R, G, B, A, S, T, Q, Z and fog.
@@ -239,6 +239,22 @@ struct Vertex {
 }
 
 impl Vertex {
+    /// Window X, 12.4 fixed point (the drawing offset already removed).
+    pub fn x(&self) -> i32 {
+        self.x
+    }
+
+    /// Window Y, 12.4 fixed point.
+    pub fn y(&self) -> i32 {
+        self.y
+    }
+
+    /// R, G, B, A, S (or U), T (or V), Q, Z and fog, as the rasterizer
+    /// interpolates them.
+    pub fn values(&self) -> &[f64; value::COUNT] {
+        &self.values
+    }
+
     /// The colour as packed RGBA (red in the low byte).
     fn rgba(&self) -> u32 {
         pack_colour(|k| self.values[k])
@@ -562,7 +578,7 @@ impl DrawState {
 /// A complete primitive with every register drawing it reads, as the
 /// front end hands it to a [`Renderer`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Draw {
+pub struct Draw {
     /// `PRIM` type (`prim::POINT` ... `prim::SPRITE`).
     kind: u8,
     /// The first `count` are the primitive's (a fan's origin first).
@@ -576,6 +592,76 @@ pub(crate) struct Draw {
     fogcol: u64,
     pabe: bool,
     colclamp: bool,
+}
+
+/// The raw registers a primitive is drawn with, as written by the game.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Registers {
+    /// `XYOFFSET`.
+    pub xyoffset: u64,
+    /// `SCISSOR`.
+    pub scissor: u64,
+    /// `FRAME`.
+    pub frame: u64,
+    /// `TEX0`.
+    pub tex0: u64,
+    /// `TEX1`.
+    pub tex1: u64,
+    /// `CLAMP`.
+    pub clamp: u64,
+    /// `TEST`.
+    pub test: u64,
+    /// `ALPHA`.
+    pub alpha: u64,
+    /// `ZBUF`.
+    pub zbuf: u64,
+    /// `FBA`.
+    pub fba: bool,
+    /// `PRIM` or `PRMODE` attribute bits (`TME`, `FST`, `ABE`, ...).
+    pub attributes: u64,
+    /// `TEXA`.
+    pub texa: u64,
+    /// `FOGCOL`.
+    pub fogcol: u64,
+    /// `PABE`.
+    pub pabe: bool,
+    /// `COLCLAMP`.
+    pub colclamp: bool,
+}
+
+impl Draw {
+    /// `PRIM` type: 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle
+    /// strip, 5 triangle fan, 6 sprite.
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The primitive's vertices (a fan's origin first).
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.vertices[..self.count]
+    }
+
+    /// Every register the primitive reads.
+    pub fn registers(&self) -> Registers {
+        let c = &self.context;
+        Registers {
+            xyoffset: c.xyoffset,
+            scissor: c.scissor,
+            frame: c.frame,
+            tex0: c.tex0,
+            tex1: c.tex1,
+            clamp: c.clamp,
+            test: c.test,
+            alpha: c.alpha,
+            zbuf: c.zbuf,
+            fba: c.fba,
+            attributes: self.attributes,
+            texa: self.texa,
+            fogcol: self.fogcol,
+            pabe: self.pabe,
+            colclamp: self.colclamp,
+        }
+    }
 }
 
 /// Draws `draw` into `renderer`'s local memory. Returns `false` if the

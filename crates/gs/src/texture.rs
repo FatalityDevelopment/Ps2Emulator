@@ -71,9 +71,19 @@ pub(crate) enum Format {
 
 /// A decoded `TEX0` register.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Tex0(pub(crate) u64);
+pub struct Tex0(pub(crate) u64);
 
 impl Tex0 {
+    /// Wraps the raw register value.
+    pub const fn new(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// The raw register value.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
     /// Bits a `TEX2` write replaces: `PSM` and the CLUT fields.
     pub(crate) const TEX2_BITS: u64 = (0x3f << 20) | (!0 << 37);
     /// Bits that select how CLUT entries become colours: `PSM` (index
