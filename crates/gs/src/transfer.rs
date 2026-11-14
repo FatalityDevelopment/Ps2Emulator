@@ -8,7 +8,7 @@
 //! supported; data is packed little-endian at the format's size (3 bytes
 //! for the 24-bit formats, low nibble first for the 4-bit ones).
 
-use crate::memory::{Buffer, LocalMemory, psm};
+use crate::memory::{Buffer, ByteRow, LocalMemory, psm};
 
 /// An active host→local transfer.
 #[derive(Debug, Clone, Default)]
@@ -151,6 +151,29 @@ impl Transfers {
         let bits = psm::bits_per_pixel(upload.buffer.psm);
         let mask = (1u64 << bits) - 1;
         let end_y = ((self.trxpos >> 48) & 0x7ff) as u32 + upload.height_px;
+        if upload.buffer.psm == psm::T8 && upload.pending_bits == 0 && upload.width_px != 0 {
+            // Most uploads are T8: one pixel per byte, written a line at a
+            // time.
+            let words = memory.words_mut();
+            let mut row = ByteRow::new(upload.buffer, upload.y);
+            for &byte in bytes {
+                if upload.y >= end_y {
+                    self.upload = None;
+                    return;
+                }
+                row.write(words, upload.x, byte);
+                upload.x += 1;
+                if upload.x >= upload.x0 + upload.width_px {
+                    upload.x = upload.x0;
+                    upload.y += 1;
+                    row = ByteRow::new(upload.buffer, upload.y);
+                }
+            }
+            if upload.y >= end_y {
+                self.upload = None;
+            }
+            return;
+        }
         for &byte in bytes {
             upload.pending |= u64::from(byte) << upload.pending_bits;
             upload.pending_bits += 8;

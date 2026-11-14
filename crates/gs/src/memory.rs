@@ -492,6 +492,44 @@ impl Texels {
     }
 }
 
+/// A line of a `T8` buffer, with the page arithmetic done once for all its
+/// pixels (texture uploads are mostly `T8`).
+#[derive(Clone, Copy)]
+pub(crate) struct ByteRow {
+    offsets: &'static [u16; 128],
+    /// Byte address of the line's first page.
+    base: u32,
+}
+
+impl ByteRow {
+    /// Line `y` of `buffer` (a `T8` buffer).
+    #[inline(always)]
+    pub(crate) fn new(buffer: Buffer, y: u32) -> Self {
+        let Buffer { base, width, .. } = buffer;
+        Self {
+            offsets: &PAGE_8_TABLE[(y & 63) as usize],
+            base: (base + (y >> 6) * (width >> 1) * 32) * 256,
+        }
+    }
+
+    /// The word and bit shift of pixel `x`: where `Row` puts it.
+    #[inline(always)]
+    fn locate(&self, x: u32) -> (usize, u32) {
+        let page = (x >> 7) * 32 * 256;
+        let byte = (self.base + page + u32::from(self.offsets[(x & 127) as usize])) as usize
+            & (WORDS * 4 - 1);
+        (byte >> 2, (byte as u32 & 3) * 8)
+    }
+
+    /// Writes pixel `x`.
+    #[inline(always)]
+    pub(crate) fn write(&self, words: &mut Words, x: u32, value: u8) {
+        let (word, shift) = self.locate(x);
+        let word = &mut words[word];
+        *word = (*word & !(0xff << shift)) | (u32::from(value) << shift);
+    }
+}
+
 /// A scanline of a buffer of any format. Addresses are in the format's
 /// storage unit (words, halfwords, bytes or nibbles). Unknown formats
 /// behave as `CT32`.
@@ -684,6 +722,23 @@ impl LocalMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_rows_write_where_t8_rows_do() {
+        for (base, width) in [(0, 2), (0x1234, 4), (0x3fc0, 10), (77, 1)] {
+            let buffer = Buffer { base, width, psm: psm::T8 };
+            let (mut a, mut b) = (LocalMemory::default(), LocalMemory::default());
+            for y in (0..300).step_by(7) {
+                let row = ByteRow::new(buffer, y);
+                for x in (0..700).step_by(5) {
+                    let value = (x * 7 + y * 13) as u8;
+                    row.write(a.words_mut(), x, value);
+                    b.write(buffer, x, y, u32::from(value), 0);
+                }
+            }
+            assert!(a.words() == b.words(), "base {base:#x}, width {width}");
+        }
+    }
 
     #[test]
     fn first_block_follows_the_column_table() {

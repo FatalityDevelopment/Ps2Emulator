@@ -1,0 +1,135 @@
+//! The boundary between the GS front end and what works on local memory.
+//!
+//! The front end ([`crate::Gs`], [`crate::draw::DrawState`]) keeps the
+//! registers, parses GIF packets and assembles primitives. Everything that
+//! reads or writes the 4 MiB of local memory goes through a [`Renderer`]:
+//! drawing a primitive, loading the CLUT, host↔local and local↔local
+//! transfers, and reading memory for the display. [`CpuRenderer`] does it
+//! all on the CPU and is the reference a GPU renderer is checked against
+//! (see `docs/gpu-renderer.md`).
+
+use crate::{
+    draw::Draw,
+    memory::LocalMemory,
+    texture::{Clut, Tap, Tex0},
+    transfer::Transfers,
+};
+
+/// Works on local memory for the front end, in the order the GS would.
+pub(crate) trait Renderer: std::fmt::Debug + Send {
+    /// Draws a primitive. Returns `false` if it was skipped because it
+    /// needs something not emulated yet.
+    fn draw(&mut self, draw: &Draw) -> bool;
+
+    /// The CLUT side of a `TEX0`/`TEX2` write: loads the CLUT from local
+    /// memory if `CLD` asks for it.
+    fn write_tex0(&mut self, tex0: Tex0, texclut: u64);
+
+    /// Writes `BITBLTBUF`, `TRXPOS` or `TRXREG`.
+    fn set_transfer_register(&mut self, register: u8, value: u64);
+
+    /// Starts (or cancels) a transfer: a `TRXDIR` write.
+    fn start_transfer(&mut self, direction: u64);
+
+    /// Host data for the active host→local transfer (`HWREG` or a GIF
+    /// IMAGE quadword).
+    fn write_transfer(&mut self, bytes: &[u8]);
+
+    /// Quadwords left in the active local→host transfer.
+    fn download_qwords(&self) -> u32;
+
+    /// The next quadword of the active local→host transfer, if one is
+    /// active.
+    fn read_download(&mut self) -> Option<u128>;
+
+    /// No transfer in progress.
+    fn transfers_quiet(&self) -> bool;
+
+    /// Local memory as it is after everything submitted so far.
+    fn memory(&self) -> &LocalMemory;
+
+    /// Mutable local memory, for the host (loading test images, restoring
+    /// traces).
+    fn memory_mut(&mut self) -> &mut LocalMemory;
+
+    /// A `CSR` reset: the CLUT and transfers start over, local memory keeps
+    /// its contents.
+    fn reset(&mut self);
+
+    /// Everything the renderer holds, on the CPU (snapshots and copies).
+    fn to_cpu(&self) -> CpuRenderer;
+}
+
+impl Clone for Box<dyn Renderer> {
+    fn clone(&self) -> Self {
+        Box::new(self.to_cpu())
+    }
+}
+
+/// The software renderer: local memory, the CLUT and transfers on the
+/// CPU, primitives drawn by the rasterizer in [`crate::draw`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CpuRenderer {
+    pub(crate) memory: LocalMemory,
+    pub(crate) clut: Clut,
+    pub(crate) transfers: Transfers,
+    /// Scratch space for the per-column texture taps of a sprite.
+    pub(crate) taps: Vec<Tap>,
+}
+
+impl Renderer for CpuRenderer {
+    fn draw(&mut self, draw: &Draw) -> bool {
+        crate::draw::rasterize(self, draw)
+    }
+
+    fn write_tex0(&mut self, tex0: Tex0, texclut: u64) {
+        self.clut.write_tex0(tex0, texclut, &self.memory);
+    }
+
+    fn set_transfer_register(&mut self, register: u8, value: u64) {
+        use crate::draw::reg;
+        match register {
+            reg::BITBLTBUF => self.transfers.set_bitbltbuf(value),
+            reg::TRXPOS => self.transfers.set_trxpos(value),
+            reg::TRXREG => self.transfers.set_trxreg(value),
+            _ => unreachable!("not a transfer register: {register:#x}"),
+        }
+    }
+
+    fn start_transfer(&mut self, direction: u64) {
+        self.transfers.start(direction, &mut self.memory);
+    }
+
+    fn write_transfer(&mut self, bytes: &[u8]) {
+        self.transfers.write(bytes, &mut self.memory);
+    }
+
+    fn download_qwords(&self) -> u32 {
+        self.transfers.download_qwords()
+    }
+
+    fn read_download(&mut self) -> Option<u128> {
+        self.transfers.read_qword(&self.memory)
+    }
+
+    fn transfers_quiet(&self) -> bool {
+        self.transfers.quiet()
+    }
+
+    fn memory(&self) -> &LocalMemory {
+        &self.memory
+    }
+
+    fn memory_mut(&mut self) -> &mut LocalMemory {
+        &mut self.memory
+    }
+
+    fn reset(&mut self) {
+        let memory = std::mem::take(&mut self.memory);
+        *self = Self { memory, ..Self::default() };
+    }
+
+    fn to_cpu(&self) -> CpuRenderer {
+        self.clone()
+    }
+}
