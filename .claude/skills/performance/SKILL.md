@@ -186,10 +186,20 @@ CLUT with REPEAT wrapping and MODULATE, 11% bilinear `CT16` clamped and
 | Texture format as a type parameter of the shaded-span loops (`texture::Fetch`: `Indexed8`, `Rgba32`, `Rgba16`, `AnyFormat`), chosen once per span | 115.3 → 104.4 (median of 5) |
 | Depth test before shading in loops compiled with it (a pixel failing it is dropped whatever its colour) | 116.7 → 99.5 (median of 5) |
 | Both, against the trace tool's build | best 112.3 → 89.3 (7 runs; medians 156 → 120 on a busy machine) |
+| `T8` uploads written a line at a time through `memory::ByteRow` (80% of the 1.2 MB uploaded per field is `T8`) | 101.3 → 95.6 (median of 6) |
 
-Tried without a measurable gain: writing uploads through one `Row` per
-line instead of per pixel (the cost is elsewhere in `Transfers::write`),
-and reading a bilinear sample's two texel lines once each for `T8`.
+Tried without a measurable gain: writing uploads through the general
+`Row` per line instead of per pixel; reading a bilinear sample's two
+texel lines once each for `T8`; per-format sprite loops (95.7 → 93.7,
+inside the noise, for 140 more loop instances).
+
+Where textured shading goes (experiments that break the output, trace
+replay): no texturing at all 102.5 → 59.6 ms/field, nearest instead of
+bilinear → 91.8, so the per-pixel sampling work (Q divide, coordinate
+wrap, address, texture function) costs far more than the three extra
+texel reads; neither dropping the Q divide nor the palette lookup alone
+is measurable. Big further gains need a different approach (a cache of
+decoded textures, or the GPU renderer).
 
 `ps2 bench-vu [--steps RUNS]` runs a vertex transform microprogram
 (load, matrix multiply through ACC, CLIP, DIV/WAITQ, MULq, FTOI4, store,
