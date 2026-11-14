@@ -730,6 +730,21 @@ pub struct PixelOps {
     pub colclamp: bool,
 }
 
+/// A line, set up as the CPU's DDA walks it: step `k` of `steps` is at
+/// `start + floor(delta·k / steps)` (12.4 positions, `k` from 0, once when
+/// `steps` is 0) and plots the pixel `(x + 8) >> 4` of it, with the
+/// [`Primitive::planes`] values `origin + floor(dx·k / steps)`. Two steps may
+/// plot the same pixel; the second then blends over the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSetup {
+    /// 12.4 position of the first step.
+    pub start: (i32, i32),
+    /// 12.4 distance from the first to the last point.
+    pub delta: (i32, i32),
+    /// Steps (pixels along the major axis, rounded up).
+    pub steps: i32,
+}
+
 /// A triangle or sprite set up so that every pixel can be
 /// evaluated on its own: coverage from [`Primitive::edges`] (or the bounds
 /// alone for a sprite), attributes from planes — the same integer
@@ -740,9 +755,11 @@ pub struct Primitive {
     /// Pixels to visit, inclusive and inside the scissor: left, top, right,
     /// bottom.
     pub bounds: [i32; 4],
-    /// The three edges of a triangle; `None` for a sprite, which covers its
-    /// whole bounds.
+    /// The three edges of a triangle; `None` for a sprite or point, which
+    /// covers its whole bounds, and for a line.
     pub edges: Option<[EdgeSetup; 3]>,
+    /// The walk of a line.
+    pub line: Option<LineSetup>,
     /// R, G, B, A, Z, fog coefficient, then S, T and Q (or U and V, in
     /// 12.4 texels shifted to 16 fraction bits, with `Q` unused).
     pub planes: [PlaneSetup; 9],
@@ -760,8 +777,7 @@ pub struct Primitive {
 pub enum Setup {
     /// It draws no pixels.
     Nothing,
-    /// It needs something not set up for per-pixel evaluation yet (points
-    /// and lines) or not emulated at all (the frame format).
+    /// It needs something not emulated at all (the frame format).
     Unsupported,
     /// Pixels to evaluate.
     Primitive(Box<Primitive>),
@@ -775,10 +791,7 @@ impl Draw {
     pub fn setup(&self) -> Setup {
         let Draw { kind, vertices, count, context, attributes, .. } = *self;
         if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S)
-            || !matches!(
-                kind,
-                prim::SPRITE | prim::TRIANGLE | prim::TRIANGLE_STRIP | prim::TRIANGLE_FAN
-            )
+            || kind > prim::SPRITE
         {
             return Setup::Unsupported;
         }
@@ -834,6 +847,56 @@ impl Draw {
             pabe: ops.pabe,
             colclamp: ops.colclamp,
         };
+        // Flat shading takes the colour of the last vertex.
+        let last = vertices[vertices.len() - 1];
+        let flat = |v: Vertex| {
+            if attributes & attr::IIP != 0 { v } else { v.with_colour_of(&last) }
+        };
+        if kind == prim::POINT {
+            let v = vertices[0];
+            let (x, y) = (round(v.x), round(v.y));
+            if x < sx0 || x > sx1 || y < sy0 || y > sy1 {
+                return Setup::Nothing;
+            }
+            let coordinates = Coordinates::of(settings.fst, &[v]);
+            let fixed = v.fixed(coordinates);
+            return Setup::Primitive(Box::new(Primitive {
+                bounds: [x, y, x, y],
+                edges: None,
+                line: None,
+                planes: std::array::from_fn(|k| PlaneSetup { origin: fixed[k], dx: 0, dy: 0 }),
+                texture: texture(coordinates),
+                palette,
+                ops: pixel_ops,
+            }));
+        }
+        if matches!(kind, prim::LINE | prim::LINE_STRIP) {
+            let (a, b) = (flat(vertices[0]), flat(vertices[1]));
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let steps = (dx.abs().max(dy.abs()) + 15) / 16;
+            let left = round(a.x.min(b.x)).max(sx0);
+            let right = round(a.x.max(b.x)).min(sx1);
+            let top = round(a.y.min(b.y)).max(sy0);
+            let bottom = round(a.y.max(b.y)).min(sy1);
+            if left > right || top > bottom {
+                return Setup::Nothing;
+            }
+            let coordinates = Coordinates::of(settings.fst, &[a, b]);
+            let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
+            return Setup::Primitive(Box::new(Primitive {
+                bounds: [left, top, right, bottom],
+                edges: None,
+                line: Some(LineSetup { start: (a.x, a.y), delta: (dx, dy), steps }),
+                planes: std::array::from_fn(|k| PlaneSetup {
+                    origin: from[k],
+                    dx: to[k] - from[k],
+                    dy: 0,
+                }),
+                texture: texture(coordinates),
+                palette,
+                ops: pixel_ops,
+            }));
+        }
         if kind == prim::SPRITE {
             let (a, b) = (vertices[0], vertices[1]);
             let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
@@ -859,17 +922,13 @@ impl Draw {
             return Setup::Primitive(Box::new(Primitive {
                 bounds: [left, top, right, bottom],
                 edges: None,
+                line: None,
                 planes,
                 texture: texture(coordinates),
                 palette,
                 ops: pixel_ops,
             }));
         }
-        // Flat shading takes the colour of the last vertex.
-        let last = vertices[vertices.len() - 1];
-        let flat = |v: Vertex| {
-            if attributes & attr::IIP != 0 { v } else { v.with_colour_of(&last) }
-        };
         let (a, b, c) = (flat(vertices[0]), flat(vertices[1]), flat(vertices[2]));
         let area = edge(a, b, c.x, c.y);
         if area == 0 {
@@ -895,6 +954,7 @@ impl Draw {
         Setup::Primitive(Box::new(Primitive {
             bounds: [left, top, right, bottom],
             edges: Some(edges),
+            line: None,
             planes: all.map(Into::into),
             texture: texture(coordinates),
             palette,

@@ -13,7 +13,7 @@ in `.claude/skills/performance/SKILL.md`.
 | IOP | Idle-loop skip; ~2% of samples. |
 | VU1 | Decoded blocks (recompiler stages 1–2), not native code. ~33% of gameplay time. |
 | GS (CPU) | Fixed-point arithmetic (bit-reproducible), per-format textured loops, early depth test. ~45% of gameplay time. Gameplay runs at ~10% of console speed. |
-| GS (GPU) | `crates/gpu`: Vulkan through `ash`, WGSL shaders compiled by `naga`. `GpuRenderer` (branch `gpu-draw`) implements the public `Renderer`: triangles and sprites (textured or not, the whole pixel pipeline) draw on the GPU in batches; transfers and CLUT loads are the CPU renderer's own code on its copy of memory, and the two copies are kept in step per 8 KiB page (`gpu_dirty`/`cpu_dirty`). Points, lines, feedback primitives and draws during a transfer go to the CPU renderer. `bench-gs <trace> --renderer gpu` prints the CPU's hash (`41bc3bc08cb3f294`) in ~9.1 s against the CPU's ~6.5 s on the Intel UHD 630 (quiet machine): ~5.4 s of that is shader time on the iGPU, the rest the CPU-side front end. |
+| GS (GPU) | `crates/gpu`: Vulkan through `ash`, WGSL shaders compiled by `naga`. `GpuRenderer` (branch `gpu-draw`) implements the public `Renderer`: points, lines, triangles and sprites (textured or not, the whole pixel pipeline) draw on the GPU in batches; transfers and CLUT loads are the CPU renderer's own code on its copy of memory, and the two copies are kept in step per 8 KiB page (`gpu_dirty`/`cpu_dirty`). Only feedback primitives (sampling what they write) and draws during a transfer go to the CPU renderer. `--renderer gpu` works for `bios`, `elf` and `bench-gs <trace>` (falls back to the CPU renderer without Vulkan). On the Intel UHD 630: `play.gstrace` replays to the CPU's hash in ~6.2 s (CPU renderer ~5.3-6.5 s); the BIOS boot to 1 G cycles gives an identical screenshot in ~23 s (CPU renderer ~21 s). The GPU does not yet run while the CPU emulates (each flush waits for the GPU). |
 | Tools | `gsdump` (REPL) + `ps2 bench-gs <trace>`: replay real GS frames, hash of local memory. |
 
 Open PRs/branches at handoff: `gpu-transfers` (this work, see below)
@@ -51,12 +51,14 @@ Per `gpu-renderer.md`:
    workgroup walks its tile's list in order. Bit-identical to the CPU on
    random scenes (`untextured_primitives_match_the_cpu`, despite the name
    it covers textures, render to texture and every format). Still to do:
-   points and lines (the CPU's `i128` line interpolation), mipmapping
-   (not emulated on the CPU either), a primitive sampling what it writes
+   mipmapping (not emulated on the CPU either), a primitive sampling what it writes
    itself or an earlier one of its batch (handled by splitting batches
    or falling back to the CPU — measure how often that happens in games).
    WGSL traps found: `i64(u32)` sign-extends on the Intel UHD 630, so
-   64-bit values are assembled from 16-bit halves.
+   64-bit values are assembled from 16-bit halves; i64 division is very
+   slow there (it was ~60% of shader time), so `floor_div` estimates in
+   f32 and refines. Lines: a pixel's thread finds the few DDA steps that
+   can plot it by estimate rather than walking every step.
 5. Run the GS on the GPU while the CPU emulates the next field.
 
 ### 3. VU1 native code — large, second biggest cost

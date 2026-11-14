@@ -615,7 +615,7 @@ impl Texture<'_> {
         let wrapped = |texel: i32| wrap(texel, size, mode, min, max) as u32;
         if linear {
             // Texel centres sit at half coordinates.
-            let fixed = saturate(coord - 128);
+            let fixed = saturate(coord.saturating_sub(128));
             let texel = fixed >> 8;
             Tap {
                 first: wrapped(texel),
