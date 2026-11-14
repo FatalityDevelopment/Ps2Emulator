@@ -382,8 +382,23 @@ impl Sampler {
     }
 
     /// Texture size in texels, for scaling normalised `S`/`T`.
-    pub(crate) fn size(&self) -> (f64, f64) {
-        (f64::from(self.size.0), f64::from(self.size.1))
+    pub(crate) fn size(&self) -> (i64, i64) {
+        (i64::from(self.size.0), i64::from(self.size.1))
+    }
+
+    /// The filter choice for a primitive whose `Q` values are scaled by
+    /// `scale` into integers (see `draw::Coordinates`): the LOD threshold
+    /// becomes the least integer `|Q|` that magnifies.
+    pub(crate) fn lod(&self, scale: f64) -> Lod {
+        match self.filter {
+            Filter::Fixed(linear) => Lod::Fixed(linear),
+            Filter::ByLod { threshold, magnify, minify } => {
+                let threshold = (threshold * scale).ceil();
+                // Saturating; NaN (a zero scale times infinity) magnifies.
+                let threshold = if threshold.is_nan() { 0 } else { threshold as i64 };
+                Lod::ByQ { threshold, magnify, minify }
+            }
+        }
     }
 
     /// Whether the LOD selects a linear filter (`TEX1.MMAG`/`MMIN`).
@@ -427,12 +442,11 @@ pub(crate) struct Texture<'a> {
 }
 
 impl Texture<'_> {
-    /// Samples at texel coordinates (`u`, `v`), `q` being the perspective
-    /// divisor used for the LOD (1 for `UV` coordinates), and applies the
-    /// texture function to the vertex colour. `K` reads the texels.
+    /// Samples at texel coordinates (`u`, `v`, with 8 fraction bits) with
+    /// the bilinear filter if `linear`, and applies the texture function to
+    /// the vertex colour. `K` reads the texels.
     #[inline(always)]
-    pub(crate) fn shade<K: Fetch>(&self, u: f64, v: f64, q: f64, vertex: u32) -> u32 {
-        let linear = self.sampler.linear(q);
+    pub(crate) fn shade<K: Fetch>(&self, u: i64, v: i64, linear: bool, vertex: u32) -> u32 {
         let texel = if linear {
             self.bilinear_as::<K>(self.tap(0, u, true), self.tap(1, v, true))
         } else {
@@ -441,17 +455,18 @@ impl Texture<'_> {
         self.apply(texel, vertex)
     }
 
-    /// Resolves coordinate `coord` on `axis` (0 = U, 1 = V) to wrapped
-    /// texel positions for the nearest or the bilinear filter.
+    /// Resolves coordinate `coord` on `axis` (0 = U, 1 = V; texels with 8
+    /// fraction bits) to wrapped texel positions for the nearest or the
+    /// bilinear filter.
     #[inline(always)]
-    pub(crate) fn tap(&self, axis: usize, coord: f64, linear: bool) -> Tap {
+    pub(crate) fn tap(&self, axis: usize, coord: i64, linear: bool) -> Tap {
         let sampler = self.sampler;
         let size = if axis == 0 { sampler.size.0 } else { sampler.size.1 };
         let (mode, min, max) = sampler.wrap[axis];
         let wrapped = |texel: i32| wrap(texel, size, mode, min, max) as u32;
         if linear {
-            // Texel centres sit at half coordinates; 8 fractional bits.
-            let fixed = floor((coord - 0.5) * 256.0);
+            // Texel centres sit at half coordinates.
+            let fixed = saturate(coord - 128);
             let texel = fixed >> 8;
             Tap {
                 first: wrapped(texel),
@@ -459,7 +474,7 @@ impl Texture<'_> {
                 weight: (fixed & 0xff) as u32,
             }
         } else {
-            let texel = wrapped(floor(coord));
+            let texel = wrapped(saturate(coord >> 8));
             Tap { first: texel, second: texel, weight: 0 }
         }
     }
@@ -498,12 +513,37 @@ impl Texture<'_> {
     }
 }
 
-/// `value.floor()` as an integer (saturating; NaN is 0) without a libm
-/// call.
+/// `value` clamped to the `i32` range (texel positions far outside the
+/// texture wrap or clamp the same as the nearest representable one).
 #[inline(always)]
-fn floor(value: f64) -> i32 {
-    let truncated = value as i32;
-    truncated.saturating_sub(i32::from(f64::from(truncated) > value))
+fn saturate(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// The filter choice of a primitive (see [`Sampler::lod`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lod {
+    /// The same filter for every pixel (`true` = bilinear).
+    Fixed(bool),
+    /// Bilinear or not by whether `|Q|` (scaled) reaches `threshold`.
+    ByQ { threshold: i64, magnify: bool, minify: bool },
+}
+
+impl Lod {
+    /// Whether a pixel with scaled `q` is filtered bilinearly.
+    #[inline(always)]
+    pub(crate) fn linear(self, q: i64) -> bool {
+        match self {
+            Self::Fixed(linear) => linear,
+            Self::ByQ { threshold, magnify, minify } => {
+                if q.saturating_abs() >= threshold {
+                    magnify
+                } else {
+                    minify
+                }
+            }
+        }
+    }
 }
 
 /// Linear blend of two packed colours: `a + (b - a) × weight / 256`,
@@ -587,9 +627,17 @@ mod tests {
     }
 
     #[test]
-    fn floor_rounds_towards_negative_infinity() {
-        assert_eq!([floor(1.75), floor(-0.25), floor(-2.0), floor(3.0)], [1, -1, -2, 3]);
-        assert_eq!([floor(f64::NAN), floor(1e300), floor(-1e300)], [0, i32::MAX, i32::MIN]);
+    fn lod_thresholds_scale_with_q() {
+        // MMAG linear, MMIN nearest, L = 0, K = 1.0: |Q| >= 2 magnifies.
+        let tex1 = (1 << 5) | (16 << 32);
+        let sampler = Sampler::new(TextureState { tex1, ..TextureState::default() });
+        let lod = sampler.lod(4.0);
+        assert_eq!(lod, Lod::ByQ { threshold: 8, magnify: true, minify: false });
+        assert!(lod.linear(8) && lod.linear(-9) && !lod.linear(7));
+        assert_eq!(
+            [saturate(-1), saturate(1 << 40), saturate(-(1 << 40))],
+            [-1, i32::MAX, i32::MIN]
+        );
     }
 
     #[test]
@@ -706,9 +754,9 @@ mod tests {
         let texture =
             Texture { words: memory.as_words(), clut: &clut, sampler: &Sampler::new(state) };
         let white = 0x8080_8080;
-        assert_eq!(texture.shade::<AnyFormat>(1.5, 0.5, 1.0, white), 0xff00_00ff, "nearest");
+        assert_eq!(texture.shade::<AnyFormat>(384, 128, false, white), 0xff00_00ff, "nearest");
         assert_eq!(
-            texture.shade::<AnyFormat>(3.5, 0.5, 1.0, white) & 0xff,
+            texture.shade::<AnyFormat>(896, 128, false, white) & 0xff,
             0xff,
             "repeat across 2 texels"
         );
@@ -716,7 +764,7 @@ mod tests {
         let linear = TextureState { tex1: 1 << 5, ..state };
         let texture =
             Texture { words: memory.as_words(), clut: &clut, sampler: &Sampler::new(linear) };
-        let red = texture.shade::<AnyFormat>(1.0, 0.5, 1.0, white) & 0xff;
+        let red = texture.shade::<AnyFormat>(256, 128, true, white) & 0xff;
         assert!((0x7e..=0x80).contains(&red), "halfway between texels: {red:#x}");
 
         let mut memory = LocalMemory::default();
@@ -729,6 +777,6 @@ mod tests {
         let state = TextureState { tex0: indexed, ..TextureState::default() };
         let texture =
             Texture { words: memory.as_words(), clut: &clut, sampler: &Sampler::new(state) };
-        assert_eq!(texture.shade::<AnyFormat>(0.0, 0.0, 1.0, white), 0x8012_3456);
+        assert_eq!(texture.shade::<AnyFormat>(0, 0, false, white), 0x8012_3456);
     }
 }
