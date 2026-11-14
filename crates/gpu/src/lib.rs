@@ -14,7 +14,10 @@
 //! addressing is built from — so both agree word for word. Drawing comes
 //! in later milestones.
 
+mod renderer;
 mod vk;
+
+pub use renderer::GpuRenderer;
 
 use ps2_gs::memory::{Buffer, Layout, Table};
 pub use vk::Error;

@@ -395,12 +395,16 @@ impl Gs {
         Ok(gs)
     }
 
-    /// Replaces the renderer, handing it the local memory, CLUT and
-    /// transfer state of the current one (a GPU renderer starts from what
-    /// the CPU one holds).
-    pub fn set_renderer(&mut self, make: impl FnOnce(renderer::CpuRenderer) -> Box<dyn Renderer>) {
+    /// Replaces the renderer with the one `make` builds from the current
+    /// one's local memory, CLUT and transfer state (as a CPU renderer).
+    /// On error the GS keeps its renderer.
+    pub fn set_renderer<E>(
+        &mut self,
+        make: impl FnOnce(renderer::CpuRenderer) -> Result<Box<dyn Renderer>, E>,
+    ) -> Result<(), E> {
         let cpu = self.renderer.to_cpu();
-        self.renderer = make(cpu);
+        self.renderer = make(cpu)?;
+        Ok(())
     }
 
     /// The frame the CRTC shows: the enabled read circuits combined by

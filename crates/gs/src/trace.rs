@@ -163,6 +163,20 @@ impl Trace {
         }
         gs
     }
+
+    /// [`Trace::replay`] on the renderer `make` builds from the start's
+    /// CPU renderer.
+    pub fn replay_with<E>(
+        &mut self,
+        make: impl FnOnce(crate::renderer::CpuRenderer) -> Result<Box<dyn crate::renderer::Renderer>, E>,
+    ) -> Result<Gs, E> {
+        let mut gs = self.start.copy();
+        gs.set_renderer(make)?;
+        for &input in &self.inputs {
+            input.apply(&mut gs);
+        }
+        Ok(gs)
+    }
 }
 
 /// Little-endian encoder for snapshots.

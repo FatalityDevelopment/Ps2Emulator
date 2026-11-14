@@ -13,7 +13,7 @@ in `.claude/skills/performance/SKILL.md`.
 | IOP | Idle-loop skip; ~2% of samples. |
 | VU1 | Decoded blocks (recompiler stages 1–2), not native code. ~33% of gameplay time. |
 | GS (CPU) | Fixed-point arithmetic (bit-reproducible), per-format textured loops, early depth test. ~45% of gameplay time. Gameplay runs at ~10% of console speed. |
-| GS (GPU) | `crates/gpu`: Vulkan through `ash`, WGSL shaders compiled by `naga`. Local memory on the GPU; pixel writes/reads in all 13 formats and local copies, matching the CPU word for word. No drawing yet. |
+| GS (GPU) | `crates/gpu`: Vulkan through `ash`, WGSL shaders compiled by `naga`. Local memory on the GPU; pixel writes/reads in all 13 formats and local copies, matching the CPU word for word. `GpuRenderer` (branch `gpu-draw`) implements the public `Renderer`: eligible host→local uploads run on the GPU, everything else on the CPU renderer behind whole-memory pull/push syncs; `bench-gs <trace> --renderer gpu` prints the CPU's hash (`41bc3bc08cb3f294`) but is ~6× slower (the syncs). No drawing on the GPU yet. |
 | Tools | `gsdump` (REPL) + `ps2 bench-gs <trace>`: replay real GS frames, hash of local memory. |
 
 Open PRs/branches at handoff: `gpu-transfers` (this work, see below)
@@ -33,19 +33,16 @@ on top of PR 35 (`gpu-skeleton`).
 
 ### 2. Milestone 4: GPU drawing — large, the main goal
 Per `gpu-renderer.md`:
-1. Make `ps2_gs::renderer::Renderer` public (today `pub(crate)`) and give
-   `Draw` read access (or a GPU-ready encoding: vertices as the fixed-point
-   planes of `draw::planes`, the context registers).
-2. `GpuRenderer` in `crates/gpu` implementing it: memory authoritative on
-   the GPU; transfers through `write_pixels`/`read_pixels`/`copy`
-   (streaming uploads: buffer partial pixels, 24-bit ones straddle
-   quadwords); CLUT loads; display reads via `read_pixels`/`read_memory`.
-   Anything not yet on the GPU falls back to `CpuRenderer` with a
-   page-level sync (download the pages it reads, upload the pages it
-   writes; `pages()` in `crates/gpu/src/lib.rs` computes page sets).
-3. `--renderer cpu|gpu` in the frontend (`bios`, `elf`, `bench-gs`);
-   `bench-gs <trace> --renderer gpu` must print the same memory hash as
-   the CPU (currently `41bc3bc08cb3f294` for `play.gstrace`).
+1. ~~Make `Renderer` public~~ — done (`Draw::vertices()`/`registers()`;
+   a GPU-ready encoding with the fixed-point planes still has to come
+   from the rasterizer's setup, which is private in `draw.rs`).
+2. `GpuRenderer` (`crates/gpu/src/renderer.rs`) — skeleton done: pull/push
+   between the two memories, GPU uploads, replay of cut-short uploads on
+   the CPU. Still to do: CLUT loads, downloads and local→local copies on
+   the GPU (`read_pixels`/`copy`; 24-bit pixels straddle quadwords),
+   per-page tracking instead of whole-memory syncs.
+3. `--renderer cpu|gpu` — done for `bench-gs <trace>`; `bios`/`elf` still
+   to do (needs the GS running while the CPU emulates, item 5).
 4. Rasterization in compute: untextured triangles/sprites first (tile
    binning, 32×32 tiles, one workgroup per tile, primitives in order),
    using exactly the CPU's `Plane` arithmetic (`i64`, wrapping) and
