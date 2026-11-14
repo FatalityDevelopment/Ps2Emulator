@@ -12,6 +12,11 @@ use crate::{Error, Gpu, vk::Step};
 
 /// Words of a primitive record.
 pub(crate) const STRIDE: usize = 136;
+
+/// The integer part of a fixed-point value, clamped to `0..=limit`.
+fn whole(fixed: i64, limit: u32) -> u32 {
+    (fixed >> 16).clamp(0, i64::from(limit)) as u32
+}
 /// Palettes (256 colours) the shader can address per batch.
 pub(crate) const PALETTES: usize = 1024;
 /// Pixels along a tile's side (the shader's workgroup).
@@ -68,7 +73,7 @@ impl Gpu {
         let mut record = [0; STRIDE];
         let [left, top, right, bottom] = primitive.bounds;
         record[..4].copy_from_slice(&[left as u32, top as u32, right as u32, bottom as u32]);
-        record[4] = u32::from(primitive.edges.is_some());
+        record[4] = if primitive.line.is_some() { 2 } else { u32::from(primitive.edges.is_some()) };
         let PixelOps {
             frame,
             depth_buffer,
@@ -120,6 +125,12 @@ impl Gpu {
                 push_edge(&mut record, 34 + n * 7, edge);
             }
         }
+        if let Some(line) = primitive.line {
+            let words = [line.start.0, line.start.1, line.delta.0, line.delta.1, line.steps];
+            for (n, word) in words.into_iter().enumerate() {
+                record[34 + n] = word as u32;
+            }
+        }
         for (n, plane) in primitive.planes.into_iter().enumerate() {
             push_plane(&mut record, 55 + n * 6, plane);
         }
@@ -152,6 +163,22 @@ impl Gpu {
                 record[126 + axis * 3] = wrap.max as u32;
             }
             record[132] = palette;
+        }
+        // Attributes that do not change over the primitive need no plane
+        // arithmetic per pixel: say so and give the finished value.
+        let still = |plane: &PlaneSetup| plane.dx == 0 && plane.dy == 0 && primitive.line.is_none();
+        let planes = &primitive.planes;
+        if planes[..4].iter().all(still) {
+            bits |= 1 << 16;
+            record[133] = (0..4).fold(0, |rgba, k| rgba | whole(planes[k].origin, 255) << (8 * k));
+        }
+        if still(&planes[4]) {
+            bits |= 1 << 17;
+            record[134] = whole(planes[4].origin, depth.map_or(0, |(max, _, _)| max));
+        }
+        if still(&planes[5]) {
+            bits |= 1 << 18;
+            record[135] = whole(planes[5].origin, 255);
         }
         record[27] = bits;
         record

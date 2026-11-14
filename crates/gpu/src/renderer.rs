@@ -176,36 +176,14 @@ impl GpuRenderer {
     /// samples pages an earlier one in it writes: primitives of a batch
     /// run concurrently and only keep their order per pixel.
     fn queue(&mut self, primitive: Primitive) -> bool {
-        let [left, top, right, bottom] = primitive.bounds;
-        let rect = Rect {
-            x: left as u32,
-            y: top as u32,
-            columns: (right - left + 1) as u32,
-            rows: (bottom - top + 1) as u32,
-        };
-        let mut written = pages(primitive.ops.frame, rect);
-        if primitive.ops.depth.is_some() {
-            add(&mut written, &pages(primitive.ops.depth_buffer, rect));
+        let (written, read) = Self::primitive_pages(&primitive);
+        if overlap(&read, &written) {
+            return false;
         }
-        if let Some(texture) = &primitive.texture {
-            let axis = |size: u32, wrap: ps2_gs::texture::WrapSetup| {
-                if wrap.mode >= 2 { size.max(1024) } else { size }
-            };
-            let rect = Rect {
-                x: 0,
-                y: 0,
-                columns: axis(texture.size.0, texture.wrap[0]),
-                rows: axis(texture.size.1, texture.wrap[1]),
-            };
-            let read = pages(texture.buffer, rect);
-            if overlap(&read, &written) {
-                return false;
-            }
-            if overlap(&read, &self.written) {
-                self.flush_draws();
-            }
-            add(&mut self.sampled, &read);
+        if overlap(&read, &self.written) {
+            self.flush_draws();
         }
+        add(&mut self.sampled, &read);
         add(&mut self.written, &written);
         let palette = match primitive.palette {
             Some((tex0, texa)) => {
@@ -223,6 +201,35 @@ impl GpuRenderer {
             self.flush_draws();
         }
         true
+    }
+
+    /// The pages a primitive writes, and the pages its texture reads.
+    fn primitive_pages(primitive: &Primitive) -> (Pages, Pages) {
+        let [left, top, right, bottom] = primitive.bounds;
+        let rect = Rect {
+            x: left as u32,
+            y: top as u32,
+            columns: (right - left + 1) as u32,
+            rows: (bottom - top + 1) as u32,
+        };
+        let mut written = pages(primitive.ops.frame, rect);
+        if primitive.ops.depth.is_some() {
+            add(&mut written, &pages(primitive.ops.depth_buffer, rect));
+        }
+        let mut read = NONE;
+        if let Some(texture) = &primitive.texture {
+            let axis = |size: u32, wrap: ps2_gs::texture::WrapSetup| {
+                if wrap.mode >= 2 { size.max(1024) } else { size }
+            };
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                columns: axis(texture.size.0, texture.wrap[0]),
+                rows: axis(texture.size.1, texture.wrap[1]),
+            };
+            read = pages(texture.buffer, rect);
+        }
+        (written, read)
     }
 
     /// Draws the queued primitives, after sending the pages the CPU wrote.
@@ -310,21 +317,25 @@ impl Renderer for GpuRenderer {
     fn draw(&mut self, draw: &Draw) -> bool {
         // While a transfer is in progress, draws and the transfer's data
         // interleave exactly as on the CPU.
-        if self.cpu.transfers_quiet() {
-            match draw.setup() {
-                Setup::Nothing => return true,
-                Setup::Primitive(primitive) => {
-                    if self.queue(*primitive) {
-                        return true;
-                    }
+        // What the CPU renderer will touch if it has to draw this.
+        let (mut reads, mut writes) = (ALL, Self::draw_pages(draw));
+        match draw.setup() {
+            Setup::Nothing => return true,
+            Setup::Primitive(primitive) => {
+                if self.cpu.transfers_quiet() && self.queue(*primitive) {
+                    return true;
                 }
-                Setup::Unsupported => {}
+                let (written, read) = Self::primitive_pages(&primitive);
+                writes = written;
+                reads = written;
+                add(&mut reads, &read);
             }
+            Setup::Unsupported => {}
         }
-        self.cpu_read(&ALL);
+        self.cpu_read(&reads);
         let drawn = self.cpu.draw(draw);
         if drawn {
-            add(&mut self.cpu_dirty, &Self::draw_pages(draw));
+            add(&mut self.cpu_dirty, &writes);
         }
         drawn
     }
@@ -604,7 +615,7 @@ mod tests {
         gs.write_register(reg::TEXA, rng.below(256) | rng.below(2) << 15 | rng.below(256) << 32);
         gs.write_register(reg::TEXCLUT, rng.below(64) | rng.below(64) << 6 | rng.below(64) << 12);
         for _ in 0..40 {
-            let kind = [3, 3, 3, 4, 5, 6][rng.below(6) as usize];
+            let kind = [0, 1, 2, 3, 3, 3, 4, 5, 6][rng.below(9) as usize];
             let attributes = rng.below(2) << 3
                 | rng.below(2) << 4
                 | rng.below(2) << 5
@@ -668,6 +679,7 @@ mod tests {
         let primitive = Primitive {
             bounds: [0, 0, 0, 0],
             edges: None,
+            line: None,
             planes: [
                 plane((1 << 31) + (100 << 16)),
                 plane(-(1 << 40)),

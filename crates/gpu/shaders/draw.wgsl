@@ -70,6 +70,11 @@ const FLAG_TCC: u32 = 4096u;
 const FLAG_BY_Q: u32 = 8192u;
 const FLAG_MAGNIFY: u32 = 16384u;
 const FLAG_MINIFY: u32 = 32768u;
+// Colour, depth and fog that are the same over the primitive, precomputed
+// at words 133, 134 and 135.
+const FLAG_STILL_COLOUR: u32 = 65536u;
+const FLAG_STILL_Z: u32 = 131072u;
+const FLAG_STILL_FOG: u32 = 262144u;
 
 fn signed(word: u32) -> i32 {
     return bitcast<i32>(word);
@@ -83,8 +88,21 @@ fn read_i64(at: u32) -> i64 {
     return (high << 16u) | i64(low & 65535u);
 }
 
-// origin + dx·x + dy·y of the plane at `at`, wrapping.
+// While a line is being drawn, the step being plotted and the number of
+// steps: its attributes are `origin + floor(change·step / steps)`.
+var<private> line_step: i64;
+var<private> line_steps: i64;
+var<private> on_line: bool;
+
+// The attribute whose plane is at `at`, at pixel (x, y) of the primitive
+// (origin + dx·x + dy·y, wrapping) or at the step of the line.
 fn plane(at: u32, x: i32, y: i32) -> i64 {
+    if (on_line) {
+        if (line_steps == i64(0)) {
+            return read_i64(at);
+        }
+        return read_i64(at) + floor_div(read_i64(at + 2u) * line_step, line_steps);
+    }
     return read_i64(at) + read_i64(at + 2u) * i64(x) + read_i64(at + 4u) * i64(y);
 }
 
@@ -228,6 +246,11 @@ fn to_16(colour: u32) -> u32 {
 // ---- Texturing (ps2_gs::texture) ----
 
 // floor(a / b) exactly; a zero b gives a huge value of a's sign.
+//
+// 64-bit division is very slow on the GPUs this runs on (it dominated
+// textured drawing), so: an f32 estimate, refined by f32 divisions of the
+// remainder (each makes the error about 2^23 times smaller, so three reach
+// zero from any 64-bit start), then a fix-up to 0 <= remainder < divisor.
 fn floor_div(a: i64, b: i64) -> i64 {
     if (b == i64(0)) {
         if (a > i64(0)) {
@@ -238,9 +261,26 @@ fn floor_div(a: i64, b: i64) -> i64 {
         }
         return i64(0);
     }
-    var q = a / b;
-    if ((a % b) != i64(0) && ((a < i64(0)) != (b < i64(0)))) {
-        q = q - i64(1);
+    var n = a;
+    var d = b;
+    if (d < i64(0)) {
+        n = -n;
+        d = -d;
+    }
+    let divisor = f32(d);
+    var q = i64(f32(n) / divisor);
+    for (var i = 0; i < 3; i++) {
+        q += i64(f32(n - q * d) / divisor);
+    }
+    var r = n - q * d;
+    for (var i = 0; i < 4; i++) {
+        if (r < i64(0)) {
+            q -= i64(1);
+            r += d;
+        } else if (r >= d) {
+            q += i64(1);
+            r -= d;
+        }
     }
     return q;
 }
@@ -432,7 +472,8 @@ fn shade(p: u32, at: vec2<i32>) {
     }
     let dx = at.x - left;
     let dy = at.y - top;
-    if (prims[p + 4u] != 0u) {
+    let kind = prims[p + 4u];
+    if (kind == 1u) {
         for (var e = 0u; e < 3u; e++) {
             let q = p + 34u + e * 7u;
             let w = read_i64(q) + read_i64(q + 2u) * i64(dx) + read_i64(q + 4u) * i64(dy);
@@ -441,22 +482,73 @@ fn shade(p: u32, at: vec2<i32>) {
             }
         }
     }
+    if (kind == 2u) {
+        // Every step of the line that plots this pixel, in order.
+        let start = vec2<i64>(i64(signed(prims[p + 34u])), i64(signed(prims[p + 35u])));
+        let delta = vec2<i64>(i64(signed(prims[p + 36u])), i64(signed(prims[p + 37u])));
+        let steps = i64(signed(prims[p + 38u]));
+        on_line = true;
+        line_steps = steps;
+        let count = max(steps, i64(1));
+        // Which steps can plot this pixel: all of a short line's, else
+        // the few around where the major axis reaches the pixel.
+        var first = i64(0);
+        var last = count - i64(1);
+        if (steps > i64(8)) {
+            var estimate: i64;
+            if (abs(delta.x) >= abs(delta.y)) {
+                estimate = floor_div((i64(at.x) * i64(16) - start.x) * steps, delta.x);
+            } else {
+                estimate = floor_div((i64(at.y) * i64(16) - start.y) * steps, delta.y);
+            }
+            first = max(estimate - i64(3), i64(0));
+            last = min(estimate + i64(3), count - i64(1));
+        }
+        for (var k = first; k <= last; k += i64(1)) {
+            var position = start;
+            if (steps != i64(0)) {
+                position = start + vec2<i64>(floor_div(delta.x * k, steps), floor_div(delta.y * k, steps));
+            }
+            // Rounded to the nearest pixel.
+            let pixel = vec2<i32>(i32((position.x + i64(8)) >> 4u), i32((position.y + i64(8)) >> 4u));
+            if (pixel.x == at.x && pixel.y == at.y) {
+                line_step = k;
+                emit(p, at, dx, dy);
+            }
+        }
+        on_line = false;
+        return;
+    }
+    emit(p, at, dx, dy);
+}
 
+// Shades and writes one pixel of the primitive at `p`.
+fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     let flags = prims[p + 27u];
     let a = p + 55u;
-    var colour = whole(plane(a, dx, dy), 255u)
-        | (whole(plane(a + 6u, dx, dy), 255u) << 8u)
-        | (whole(plane(a + 12u, dx, dy), 255u) << 16u)
-        | (whole(plane(a + 18u, dx, dy), 255u) << 24u);
+    var colour = prims[p + 133u];
+    if ((flags & FLAG_STILL_COLOUR) == 0u) {
+        colour = whole(plane(a, dx, dy), 255u)
+            | (whole(plane(a + 6u, dx, dy), 255u) << 8u)
+            | (whole(plane(a + 12u, dx, dy), 255u) << 16u)
+            | (whole(plane(a + 18u, dx, dy), 255u) << 24u);
+    }
     var z = 0u;
     if ((flags & FLAG_DEPTH_TEST) != 0u) {
-        z = whole(plane(a + 24u, dx, dy), prims[p + 30u]);
+        z = prims[p + 134u];
+        if ((flags & FLAG_STILL_Z) == 0u) {
+            z = whole(plane(a + 24u, dx, dy), prims[p + 30u]);
+        }
     }
     if ((flags & FLAG_TEXTURE) != 0u) {
         colour = textured(p, flags, a, dx, dy, colour);
     }
     if ((flags & FLAG_FOG) != 0u) {
-        colour = fogged(colour, whole(plane(a + 30u, dx, dy), 255u), prims[p + 33u]);
+        var coefficient = prims[p + 135u];
+        if ((flags & FLAG_STILL_FOG) == 0u) {
+            coefficient = whole(plane(a + 30u, dx, dy), 255u);
+        }
+        colour = fogged(colour, coefficient, prims[p + 33u]);
     }
 
     let frame = p + 5u;
