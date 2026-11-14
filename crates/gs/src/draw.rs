@@ -106,6 +106,52 @@ mod value {
     pub(super) const COUNT: usize = 9;
 }
 
+/// Fraction bits of colour, alpha, depth and fog as they are interpolated.
+const FRACTION: u32 = 16;
+
+/// The attributes interpolated in fixed point, by index into
+/// [`Vertex::values`]: R, G, B, A, Z and fog. (`S`, `T` and `Q` are still
+/// interpolated as floats.)
+const FIXED: [usize; 6] = [0, 1, 2, 3, value::Z, value::F];
+/// Position of Z and fog in [`FIXED`].
+const FIXED_Z: usize = 4;
+const FIXED_F: usize = 5;
+
+/// An attribute over a primitive, in [`FRACTION`]-bit fixed point: at
+/// pixel (`x`, `y`) it is `origin + dx·(x − x0) + dy·(y − y0)` for the
+/// primitive's reference pixel (`x0`, `y0`), computed with wrapping `i64`
+/// arithmetic. The plane is set up once per primitive (with exact `i128`
+/// division); per pixel there are only integer additions, so any renderer
+/// evaluating it gets the same bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Plane {
+    origin: i64,
+    dx: i64,
+    dy: i64,
+}
+
+impl Plane {
+    /// The value `x` pixels right of and `y` pixels below the reference.
+    #[inline(always)]
+    fn at(&self, x: i32, y: i32) -> i64 {
+        self.origin
+            .wrapping_add(self.dx.wrapping_mul(i64::from(x)))
+            .wrapping_add(self.dy.wrapping_mul(i64::from(y)))
+    }
+}
+
+/// `numerator / denominator` rounded down, as `i64` (saturating; only
+/// degenerate slivers come near the limits).
+fn floor_div(numerator: i128, denominator: i128) -> i64 {
+    numerator.div_euclid(denominator).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// The integer part of a fixed-point attribute, clamped to `0..=max`.
+#[inline(always)]
+fn whole(fixed: i64, max: i64) -> i64 {
+    (fixed >> FRACTION).clamp(0, max)
+}
+
 /// A vertex in window coordinates (12.4 fixed point) with its attributes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Vertex {
@@ -119,6 +165,12 @@ impl Vertex {
     /// The colour as packed RGBA (red in the low byte).
     fn rgba(&self) -> u32 {
         pack_colour(|k| self.values[k])
+    }
+
+    /// The fixed-point attributes ([`FIXED`]), exactly (vertex colours,
+    /// depth and fog are integers).
+    fn fixed(&self) -> [i64; FIXED.len()] {
+        FIXED.map(|k| (self.values[k] as i64) << FRACTION)
     }
 
     /// The same vertex with another vertex's colour (flat shading).
@@ -490,7 +542,7 @@ pub(crate) fn rasterize(renderer: &mut CpuRenderer, draw: &Draw) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct Depth {
     /// Largest storable depth; interpolated Z is clamped to it.
-    max: f64,
+    max: i64,
     /// `TEST.ZTST`.
     method: u64,
     /// Depth writes enabled (`ZBUF.ZMSK` clear).
@@ -689,9 +741,9 @@ impl Ops {
         let depth_buffer = context.depth_buffer();
         let depth = (test & (1 << 16) != 0).then(|| {
             let max = match psm::bits_per_pixel(depth_buffer.psm) {
-                32 => f64::from(u32::MAX),
-                24 => f64::from(0xff_ffffu32),
-                _ => f64::from(0xffffu32),
+                32 => i64::from(u32::MAX),
+                24 => 0xff_ffff,
+                _ => 0xffff,
             };
             Depth { max, method: (test >> 17) & 3, write: !context.depth_masked() }
         });
@@ -782,9 +834,9 @@ impl Ops {
 
     /// An interpolated Z as stored in the depth buffer (0 without one).
     #[inline(always)]
-    fn depth_value(&self, z: f64) -> u32 {
+    fn depth_value(&self, z: i64) -> u32 {
         match self.depth {
-            Some(depth) => z.clamp(0.0, depth.max) as u32,
+            Some(depth) => whole(z, depth.max) as u32,
             None => 0,
         }
     }
@@ -941,7 +993,11 @@ struct Span {
     y: i32,
     x: i32,
     count: i32,
-    /// Attributes at the first pixel and their change per pixel.
+    /// Attributes at the first pixel and their change per pixel: the
+    /// fixed-point ones ([`FIXED`]) ...
+    fixed: [i64; FIXED.len()],
+    fixed_step: [i64; FIXED.len()],
+    /// ... and the rest (`S`, `T`, `Q`; other entries unused).
     first: [f64; value::COUNT],
     step: [f64; value::COUNT],
     /// Colour, depth and fog coefficient when they are the same for every
@@ -1017,7 +1073,8 @@ fn shaded_span<F: Scanline, D: Scanline, const MODE: u8, K: Fetch>(
     span: &Span,
 ) {
     let lines = ops.lines::<F, D>(span.y);
-    let Span { first, step, .. } = *span;
+    let Span { first, step, fixed_step, .. } = *span;
+    let mut next = span.fixed;
     let fogging = ops.fogcol.is_some();
     // A pixel failing the depth test is dropped whatever its colour, so
     // the test can come before the (costly) shading. The general loop
@@ -1026,17 +1083,22 @@ fn shaded_span<F: Scanline, D: Scanline, const MODE: u8, K: Fetch>(
     for (k, x) in (span.x..span.x + span.count).enumerate() {
         let n = k as f64;
         let at = |k: usize| first[k] + step[k] * n;
-        let z = span.z.unwrap_or_else(|| ops.depth_value(at(value::Z)));
+        let fixed = next;
+        for (value, step) in next.iter_mut().zip(fixed_step) {
+            *value = value.wrapping_add(step);
+        }
+        let z = span.z.unwrap_or_else(|| ops.depth_value(fixed[FIXED_Z]));
         if early_depth && ops.depth_fails(words, &lines, x as u32, z) {
             continue;
         }
         let mut rgba = match span.colour {
             Some(rgba) => rgba,
-            None => pack_colour(at),
+            None => pack_fixed(&fixed),
         };
         rgba = shading.shade::<K>(words, rgba, at(value::S), at(value::T), at(value::Q));
         if fogging {
-            rgba = ops.fogged(rgba, span.fog.unwrap_or_else(|| at(value::F) as u8));
+            let fog = span.fog.unwrap_or_else(|| whole(fixed[FIXED_F], 255) as u8);
+            rgba = ops.fogged(rgba, fog);
         }
         ops.write::<F, D, MODE>(words, &lines, x as u32, rgba, z);
     }
@@ -1094,7 +1156,7 @@ impl<'a> Target<'a> {
 
     /// Shades and writes one pixel with attributes `values` (points and
     /// lines).
-    fn plot(&mut self, x: i32, y: i32, values: &[f64; value::COUNT]) {
+    fn plot(&mut self, x: i32, y: i32, values: &[f64; value::COUNT], fixed: [i64; FIXED.len()]) {
         // The scissor's minimum is never negative, so this also rejects
         // pixels left of or above the frame.
         let (x0, x1, y0, y1) = self.scissor;
@@ -1106,6 +1168,8 @@ impl<'a> Target<'a> {
             y,
             x,
             count: 1,
+            fixed,
+            fixed_step: [0; FIXED.len()],
             first: *values,
             step,
             colour: None,
@@ -1115,7 +1179,7 @@ impl<'a> Target<'a> {
     }
 
     fn point(&mut self, v: Vertex) {
-        self.plot(round(v.x), round(v.y), &v.values);
+        self.plot(round(v.x), round(v.y), &v.values, v.fixed());
     }
 
     /// Sprites cover `[x0, x1) × [y0, y1)` in pixel centres with the colour
@@ -1136,7 +1200,7 @@ impl<'a> Target<'a> {
         let ops = self.ops;
         let vertex = b.rgba();
         let fog = b.values[value::F] as u8;
-        let z = ops.depth_value(b.values[value::Z]);
+        let z = ops.depth_value(b.fixed()[FIXED_Z]);
 
         let Some(sampler) = self.texture else {
             let rgba = ops.fogged(vertex, fog);
@@ -1156,6 +1220,8 @@ impl<'a> Target<'a> {
                 y: 0,
                 x: columns.start,
                 count: columns.len() as i32,
+                fixed: b.fixed(),
+                fixed_step: [0; FIXED.len()],
                 first: b.values,
                 step: [0.0; value::COUNT],
                 colour: Some(vertex),
@@ -1190,16 +1256,26 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// DDA line with every attribute interpolated.
+    /// DDA line with every attribute interpolated: positions and the
+    /// fixed-point attributes by exact integer division (rounded down).
     fn line(&mut self, a: Vertex, b: Vertex) {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let steps = (dx.abs().max(dy.abs()) + 15) / 16;
+        let (from, to) = (a.fixed(), b.fixed());
         for step in 0..steps.max(1) {
             let t = if steps == 0 { 0.0 } else { f64::from(step) / f64::from(steps) };
-            let x = f64::from(a.x) + f64::from(dx) * t;
-            let y = f64::from(a.y) + f64::from(dy) * t;
+            let lerp = |from: i64, change: i64| {
+                if steps == 0 {
+                    from
+                } else {
+                    from + floor_div(i128::from(change) * i128::from(step), i128::from(steps))
+                }
+            };
+            let x = lerp(i64::from(a.x), i64::from(dx)) as i32;
+            let y = lerp(i64::from(a.y), i64::from(dy)) as i32;
             let values = std::array::from_fn(|k| a.values[k] + (b.values[k] - a.values[k]) * t);
-            self.plot(round(x as i32), round(y as i32), &values);
+            let fixed = std::array::from_fn(|k| lerp(from[k], to[k] - from[k]));
+            self.plot(round(x), round(y), &values, fixed);
         }
     }
 
@@ -1224,6 +1300,7 @@ impl<'a> Target<'a> {
             return;
         }
         let edges = [Edge::new(b, c), Edge::new(c, a), Edge::new(a, b)];
+        let planes = planes(a, b, c, area, left, top);
         let area = area as f64;
         // Attributes as offsets from `a`, which keeps flat values exact,
         // and their change per pixel to the right.
@@ -1237,10 +1314,12 @@ impl<'a> Target<'a> {
             y: 0,
             x: 0,
             count: 0,
+            fixed: [0; FIXED.len()],
+            fixed_step: planes.map(|plane| plane.dx),
             first: base,
             step: std::array::from_fn(|k| to_b[k] * step_b + to_c[k] * step_c),
             colour: (0..=value::A).all(constant).then(|| a.rgba()),
-            z: constant(value::Z).then(|| self.ops.depth_value(base[value::Z])),
+            z: constant(value::Z).then(|| self.ops.depth_value(a.fixed()[FIXED_Z])),
             fog: constant(value::F).then(|| base[value::F] as u8),
         };
 
@@ -1276,6 +1355,7 @@ impl<'a> Target<'a> {
             span.y = y;
             span.count = x - span.x;
             span.first = std::array::from_fn(|k| base[k] + to_b[k] * l1 + to_c[k] * l2);
+            span.fixed = planes.map(|plane| plane.at(span.x - left, y - top));
             self.draw_span(&span);
         }
     }
@@ -1314,6 +1394,41 @@ fn to_16(colour: u32) -> u32 {
         | ((colour >> 6) & 0x3e0)
         | ((colour >> 9) & 0x7c00)
         | ((colour >> 16) & 0x8000)
+}
+
+/// The [`FIXED`] attributes of triangle (`a`, `b`, `c`) as planes whose
+/// reference pixel is (`left`, `top`); `area` is `edge(a, b, c)`, positive.
+///
+/// An attribute at point `p` is `a + (Δb·edge(c, a, p) + Δc·edge(a, b, p))
+/// / area` (barycentric, Δ from `a`). Its change per pixel and its value at
+/// the reference pixel are that, in fixed point, rounded down.
+fn planes(a: Vertex, b: Vertex, c: Vertex, area: i64, left: i32, top: i32) -> [Plane; FIXED.len()] {
+    let wide = |value: i32| i128::from(value);
+    let area = i128::from(area);
+    let (from, to_b, to_c) = (a.fixed(), b.fixed(), c.fixed());
+    let (weight_b, weight_c) = (edge(c, a, left * 16, top * 16), edge(a, b, left * 16, top * 16));
+    std::array::from_fn(|k| {
+        let (db, dc) = (i128::from(to_b[k] - from[k]), i128::from(to_c[k] - from[k]));
+        if db == 0 && dc == 0 {
+            return Plane { origin: from[k], dx: 0, dy: 0 };
+        }
+        // One pixel is 16 units of 12.4.
+        let dx = 16 * (db * wide(c.y - a.y) + dc * wide(a.y - b.y));
+        let dy = 16 * (db * wide(a.x - c.x) + dc * wide(b.x - a.x));
+        let offset = db * i128::from(weight_b) + dc * i128::from(weight_c);
+        Plane {
+            origin: from[k].wrapping_add(floor_div(offset, area)),
+            dx: floor_div(dx, area),
+            dy: floor_div(dy, area),
+        }
+    })
+}
+
+/// Packs fixed-point R, G, B, A ([`FIXED`] order) into an RGBA word.
+#[inline(always)]
+fn pack_fixed(fixed: &[i64; FIXED.len()]) -> u32 {
+    let byte = |k: usize| whole(fixed[k], 255) as u32;
+    byte(0) | (byte(1) << 8) | (byte(2) << 16) | (byte(3) << 24)
 }
 
 /// Twice the signed area of (a, b, p), in 12.4 units squared.
@@ -1825,12 +1940,46 @@ mod tests {
     }
 
     /// Pins the rasterizer's exact output, so speedups can be checked to
-    /// leave every pixel unchanged.
+    /// leave every pixel unchanged. (Changed on purpose when colour, depth
+    /// and fog moved to fixed point.)
     #[test]
     fn rasterizer_output_is_unchanged() {
         let memory = scene();
         let written = memory.words().iter().filter(|&&word| word != 0).count();
         assert!(written > 200_000, "the scene covers most of the frame ({written} words)");
-        assert_eq!(checksum(&memory), 7_600_288_849_354_633_043);
+        assert_eq!(checksum(&memory), 7_604_393_018_663_976_727);
+    }
+
+    fn vertex(x: i32, y: i32, red: f64, z: f64) -> Vertex {
+        let mut values = [0.0; value::COUNT];
+        values[0] = red;
+        values[value::Z] = z;
+        Vertex { x: x * 16, y: y * 16, values }
+    }
+
+    #[test]
+    fn planes_are_exact_where_the_arithmetic_says() {
+        // Red 0 → 255 across 32 pixels, Z 0 → 2^32 − 1 down 32 lines.
+        let (a, b, c) = (
+            vertex(0, 0, 0.0, 0.0),
+            vertex(32, 0, 255.0, 0.0),
+            vertex(0, 32, 0.0, 4_294_967_295.0),
+        );
+        let area = edge(a, b, c.x, c.y);
+        let [red, .., z, _] = planes(a, b, c, area, 0, 0);
+        assert_eq!(red.dx, (255 << FRACTION) / 32, "red per pixel, exact here");
+        assert_eq!(red.dy, 0);
+        assert_eq!(whole(red.at(0, 5), 255), 0);
+        assert_eq!(whole(red.at(16, 5), 255), 127, "127.5 rounds down");
+        assert_eq!(whole(red.at(32, 0), 255), 255);
+        assert_eq!(z.dx, 0);
+        assert_eq!(whole(z.at(3, 32), i64::from(u32::MAX)), i64::from(u32::MAX), "far corner");
+        assert_eq!(whole(z.at(3, 16), i64::from(u32::MAX)), 0x7fff_ffff, "halfway rounds down");
+        // A reference pixel elsewhere describes the same plane.
+        let moved = planes(a, b, c, area, 10, 7)[0];
+        assert_eq!(moved.at(6, -2), red.at(16, 5));
+        // Outside the range clamps.
+        assert_eq!(whole(red.at(-4, 0), 255), 0);
+        assert_eq!(whole(red.at(40, 0), 255), 255);
     }
 }
