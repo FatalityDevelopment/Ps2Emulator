@@ -33,6 +33,24 @@ const WORKGROUP: u32 = 64;
 /// Bytes of the shaders' push constants (`Pixels` in `_pixels.wgsl`).
 const PIXELS_BYTES: u32 = 16 * 4;
 
+/// A set of 8 KiB pages of local memory, one bit each.
+pub type Pages = [u64; WORDS / PAGE_WORDS / 64];
+
+/// The runs of consecutive pages in `set`, as (first page, page count).
+fn runs(set: &Pages) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for page in 0..WORDS / PAGE_WORDS {
+        if set[page / 64] & (1 << (page % 64)) == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((first, count)) if *first + *count == page => *count += 1,
+            _ => runs.push((page, 1)),
+        }
+    }
+    runs
+}
+
 /// A rectangle of pixels in a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -184,6 +202,68 @@ impl Gpu {
         Ok(self.staging_words(WORDS))
     }
 
+    /// Writes the pages in `set` from `words` (all of local memory, as the
+    /// CPU has it) to the GPU, in one submission.
+    ///
+    /// # Panics
+    ///
+    /// If `words` is not exactly the size of local memory.
+    pub fn write_pages(&mut self, words: &[u32], set: &Pages) -> Result<(), Error> {
+        assert_eq!(words.len(), WORDS, "all of local memory");
+        let mut steps = Vec::new();
+        for (first, count) in runs(set) {
+            let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
+            let bytes: Vec<u8> = words[start..end].iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.staging.write(start * 4, &bytes);
+            steps.push((start as u64 * 4, bytes.len() as u64));
+        }
+        let steps: Vec<Step> = steps
+            .iter()
+            .map(|&(offset, size)| Step::Copy {
+                from: &self.staging,
+                from_offset: offset,
+                to: &self.memory,
+                to_offset: offset,
+                size,
+            })
+            .collect();
+        if steps.is_empty() { Ok(()) } else { self.vulkan.submit(&steps) }
+    }
+
+    /// Reads the pages in `set` from the GPU into `words` (all of local
+    /// memory), in one submission.
+    ///
+    /// # Panics
+    ///
+    /// If `words` is not exactly the size of local memory.
+    pub fn read_pages(&mut self, words: &mut [u32], set: &Pages) -> Result<(), Error> {
+        assert_eq!(words.len(), WORDS, "all of local memory");
+        let runs = runs(set);
+        let steps: Vec<Step> = runs
+            .iter()
+            .map(|&(first, count)| Step::Copy {
+                from: &self.memory,
+                from_offset: (first * PAGE_WORDS * 4) as u64,
+                to: &self.staging,
+                to_offset: (first * PAGE_WORDS * 4) as u64,
+                size: (count * PAGE_WORDS * 4) as u64,
+            })
+            .collect();
+        if steps.is_empty() {
+            return Ok(());
+        }
+        self.vulkan.submit(&steps)?;
+        for (first, count) in runs {
+            let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
+            let mut bytes = vec![0; (end - start) * 4];
+            self.staging.read(start * 4, &mut bytes);
+            for (word, chunk) in words[start..end].iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*chunk);
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `count` pixels of `rect` in `buffer`, from pixel index
     /// `first` (row-major), out of `data`: pixel `first + n` is bits
     /// `[n·bits, n·bits + bits)`, little-endian, as host→local transfers
@@ -330,10 +410,11 @@ impl Gpu {
 }
 
 /// The 8 KiB pages of local memory a rectangle of `buffer` touches, as a
-/// bit set. A page holds one page table's worth of pixels whatever the
+/// bit set (a buffer off a page boundary touches two for each of its own
+/// pages). A page holds one page table's worth of pixels whatever the
 /// format, so it is enough to visit each line of pages and each column of
 /// pages of the rectangle.
-fn pages(buffer: Buffer, rect: Rect) -> [u64; WORDS / PAGE_WORDS / 64] {
+fn pages(buffer: Buffer, rect: Rect) -> Pages {
     let layout = Layout::of(buffer.psm);
     let mut set = [0; WORDS / PAGE_WORDS / 64];
     let page_height = 1 << layout.page_height_shift;
@@ -346,8 +427,13 @@ fn pages(buffer: Buffer, rect: Rect) -> [u64; WORDS / PAGE_WORDS / 64] {
         let units = (buffer.base + lines * 32) << (6 + layout.unit_shift);
         for column in columns.clone() {
             let unit = units.wrapping_add(column << (11 + layout.unit_shift)) & wrap;
-            let page = unit >> (11 + layout.unit_shift);
-            set[page as usize / 64] |= 1 << (page % 64);
+            // A buffer need not start on a page boundary (textures and
+            // transfers are placed in 256-byte blocks): its page then
+            // covers the end of one memory page and the start of the next.
+            let last = unit.wrapping_add((1 << (11 + layout.unit_shift)) - 1) & wrap;
+            for page in [unit >> (11 + layout.unit_shift), last >> (11 + layout.unit_shift)] {
+                set[page as usize / 64] |= 1 << (page % 64);
+            }
         }
         y = (y / page_height + 1) * page_height;
     }
@@ -520,5 +606,28 @@ mod tests {
         // Columns 0 and 1 of page lines 0 and 1: pages 0, 1, 10, 11.
         assert_eq!(set[0], (1 << 0) | (1 << 1) | (1 << 10) | (1 << 11));
         assert!(set[1..].iter().all(|&word| word == 0));
+    }
+
+    #[test]
+    fn pages_move_between_the_cpu_and_the_gpu() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut rng = Rng(7);
+        let cpu: Vec<u32> = (0..WORDS).map(|_| rng.next() as u32).collect();
+        // Every third page, and a long run.
+        let mut set: Pages = [0; WORDS / PAGE_WORDS / 64];
+        for page in (0..WORDS / PAGE_WORDS).filter(|p| p % 3 == 0 || (100..140).contains(p)) {
+            set[page / 64] |= 1 << (page % 64);
+        }
+        gpu.write_pages(&cpu, &set).unwrap();
+        let on_gpu = gpu.read_memory().unwrap();
+        let mut back = vec![0u32; WORDS];
+        gpu.read_pages(&mut back, &set).unwrap();
+        for page in 0..WORDS / PAGE_WORDS {
+            let range = page * PAGE_WORDS..(page + 1) * PAGE_WORDS;
+            let sent = set[page / 64] & (1 << (page % 64)) != 0;
+            let expected: &[u32] = if sent { &cpu[range.clone()] } else { &[0; PAGE_WORDS] };
+            assert!(on_gpu[range.clone()] == *expected, "page {page} on the GPU");
+            assert!(!sent || back[range.clone()] == cpu[range], "page {page} read back");
+        }
     }
 }

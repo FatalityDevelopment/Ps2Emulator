@@ -1,37 +1,64 @@
 //! [`GpuRenderer`]: the GS's [`Renderer`] with local memory on the GPU.
 //!
-//! This is the structure the drawing milestones build on. Two copies of
-//! local memory exist, the CPU renderer's and the GPU's, and at any time at
-//! most one is ahead of the other:
+//! Two copies of local memory exist, the CPU renderer's and the GPU's,
+//! kept apart per 8 KiB page:
 //!
-//! - `gpu_ahead`: the GPU wrote and the CPU copy is stale. Anything the CPU
-//!   renderer does first *pulls* (reads the GPU's memory back).
-//! - `cpu_ahead`: the CPU wrote and the GPU copy is stale. Anything the GPU
-//!   does first *pushes* (writes the CPU copy to the GPU).
+//! - `gpu_dirty`: pages the GPU drew into since they were last read back;
+//!   the CPU copy is stale there. Anything the CPU renderer is about to
+//!   read first *pulls* those pages (one submission copying only them).
+//! - `cpu_dirty`: pages the CPU renderer wrote (transfers, the few
+//!   primitives it still draws) since they were last sent; the GPU copy is
+//!   stale there. A batch of draws first *pushes* those pages.
 //!
-//! What runs on the GPU so far is host→local transfers whose rectangle the
-//! parallel shaders reproduce exactly (see [`GpuRenderer::gpu_upload`]);
-//! the data is collected and written when the transfer completes. Anything
-//! else — drawing, the CLUT, downloads, local copies, transfers the
-//! shaders refuse — runs on the CPU renderer after a pull. When an upload
-//! is cut short (something needs memory before all its data arrived) it is
-//! replayed on the CPU so memory is exactly what the CPU renderer would
-//! hold.
+//! The two sets never overlap: a CPU write pulls the pages it touches
+//! first, and the GPU only draws after a push.
 //!
-//! Syncs move all 4 MiB; per-page tracking comes with GPU drawing, which
-//! is when the copies stop being shuttled needlessly.
+//! Drawing is queued as primitives and run as one batch on the GPU when
+//! something needs the result or would disturb it: every other operation
+//! that touches memory checks the pages involved against the ones pending
+//! draws write or sample ([`GpuRenderer::flush_if_busy`]). Uploads and
+//! local copies are the CPU renderer's own code on its copy, which is the
+//! cheapest way to get the exact semantics (partial pixels, wrapping,
+//! every format); the pages go to the GPU with the next batch. Primitives
+//! the GPU cannot draw (points, lines, a primitive sampling what it
+//! writes) and every draw while a transfer is in progress go to the CPU
+//! renderer too, in order.
 //!
 //! A lost device or failed submission panics: the [`Renderer`] interface
 //! has no way to report it and there is nothing to continue with.
 
 use ps2_gs::{
     draw::{Draw, Primitive, Setup},
-    memory::{Buffer, Layout, psm},
+    memory::{Buffer, psm},
     renderer::{CpuRenderer, Renderer},
     texture::Tex0,
 };
 
-use crate::{Error, Gpu, Rect, WORDS, pages};
+use crate::{Error, Gpu, Pages, Rect, WORDS, pages};
+
+/// Every page.
+const ALL: Pages = [!0; WORDS / 2048 / 64];
+/// No page.
+const NONE: Pages = [0; WORDS / 2048 / 64];
+
+fn any(set: &Pages) -> bool {
+    set.iter().any(|&word| word != 0)
+}
+
+fn overlap(a: &Pages, b: &Pages) -> bool {
+    a.iter().zip(b).any(|(a, b)| a & b != 0)
+}
+
+fn add(set: &mut Pages, more: &Pages) {
+    for (a, b) in set.iter_mut().zip(more) {
+        *a |= b;
+    }
+}
+
+/// The pages a rectangle of `buffer` touches (none if it is empty).
+fn rect_pages(buffer: Buffer, rect: Rect) -> Pages {
+    if rect.columns == 0 || rect.rows == 0 { NONE } else { pages(buffer, rect) }
+}
 
 /// `BITBLTBUF`, `TRXPOS` and `TRXREG` as the front end wrote them.
 #[derive(Debug, Clone, Copy, Default)]
@@ -41,17 +68,46 @@ struct TransferRegisters {
     trxreg: u64,
 }
 
-/// A host→local transfer being collected for the GPU.
-#[derive(Debug)]
-struct Upload {
-    /// The registers when it started (the CPU replay needs them).
-    registers: TransferRegisters,
-    buffer: Buffer,
-    rect: Rect,
-    bits: u32,
-    /// Bytes still wanted.
-    wanted: usize,
-    data: Vec<u8>,
+impl TransferRegisters {
+    fn field(value: u64, shift: u32, mask: u64) -> u32 {
+        ((value >> shift) & mask) as u32
+    }
+
+    /// The destination buffer and rectangle of a host→local or
+    /// local→local transfer.
+    fn destination(self) -> (Buffer, Rect) {
+        let f = Self::field;
+        let buffer = Buffer {
+            base: f(self.bitbltbuf, 32, 0x3fff),
+            width: f(self.bitbltbuf, 48, 0x3f),
+            psm: f(self.bitbltbuf, 56, 0x3f) as u8,
+        };
+        let rect = Rect {
+            x: f(self.trxpos, 32, 0x7ff),
+            y: f(self.trxpos, 48, 0x7ff),
+            columns: f(self.trxreg, 0, 0xfff),
+            rows: f(self.trxreg, 32, 0xfff),
+        };
+        (buffer, rect)
+    }
+
+    /// The source buffer and rectangle of a local→local or local→host
+    /// transfer.
+    fn source(self) -> (Buffer, Rect) {
+        let f = Self::field;
+        let buffer = Buffer {
+            base: f(self.bitbltbuf, 0, 0x3fff),
+            width: f(self.bitbltbuf, 16, 0x3f),
+            psm: f(self.bitbltbuf, 24, 0x3f) as u8,
+        };
+        let rect = Rect {
+            x: f(self.trxpos, 0, 0x7ff),
+            y: f(self.trxpos, 16, 0x7ff),
+            columns: f(self.trxreg, 0, 0xfff),
+            rows: f(self.trxreg, 32, 0xfff),
+        };
+        (buffer, rect)
+    }
 }
 
 /// The GS renderer with local memory on a GPU.
@@ -59,27 +115,26 @@ struct Upload {
 pub struct GpuRenderer {
     cpu: CpuRenderer,
     gpu: Gpu,
-    /// The GPU's memory is newer than the CPU's.
-    gpu_ahead: bool,
-    /// The CPU's memory is newer than the GPU's.
-    cpu_ahead: bool,
+    /// Pages the GPU wrote that the CPU copy lacks.
+    gpu_dirty: Pages,
+    /// Pages the CPU wrote that the GPU copy lacks.
+    cpu_dirty: Pages,
     registers: TransferRegisters,
-    upload: Option<Upload>,
+    /// Pages the active host→local transfer writes.
+    transfer_pages: Pages,
     /// Primitives queued for the GPU, drawn in order before anything else
-    /// touches local memory.
+    /// touches the pages they use.
     pending: Vec<(Primitive, u32)>,
     /// The palettes the pending primitives index, and the CLUT generation
     /// of the last one (so a palette is only copied when it changed).
     palettes: Vec<[u32; 256]>,
     palette_generation: Option<u64>,
-    /// 8 KiB pages of local memory the pending primitives write.
-    written: [u64; WORDS / 2048 / 64],
+    /// Pages the pending primitives write.
+    written: Pages,
     /// And the pages their textures read.
-    sampled: [u64; WORDS / 2048 / 64],
+    sampled: Pages,
     /// Primitives drawn on the GPU.
     gpu_draws: u64,
-    /// Uploads that ran on the GPU (for tests and statistics).
-    gpu_uploads: u64,
 }
 
 impl GpuRenderer {
@@ -91,28 +146,22 @@ impl GpuRenderer {
         Ok(Self {
             cpu,
             gpu,
-            gpu_ahead: false,
-            cpu_ahead: false,
+            gpu_dirty: NONE,
+            cpu_dirty: NONE,
             registers: TransferRegisters::default(),
-            upload: None,
+            transfer_pages: NONE,
             pending: Vec::new(),
             palettes: Vec::new(),
             palette_generation: None,
-            written: [0; WORDS / 2048 / 64],
-            sampled: [0; WORDS / 2048 / 64],
+            written: NONE,
+            sampled: NONE,
             gpu_draws: 0,
-            gpu_uploads: 0,
         })
     }
 
     /// The device's name.
     pub fn device(&self) -> &str {
         self.gpu.device()
-    }
-
-    /// Host→local transfers done on the GPU so far.
-    pub fn gpu_uploads(&self) -> u64 {
-        self.gpu_uploads
     }
 
     /// Primitives drawn on the GPU so far.
@@ -136,10 +185,7 @@ impl GpuRenderer {
         };
         let mut written = pages(primitive.ops.frame, rect);
         if primitive.ops.depth.is_some() {
-            let depth = pages(primitive.ops.depth_buffer, rect);
-            for (w, d) in written.iter_mut().zip(depth) {
-                *w |= d;
-            }
+            add(&mut written, &pages(primitive.ops.depth_buffer, rect));
         }
         if let Some(texture) = &primitive.texture {
             let axis = |size: u32, wrap: ps2_gs::texture::WrapSetup| {
@@ -152,19 +198,15 @@ impl GpuRenderer {
                 rows: axis(texture.size.1, texture.wrap[1]),
             };
             let read = pages(texture.buffer, rect);
-            if read.iter().zip(&written).any(|(a, b)| a & b != 0) {
+            if overlap(&read, &written) {
                 return false;
             }
-            if read.iter().zip(&self.written).any(|(a, b)| a & b != 0) {
+            if overlap(&read, &self.written) {
                 self.flush_draws();
             }
-            for (all, new) in self.sampled.iter_mut().zip(read) {
-                *all |= new;
-            }
+            add(&mut self.sampled, &read);
         }
-        for (all, new) in self.written.iter_mut().zip(written) {
-            *all |= new;
-        }
+        add(&mut self.written, &written);
         let palette = match primitive.palette {
             Some((tex0, texa)) => {
                 let (generation, palette) = self.cpu.palette(tex0, texa);
@@ -183,7 +225,7 @@ impl GpuRenderer {
         true
     }
 
-    /// Draws the queued primitives.
+    /// Draws the queued primitives, after sending the pages the CPU wrote.
     fn flush_draws(&mut self) {
         if self.pending.is_empty() {
             return;
@@ -194,181 +236,103 @@ impl GpuRenderer {
         self.pending.clear();
         self.palettes.clear();
         self.palette_generation = None;
-        self.written = [0; WORDS / 2048 / 64];
-        self.sampled = [0; WORDS / 2048 / 64];
-        self.gpu_ahead = true;
+        add(&mut self.gpu_dirty, &self.written);
+        self.written = NONE;
+        self.sampled = NONE;
     }
 
-    /// Brings the CPU copy up to date.
-    fn pull(&mut self) {
-        if self.gpu_ahead {
-            let words = self.gpu.read_memory().expect("GPU memory read back");
-            self.cpu.memory_mut().load_words(&words);
-            self.gpu_ahead = false;
-        }
-    }
-
-    /// Brings the GPU copy up to date.
-    fn push(&mut self) {
-        if self.cpu_ahead {
-            self.gpu.write_memory(self.cpu.memory().words()).expect("GPU memory upload");
-            self.cpu_ahead = false;
-        }
-    }
-
-    /// Prepares for the CPU renderer to read local memory.
-    fn cpu_read(&mut self) {
-        self.flush_draws();
-        self.cut_upload();
-        self.pull();
-    }
-
-    /// Prepares for the CPU renderer to write local memory.
-    fn cpu_write(&mut self) {
-        self.cpu_read();
-        self.cpu_ahead = true;
-    }
-
-    /// The decoded registers of a host→local transfer the GPU can do, if
-    /// this is one: a rectangle inside its buffer's width and not
-    /// wrapping onto itself in local memory (which the sequential CPU
-    /// transfer resolves in order and the parallel shaders cannot), in a
-    /// storage format and of a size the shaders take.
-    fn gpu_upload(registers: TransferRegisters) -> Option<Upload> {
-        let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
-        let psm = field(registers.bitbltbuf, 56, 0x3f) as u8;
-        let known = [
-            psm::CT32,
-            psm::CT24,
-            psm::CT16,
-            psm::CT16S,
-            psm::T8,
-            psm::T4,
-            psm::T8H,
-            psm::T4HL,
-            psm::T4HH,
-            psm::Z32,
-            psm::Z24,
-            psm::Z16,
-            psm::Z16S,
-        ];
-        if !known.contains(&psm) {
-            return None;
-        }
-        let buffer = Buffer {
-            base: field(registers.bitbltbuf, 32, 0x3fff),
-            width: field(registers.bitbltbuf, 48, 0x3f),
-            psm,
-        };
-        let rect = Rect {
-            x: field(registers.trxpos, 32, 0x7ff),
-            y: field(registers.trxpos, 48, 0x7ff),
-            columns: field(registers.trxreg, 0, 0xfff),
-            rows: field(registers.trxreg, 32, 0xfff),
-        };
-        let bits = psm::bits_per_pixel(psm);
-        let wanted = (rect.pixels() * bits as usize).div_ceil(8);
-        let inside = u64::from(rect.x) + u64::from(rect.columns) <= u64::from(buffer.width) * 64;
-        if rect.pixels() == 0 || !inside || wanted > WORDS * 4 || rect.y + rect.rows > 2048 {
-            return None;
-        }
-        // Distinct pages the rectangle spans, against what it maps to.
-        let layout = Layout::of(psm);
-        let spanned =
-            |from: u32, count: u32, shift: u32| ((from + count - 1) >> shift) - (from >> shift) + 1;
-        let expected = spanned(rect.x, rect.columns, layout.page_width_shift)
-            * spanned(rect.y, rect.rows, layout.page_height_shift);
-        let touched: u32 = pages(buffer, rect).iter().map(|word| word.count_ones()).sum();
-        (touched == expected).then(|| Upload {
-            registers,
-            buffer,
-            rect,
-            bits,
-            wanted,
-            data: Vec::with_capacity(wanted),
-        })
-    }
-
-    /// Writes a complete upload to the GPU.
-    fn finish_upload(&mut self, upload: Upload) {
-        // Pending draws only have to come first if they touch the pages
-        // the upload writes (or read what it overwrites).
-        let touched = pages(upload.buffer, upload.rect);
-        let busy =
-            |set: &[u64; WORDS / 2048 / 64]| touched.iter().zip(set).any(|(a, b)| a & b != 0);
-        if busy(&self.written) || busy(&self.sampled) {
+    /// Draws the queued primitives if they write or sample any of `set`.
+    fn flush_if_busy(&mut self, set: &Pages) {
+        if overlap(set, &self.written) || overlap(set, &self.sampled) {
             self.flush_draws();
         }
-        self.push();
-        let count = upload.rect.pixels() as u32;
-        self.gpu
-            .write_pixels(upload.buffer, upload.rect, 0, upload.bits, &upload.data, count)
-            .expect("GPU upload");
-        self.gpu_ahead = true;
-        self.gpu_uploads += 1;
     }
 
-    /// Something needs memory before an upload's data has all arrived:
-    /// replay what arrived on the CPU, which then carries on with the
-    /// rest, exactly as if it had done the transfer all along.
-    fn cut_upload(&mut self) {
-        let Some(upload) = self.upload.take() else { return };
-        self.flush_draws();
-        self.pull();
-        self.cpu_ahead = true;
-        let latest = self.registers;
-        self.set_cpu_registers(upload.registers);
-        self.cpu.start_transfer(0);
-        self.cpu.write_transfer(&upload.data);
-        self.set_cpu_registers(latest);
+    /// Sends the pages the CPU wrote to the GPU.
+    fn push(&mut self) {
+        if any(&self.cpu_dirty) {
+            let words = Renderer::memory(&mut self.cpu).words();
+            self.gpu.write_pages(words, &self.cpu_dirty).expect("GPU memory upload");
+            self.cpu_dirty = NONE;
+        }
     }
 
-    fn set_cpu_registers(&mut self, registers: TransferRegisters) {
-        use ps2_gs::draw::reg;
-        self.cpu.set_transfer_register(reg::BITBLTBUF, registers.bitbltbuf);
-        self.cpu.set_transfer_register(reg::TRXPOS, registers.trxpos);
-        self.cpu.set_transfer_register(reg::TRXREG, registers.trxreg);
+    /// Brings the CPU copy of the pages in `set` up to date.
+    fn cpu_read(&mut self, set: &Pages) {
+        if overlap(set, &self.written) {
+            self.flush_draws();
+        }
+        let need: Pages = std::array::from_fn(|n| set[n] & self.gpu_dirty[n]);
+        if any(&need) {
+            let words = Renderer::memory_mut(&mut self.cpu).raw_words_mut();
+            self.gpu.read_pages(words, &need).expect("GPU memory read back");
+            for (dirty, done) in self.gpu_dirty.iter_mut().zip(&need) {
+                *dirty &= !done;
+            }
+        }
+    }
+
+    /// Prepares the CPU renderer to write the pages in `set` (reading
+    /// them too: pixels share words): pending draws using them are drawn,
+    /// the pages are current, and they will be sent to the GPU.
+    fn cpu_write(&mut self, set: &Pages) {
+        self.flush_if_busy(set);
+        self.cpu_read(set);
+        add(&mut self.cpu_dirty, set);
+    }
+
+    /// The pages a primitive the CPU draws may write: the frame and depth
+    /// buffers inside the scissor.
+    fn draw_pages(draw: &Draw) -> Pages {
+        let r = draw.registers();
+        let f = TransferRegisters::field;
+        let width = f(r.frame, 16, 0x3f);
+        let rect = Rect {
+            x: f(r.scissor, 0, 0x7ff),
+            y: f(r.scissor, 32, 0x7ff),
+            columns: (f(r.scissor, 16, 0x7ff) + 1).saturating_sub(f(r.scissor, 0, 0x7ff)),
+            rows: (f(r.scissor, 48, 0x7ff) + 1).saturating_sub(f(r.scissor, 32, 0x7ff)),
+        };
+        let frame =
+            Buffer { base: f(r.frame, 0, 0x1ff) * 32, width, psm: f(r.frame, 24, 0x3f) as u8 };
+        let depth = Buffer {
+            base: f(r.zbuf, 0, 0x1ff) * 32,
+            width,
+            psm: psm::Z32 | f(r.zbuf, 24, 0xf) as u8,
+        };
+        let mut set = rect_pages(frame, rect);
+        add(&mut set, &rect_pages(depth, rect));
+        set
     }
 }
 
 impl Renderer for GpuRenderer {
     fn draw(&mut self, draw: &Draw) -> bool {
-        match draw.setup() {
-            Setup::Nothing => return true,
-            Setup::Primitive(primitive) => {
-                // The draw follows the upload in time: whatever has
-                // arrived of it has to be in memory first.
-                self.cut_upload();
-                if self.queue(*primitive) {
-                    return true;
+        // While a transfer is in progress, draws and the transfer's data
+        // interleave exactly as on the CPU.
+        if self.cpu.transfers_quiet() {
+            match draw.setup() {
+                Setup::Nothing => return true,
+                Setup::Primitive(primitive) => {
+                    if self.queue(*primitive) {
+                        return true;
+                    }
                 }
+                Setup::Unsupported => {}
             }
-            Setup::Unsupported => {}
         }
-        self.cpu_read();
+        self.cpu_read(&ALL);
         let drawn = self.cpu.draw(draw);
-        self.cpu_ahead |= drawn;
+        if drawn {
+            add(&mut self.cpu_dirty, &Self::draw_pages(draw));
+        }
         drawn
     }
 
     fn write_tex0(&mut self, tex0: Tex0, texclut: u64) {
-        // A CLUT load reads a few pixels: fetch just those from the GPU.
+        // A CLUT load reads a few pixels.
         if let Some((buffer, x, y, columns, rows)) = self.cpu.clut_load_region(tex0, texclut) {
-            let rect = Rect { x, y, columns, rows };
-            // Only draws writing these pixels' pages have to come first.
-            let touched = pages(buffer, rect);
-            if touched.iter().zip(&self.written).any(|(a, b)| a & b != 0) {
-                self.flush_draws();
-            }
-            self.cut_upload();
-            if self.gpu_ahead {
-                let pixels = self.gpu.read_pixels(buffer, rect).expect("GPU read");
-                let memory = self.cpu.memory_mut();
-                for (n, &pixel) in pixels.iter().enumerate() {
-                    let n = n as u32;
-                    memory.write(buffer, x + n % columns, y + n / columns, pixel, 0);
-                }
-            }
+            self.cpu_read(&rect_pages(buffer, Rect { x, y, columns, rows }));
         }
         self.cpu.write_tex0(tex0, texclut);
     }
@@ -385,36 +349,37 @@ impl Renderer for GpuRenderer {
     }
 
     fn start_transfer(&mut self, direction: u64) {
-        self.flush_draws();
-        self.cut_upload();
-        if direction & 3 == 0
-            && let Some(upload) = Self::gpu_upload(self.registers)
-        {
-            // The CPU transfer state is idle; this one is ours.
-            self.cpu.start_transfer(3);
-            self.upload = Some(upload);
-            return;
+        let mut touched = NONE;
+        self.transfer_pages = NONE;
+        match direction & 3 {
+            0 => {
+                let (buffer, rect) = self.registers.destination();
+                touched = rect_pages(buffer, rect);
+                self.transfer_pages = touched;
+            }
+            2 => {
+                let (buffer, rect) = self.registers.destination();
+                touched = rect_pages(buffer, rect);
+                let (buffer, rect) = self.registers.source();
+                add(&mut touched, &rect_pages(buffer, rect));
+            }
+            1 => self.cpu_read(&ALL),
+            _ => {}
         }
-        if matches!(direction & 3, 0 | 2) {
-            self.cpu_write();
-        } else {
-            self.cpu_read();
+        // A copy writes only its destination, but reading the source
+        // needs it current; marking both for the GPU is harmless.
+        if any(&touched) {
+            self.cpu_write(&touched);
         }
         self.cpu.start_transfer(direction);
     }
 
     fn write_transfer(&mut self, bytes: &[u8]) {
-        let Some(upload) = self.upload.as_mut() else {
-            self.cpu_write();
-            self.cpu.write_transfer(bytes);
-            return;
-        };
-        let room = upload.wanted - upload.data.len();
-        upload.data.extend_from_slice(&bytes[..bytes.len().min(room)]);
-        if upload.data.len() == upload.wanted {
-            let upload = self.upload.take().expect("checked above");
-            self.finish_upload(upload);
+        // Data lands on pages a batch may have sent already.
+        if any(&self.transfer_pages) {
+            add(&mut self.cpu_dirty, &self.transfer_pages);
         }
+        self.cpu.write_transfer(bytes);
     }
 
     fn download_qwords(&self) -> u32 {
@@ -422,33 +387,32 @@ impl Renderer for GpuRenderer {
     }
 
     fn read_download(&mut self) -> Option<u128> {
-        self.cpu_read();
         self.cpu.read_download()
     }
 
     fn transfers_quiet(&self) -> bool {
-        self.upload.is_none() && self.cpu.transfers_quiet()
+        self.cpu.transfers_quiet()
     }
 
     fn memory(&mut self) -> &ps2_gs::LocalMemory {
-        self.cpu_read();
+        self.cpu_read(&ALL);
         self.cpu.memory()
     }
 
     fn memory_mut(&mut self) -> &mut ps2_gs::LocalMemory {
-        self.cpu_write();
+        self.cpu_write(&ALL);
         self.cpu.memory_mut()
     }
 
     fn reset(&mut self) {
         self.flush_draws();
-        self.cut_upload();
         self.cpu.reset();
         self.registers = TransferRegisters::default();
+        self.transfer_pages = NONE;
     }
 
     fn to_cpu(&mut self) -> CpuRenderer {
-        self.cpu_read();
+        self.cpu_read(&ALL);
         self.cpu.to_cpu()
     }
 }
@@ -554,25 +518,6 @@ mod tests {
             begin(gs, 0, 1, psm::CT32, (0, 0), (64, 300));
             send(gs, &pattern(64 * 300 * 4, 6));
         });
-    }
-
-    #[test]
-    fn eligible_uploads_run_on_the_gpu() {
-        let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
-        let registers = [
-            (ps2_gs::draw::reg::BITBLTBUF, 2 << 48),
-            (ps2_gs::draw::reg::TRXPOS, 0),
-            (ps2_gs::draw::reg::TRXREG, (4 << 32) | 64),
-        ];
-        for (register, value) in registers {
-            renderer.set_transfer_register(register, value);
-        }
-        renderer.start_transfer(0);
-        assert!(!renderer.transfers_quiet(), "collecting");
-        renderer.write_transfer(&pattern(64 * 4 * 4, 7));
-        assert!(renderer.transfers_quiet(), "done");
-        assert_eq!(renderer.gpu_uploads(), 1);
-        assert!(renderer.memory().words().iter().any(|&word| word != 0));
     }
 
     /// A small deterministic generator (xorshift64*).
@@ -756,5 +701,84 @@ mod tests {
         gpu.draw(&[(primitive, 0)], &[]).unwrap();
         let words = gpu.read_memory().unwrap();
         assert_eq!(words[0], 0xc8_07_00_ff);
+    }
+
+    /// Draws, uploads, local copies and downloads mixed on the same pages,
+    /// an upload even cut by a draw half way: returns what was downloaded.
+    fn mixed(gs: &mut Gs, seed: u64) -> Vec<u128> {
+        let mut rng = Rng(seed);
+        let words: Vec<u32> = (0..ps2_gs::memory::WORDS).map(|_| rng.next() as u32).collect();
+        gs.memory_mut().load_words(&words);
+        let frame_psm = if rng.below(2) == 0 { psm::CT32 } else { psm::CT16 };
+        gs.write_register(reg::FRAME_1, (u64::from(frame_psm) << 24) | (4 << 16));
+        gs.write_register(reg::SCISSOR_1, 255 << 16 | 127 << 48);
+        gs.write_register(reg::PRMODECONT, 1);
+        let mut downloaded = Vec::new();
+        for _ in 0..60 {
+            match rng.below(5) {
+                0 | 1 => {
+                    gs.write_register(reg::PRIM, 3 | rng.below(2) << 6);
+                    gs.write_register(reg::ALPHA_1, 0x44);
+                    for _ in 0..3 {
+                        gs.write_register(reg::RGBAQ, rng.next() & 0xffff_ffff);
+                        let (x, y) = (rng.below(280 * 16), rng.below(140 * 16));
+                        gs.write_register(reg::XYZF2, x | y << 16);
+                    }
+                }
+                2 => {
+                    let psm = [psm::CT32, psm::CT16, psm::T8][rng.below(3) as usize];
+                    let (w, h) = (1 + rng.below(100), 1 + rng.below(40));
+                    let bytes = (w * h * u64::from(psm::bits_per_pixel(psm))).div_ceil(8) as usize;
+                    begin(gs, 0, 4, psm, (rng.below(150), rng.below(80)), (w, h));
+                    let data = pattern(bytes, rng.next() as u8);
+                    let cut = if rng.below(3) == 0 { bytes / 2 } else { bytes };
+                    send(gs, &data[..cut]);
+                    if cut < bytes {
+                        gs.write_register(reg::PRIM, 6);
+                        gs.write_register(reg::RGBAQ, 0x8000_ff00);
+                        gs.write_register(reg::XYZF2, (60 * 16) | (30 * 16) << 16);
+                        gs.write_register(reg::XYZF2, (90 * 16) | (50 * 16) << 16);
+                        send(gs, &data[cut..]);
+                    }
+                }
+                3 => {
+                    // Local to local, between formats of the same size.
+                    let at = |rng: &mut Rng| (rng.below(150), rng.below(70));
+                    let (sx, sy) = at(&mut rng);
+                    let (dx, dy) = at(&mut rng);
+                    gs.write_register(
+                        reg::BITBLTBUF,
+                        (4 << 16)
+                            | (u64::from(frame_psm) << 24)
+                            | (4 << 48)
+                            | u64::from(frame_psm) << 56,
+                    );
+                    gs.write_register(reg::TRXPOS, sx | sy << 16 | dx << 32 | dy << 48);
+                    gs.write_register(reg::TRXREG, 40 | 30 << 32);
+                    gs.write_register(reg::TRXDIR, 2);
+                }
+                _ => {
+                    gs.write_register(reg::BITBLTBUF, (4 << 16) | (u64::from(frame_psm) << 24));
+                    gs.write_register(reg::TRXPOS, rng.below(100) | rng.below(60) << 16);
+                    gs.write_register(reg::TRXREG, 33 | 20 << 32);
+                    gs.write_register(reg::TRXDIR, 1);
+                    while gs.download_qwords() > 0 {
+                        downloaded.push(gs.read_download());
+                    }
+                }
+            }
+        }
+        downloaded
+    }
+
+    #[test]
+    fn mixed_draws_and_transfers_match_the_cpu() {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        for seed in 1..=12u64 {
+            let (a, b) = (mixed(&mut cpu, seed * 77), mixed(&mut gpu, seed * 77));
+            assert!(a == b, "downloads, scene {seed}");
+            assert!(cpu.memory().words() == gpu.memory().words(), "memory, scene {seed}");
+        }
     }
 }
