@@ -67,6 +67,16 @@ fn run(args: &Args) -> Result<(), String> {
     if args.interpreter {
         system.set_recompiler(false);
     }
+    if args.gpu {
+        // Without a usable Vulkan device the software renderer stays.
+        let made = system.bus.gs.set_renderer(|cpu| {
+            ps2_gpu::GpuRenderer::new(cpu).map(|r| Box::new(r) as Box<dyn Renderer>)
+        });
+        match made {
+            Ok(()) => println!("GS renderer: GPU"),
+            Err(error) => eprintln!("GPU renderer unavailable ({error}); using the CPU renderer"),
+        }
+    }
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);
     }

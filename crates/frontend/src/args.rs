@@ -7,7 +7,7 @@ use crate::input::Press;
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
-            [--steps N] [--trace N] [--window | --interactive]
+            [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
   ps2 bench [--steps N]
@@ -33,8 +33,8 @@ options:
                      regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
                      trace <count>, hot <count>, quit
   --window           show the display live; runs until the window is closed (or N steps)
-  --renderer cpu|gpu GS renderer: the software rasterizer (default) or Vulkan compute; only
-                     `bench-gs <trace>` so far (the GPU drawing is not written yet)
+  --renderer cpu|gpu GS renderer: the software rasterizer (default) or Vulkan compute
+                     (falls back to the software one if no Vulkan device is usable)
   --interpreter      interpret every EE instruction (no native code)";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,8 +143,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
     }
-    if gpu && !matches!(command, Command::BenchGs { trace: Some(_) }) {
-        return Err("--renderer gpu works with `bench-gs <trace>` so far".into());
+    if gpu
+        && !matches!(
+            command,
+            Command::Bios { .. } | Command::Elf { .. } | Command::BenchGs { trace: Some(_) }
+        )
+    {
+        return Err("--renderer gpu works with `bios`, `elf` and `bench-gs <trace>`".into());
     }
     if window && (screenshot_every.is_some() || !presses.is_empty()) {
         return Err("--press and --screenshot-every work without --window".into());
@@ -247,6 +252,8 @@ mod tests {
         assert!(parse_str("bench --interactive").is_err());
         assert!(parse_str("bench-gs t.gstrace --renderer vulkan").is_err());
         assert!(parse_str("bench-gs --renderer gpu").is_err());
+        assert!(parse_str("bench --renderer gpu").is_err());
+        assert!(parse_str("bios b.bin --renderer gpu").unwrap().gpu);
         assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().gpu);
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
     }
