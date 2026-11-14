@@ -289,13 +289,24 @@ impl System {
     /// Runs the IOP until it has caught up with EE cycle `now`.
     fn run_iop(&mut self, now: u64) {
         let target = now / EE_CYCLES_PER_IOP_CYCLE;
+        // In the kernel's idle loop the IOP spins until an interrupt; its
+        // line only changes through its own bus accesses (none there) or
+        // events between these batches, so the batch can be skipped.
+        let mut idle = true;
         while self.iop.cycles() < target {
             if self.bus.iop_lines_dirty {
                 self.iop.set_interrupt(self.bus.iop_intc.pending());
                 self.bus.iop_lines_dirty = false;
             }
             let now = self.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
-            self.iop.step(&mut IopBus { bus: &mut self.bus, now });
+            let mut bus = IopBus { bus: &mut self.bus, now };
+            if std::mem::take(&mut idle) {
+                let left = target - self.iop.cycles();
+                if self.iop.skip_idle(&mut bus, left) != 0 {
+                    continue;
+                }
+            }
+            self.iop.step(&mut bus);
         }
     }
 
