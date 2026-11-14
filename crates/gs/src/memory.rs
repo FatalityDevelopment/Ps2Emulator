@@ -450,6 +450,9 @@ pub(crate) enum Texels {
 }
 
 impl Texels {
+    /// `CT16`'s layout, as a constant for code specialised to it.
+    pub(crate) const CT16: Self = Self::Half(&PAGE_16_TABLE);
+
     /// The layout of format `psm`.
     pub(crate) fn of(psm: u8) -> Self {
         match psm {
