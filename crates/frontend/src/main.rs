@@ -15,6 +15,7 @@ use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
 use args::{Args, Command};
 use ps2_cdvd::Disc;
 use ps2_ee::{Bus, Instruction, disassemble};
+use ps2_gs::renderer::Renderer;
 use ps2_sio2::MemoryCard;
 use ps2_system::{BIOS_SIZE, Bios, System, unhandled::UnhandledLog};
 
@@ -38,7 +39,7 @@ fn main() -> ExitCode {
 fn run(args: &Args) -> Result<(), String> {
     if let Command::BenchGs { trace } = &args.command {
         match trace {
-            Some(path) => replay_gs(path, args.steps)?,
+            Some(path) => replay_gs(path, args.steps, args.gpu)?,
             None => bench_gs(args.steps),
         }
         return Ok(());
@@ -130,7 +131,7 @@ fn bench_gs(frames: u64) {
 /// Replays the GS trace at `path` `runs` times and prints the time per
 /// field and a hash of local memory at the end, which a change to the
 /// rasterizer must leave as it was.
-fn replay_gs(path: &Path, runs: u64) -> Result<(), String> {
+fn replay_gs(path: &Path, runs: u64, gpu: bool) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut trace =
         ps2_gs::Trace::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -138,7 +139,15 @@ fn replay_gs(path: &Path, runs: u64) -> Result<(), String> {
     println!("{}: {fields} fields, {} inputs", path.display(), trace.inputs.len());
     for run in 1..=runs {
         let started = Instant::now();
-        let mut gs = trace.replay();
+        let mut gs = if gpu {
+            trace
+                .replay_with(|cpu| {
+                    ps2_gpu::GpuRenderer::new(cpu).map(|r| Box::new(r) as Box<dyn Renderer>)
+                })
+                .map_err(|e| format!("GPU renderer: {e}"))?
+        } else {
+            trace.replay()
+        };
         let seconds = started.elapsed().as_secs_f64();
         // FNV-1a over local memory.
         let hash = gs.memory().words().iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &word| {

@@ -1,0 +1,433 @@
+//! [`GpuRenderer`]: the GS's [`Renderer`] with local memory on the GPU.
+//!
+//! This is the structure the drawing milestones build on. Two copies of
+//! local memory exist, the CPU renderer's and the GPU's, and at any time at
+//! most one is ahead of the other:
+//!
+//! - `gpu_ahead`: the GPU wrote and the CPU copy is stale. Anything the CPU
+//!   renderer does first *pulls* (reads the GPU's memory back).
+//! - `cpu_ahead`: the CPU wrote and the GPU copy is stale. Anything the GPU
+//!   does first *pushes* (writes the CPU copy to the GPU).
+//!
+//! What runs on the GPU so far is host→local transfers whose rectangle the
+//! parallel shaders reproduce exactly (see [`GpuRenderer::gpu_upload`]);
+//! the data is collected and written when the transfer completes. Anything
+//! else — drawing, the CLUT, downloads, local copies, transfers the
+//! shaders refuse — runs on the CPU renderer after a pull. When an upload
+//! is cut short (something needs memory before all its data arrived) it is
+//! replayed on the CPU so memory is exactly what the CPU renderer would
+//! hold.
+//!
+//! Syncs move all 4 MiB; per-page tracking comes with GPU drawing, which
+//! is when the copies stop being shuttled needlessly.
+//!
+//! A lost device or failed submission panics: the [`Renderer`] interface
+//! has no way to report it and there is nothing to continue with.
+
+use ps2_gs::{
+    draw::Draw,
+    memory::{Buffer, Layout, psm},
+    renderer::{CpuRenderer, Renderer},
+    texture::Tex0,
+};
+
+use crate::{Error, Gpu, Rect, WORDS, pages};
+
+/// `BITBLTBUF`, `TRXPOS` and `TRXREG` as the front end wrote them.
+#[derive(Debug, Clone, Copy, Default)]
+struct TransferRegisters {
+    bitbltbuf: u64,
+    trxpos: u64,
+    trxreg: u64,
+}
+
+/// A host→local transfer being collected for the GPU.
+#[derive(Debug)]
+struct Upload {
+    /// The registers when it started (the CPU replay needs them).
+    registers: TransferRegisters,
+    buffer: Buffer,
+    rect: Rect,
+    bits: u32,
+    /// Bytes still wanted.
+    wanted: usize,
+    data: Vec<u8>,
+}
+
+/// The GS renderer with local memory on a GPU.
+#[derive(Debug)]
+pub struct GpuRenderer {
+    cpu: CpuRenderer,
+    gpu: Gpu,
+    /// The GPU's memory is newer than the CPU's.
+    gpu_ahead: bool,
+    /// The CPU's memory is newer than the GPU's.
+    cpu_ahead: bool,
+    registers: TransferRegisters,
+    upload: Option<Upload>,
+    /// Uploads that ran on the GPU (for tests and statistics).
+    gpu_uploads: u64,
+}
+
+impl GpuRenderer {
+    /// A renderer on the best Vulkan device, starting from `cpu`'s memory,
+    /// CLUT and transfer state.
+    pub fn new(mut cpu: CpuRenderer) -> Result<Self, Error> {
+        let mut gpu = Gpu::new()?;
+        gpu.write_memory(Renderer::memory(&mut cpu).words())?;
+        Ok(Self {
+            cpu,
+            gpu,
+            gpu_ahead: false,
+            cpu_ahead: false,
+            registers: TransferRegisters::default(),
+            upload: None,
+            gpu_uploads: 0,
+        })
+    }
+
+    /// The device's name.
+    pub fn device(&self) -> &str {
+        self.gpu.device()
+    }
+
+    /// Host→local transfers done on the GPU so far.
+    pub fn gpu_uploads(&self) -> u64 {
+        self.gpu_uploads
+    }
+
+    /// Brings the CPU copy up to date.
+    fn pull(&mut self) {
+        if self.gpu_ahead {
+            let words = self.gpu.read_memory().expect("GPU memory read back");
+            self.cpu.memory_mut().load_words(&words);
+            self.gpu_ahead = false;
+        }
+    }
+
+    /// Brings the GPU copy up to date.
+    fn push(&mut self) {
+        if self.cpu_ahead {
+            self.gpu.write_memory(self.cpu.memory().words()).expect("GPU memory upload");
+            self.cpu_ahead = false;
+        }
+    }
+
+    /// Prepares for the CPU renderer to read local memory.
+    fn cpu_read(&mut self) {
+        self.cut_upload();
+        self.pull();
+    }
+
+    /// Prepares for the CPU renderer to write local memory.
+    fn cpu_write(&mut self) {
+        self.cpu_read();
+        self.cpu_ahead = true;
+    }
+
+    /// The decoded registers of a host→local transfer the GPU can do, if
+    /// this is one: a rectangle inside its buffer's width and not
+    /// wrapping onto itself in local memory (which the sequential CPU
+    /// transfer resolves in order and the parallel shaders cannot), in a
+    /// storage format and of a size the shaders take.
+    fn gpu_upload(registers: TransferRegisters) -> Option<Upload> {
+        let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
+        let psm = field(registers.bitbltbuf, 56, 0x3f) as u8;
+        let known = [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z24,
+            psm::Z16,
+            psm::Z16S,
+        ];
+        if !known.contains(&psm) {
+            return None;
+        }
+        let buffer = Buffer {
+            base: field(registers.bitbltbuf, 32, 0x3fff),
+            width: field(registers.bitbltbuf, 48, 0x3f),
+            psm,
+        };
+        let rect = Rect {
+            x: field(registers.trxpos, 32, 0x7ff),
+            y: field(registers.trxpos, 48, 0x7ff),
+            columns: field(registers.trxreg, 0, 0xfff),
+            rows: field(registers.trxreg, 32, 0xfff),
+        };
+        let bits = psm::bits_per_pixel(psm);
+        let wanted = (rect.pixels() * bits as usize).div_ceil(8);
+        let inside = u64::from(rect.x) + u64::from(rect.columns) <= u64::from(buffer.width) * 64;
+        if rect.pixels() == 0 || !inside || wanted > WORDS * 4 || rect.y + rect.rows > 2048 {
+            return None;
+        }
+        // Distinct pages the rectangle spans, against what it maps to.
+        let layout = Layout::of(psm);
+        let spanned =
+            |from: u32, count: u32, shift: u32| ((from + count - 1) >> shift) - (from >> shift) + 1;
+        let expected = spanned(rect.x, rect.columns, layout.page_width_shift)
+            * spanned(rect.y, rect.rows, layout.page_height_shift);
+        let touched: u32 = pages(buffer, rect).iter().map(|word| word.count_ones()).sum();
+        (touched == expected).then(|| Upload {
+            registers,
+            buffer,
+            rect,
+            bits,
+            wanted,
+            data: Vec::with_capacity(wanted),
+        })
+    }
+
+    /// Writes a complete upload to the GPU.
+    fn finish_upload(&mut self, upload: Upload) {
+        self.push();
+        let count = upload.rect.pixels() as u32;
+        self.gpu
+            .write_pixels(upload.buffer, upload.rect, 0, upload.bits, &upload.data, count)
+            .expect("GPU upload");
+        self.gpu_ahead = true;
+        self.gpu_uploads += 1;
+    }
+
+    /// Something needs memory before an upload's data has all arrived:
+    /// replay what arrived on the CPU, which then carries on with the
+    /// rest, exactly as if it had done the transfer all along.
+    fn cut_upload(&mut self) {
+        let Some(upload) = self.upload.take() else { return };
+        self.pull();
+        self.cpu_ahead = true;
+        let latest = self.registers;
+        self.set_cpu_registers(upload.registers);
+        self.cpu.start_transfer(0);
+        self.cpu.write_transfer(&upload.data);
+        self.set_cpu_registers(latest);
+    }
+
+    fn set_cpu_registers(&mut self, registers: TransferRegisters) {
+        use ps2_gs::draw::reg;
+        self.cpu.set_transfer_register(reg::BITBLTBUF, registers.bitbltbuf);
+        self.cpu.set_transfer_register(reg::TRXPOS, registers.trxpos);
+        self.cpu.set_transfer_register(reg::TRXREG, registers.trxreg);
+    }
+}
+
+impl Renderer for GpuRenderer {
+    fn draw(&mut self, draw: &Draw) -> bool {
+        self.cpu_read();
+        let drawn = self.cpu.draw(draw);
+        self.cpu_ahead |= drawn;
+        drawn
+    }
+
+    fn write_tex0(&mut self, tex0: Tex0, texclut: u64) {
+        self.cpu_read();
+        self.cpu.write_tex0(tex0, texclut);
+    }
+
+    fn set_transfer_register(&mut self, register: u8, value: u64) {
+        use ps2_gs::draw::reg;
+        match register {
+            reg::BITBLTBUF => self.registers.bitbltbuf = value,
+            reg::TRXPOS => self.registers.trxpos = value,
+            reg::TRXREG => self.registers.trxreg = value,
+            _ => {}
+        }
+        self.cpu.set_transfer_register(register, value);
+    }
+
+    fn start_transfer(&mut self, direction: u64) {
+        self.cut_upload();
+        if direction & 3 == 0
+            && let Some(upload) = Self::gpu_upload(self.registers)
+        {
+            // The CPU transfer state is idle; this one is ours.
+            self.cpu.start_transfer(3);
+            self.upload = Some(upload);
+            return;
+        }
+        if matches!(direction & 3, 0 | 2) {
+            self.cpu_write();
+        } else {
+            self.cpu_read();
+        }
+        self.cpu.start_transfer(direction);
+    }
+
+    fn write_transfer(&mut self, bytes: &[u8]) {
+        let Some(upload) = self.upload.as_mut() else {
+            self.cpu_write();
+            self.cpu.write_transfer(bytes);
+            return;
+        };
+        let room = upload.wanted - upload.data.len();
+        upload.data.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        if upload.data.len() == upload.wanted {
+            let upload = self.upload.take().expect("checked above");
+            self.finish_upload(upload);
+        }
+    }
+
+    fn download_qwords(&self) -> u32 {
+        self.cpu.download_qwords()
+    }
+
+    fn read_download(&mut self) -> Option<u128> {
+        self.cpu_read();
+        self.cpu.read_download()
+    }
+
+    fn transfers_quiet(&self) -> bool {
+        self.upload.is_none() && self.cpu.transfers_quiet()
+    }
+
+    fn memory(&mut self) -> &ps2_gs::LocalMemory {
+        self.cpu_read();
+        self.cpu.memory()
+    }
+
+    fn memory_mut(&mut self) -> &mut ps2_gs::LocalMemory {
+        self.cpu_write();
+        self.cpu.memory_mut()
+    }
+
+    fn reset(&mut self) {
+        self.cut_upload();
+        self.cpu.reset();
+        self.registers = TransferRegisters::default();
+    }
+
+    fn to_cpu(&mut self) -> CpuRenderer {
+        self.cpu_read();
+        self.cpu.to_cpu()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ps2_gs::{Gs, draw::reg};
+
+    use super::*;
+
+    /// A GS on the GPU renderer, or `None` (with a note) without Vulkan.
+    fn gpu_gs() -> Option<Gs> {
+        let mut gs = Gs::default();
+        match gs.set_renderer(|cpu| GpuRenderer::new(cpu).map(|r| Box::new(r) as Box<dyn Renderer>))
+        {
+            Ok(()) => Some(gs),
+            Err(error) => {
+                eprintln!("skipped: {error}");
+                None
+            }
+        }
+    }
+
+    /// Sets up a host→local transfer of `width × height` pixels of `psm`
+    /// at (`x`, `y`) of a buffer at block `base`, `units` wide.
+    fn begin(gs: &mut Gs, base: u64, units: u64, psm: u8, (x, y): (u64, u64), (w, h): (u64, u64)) {
+        gs.write_register(reg::BITBLTBUF, (u64::from(psm) << 56) | (units << 48) | (base << 32));
+        gs.write_register(reg::TRXPOS, (y << 48) | (x << 32));
+        gs.write_register(reg::TRXREG, (h << 32) | w);
+        gs.write_register(reg::TRXDIR, 0);
+    }
+
+    fn send(gs: &mut Gs, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            gs.write_register(reg::HWREG, u64::from_le_bytes(word));
+        }
+    }
+
+    /// Runs `script` on a CPU GS and a GPU one and compares local memory.
+    fn same_memory(script: impl Fn(&mut Gs)) {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        script(&mut cpu);
+        script(&mut gpu);
+        assert!(cpu.memory().words() == gpu.memory().words(), "memory differs");
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|n| (n as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn uploads_in_every_format_match_the_cpu() {
+        for psm in [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z24,
+            psm::Z16,
+            psm::Z16S,
+        ] {
+            same_memory(|gs| {
+                let (w, h) = (100, 37);
+                let bytes = (w * h * u64::from(psm::bits_per_pixel(psm))).div_ceil(8) as usize;
+                begin(gs, 0x100, 4, psm, (13, 5), (w, h));
+                send(gs, &pattern(bytes + 8, psm));
+                assert!(gs.memory().words().iter().any(|&word| word != 0));
+            });
+        }
+    }
+
+    #[test]
+    fn a_cut_upload_leaves_what_the_cpu_would() {
+        // Memory is read half way through, then the transfer carries on
+        // and another one replaces it.
+        same_memory(|gs| {
+            begin(gs, 0, 2, psm::CT32, (0, 0), (64, 8));
+            send(gs, &pattern(700, 1));
+            let _ = gs.memory().words()[0];
+            send(gs, &pattern(2000, 2));
+            begin(gs, 0, 2, psm::CT24, (3, 3), (50, 20));
+            send(gs, &pattern(100, 3));
+            begin(gs, 0x40, 2, psm::T8, (0, 0), (64, 8));
+            send(gs, &pattern(512, 4));
+        });
+    }
+
+    #[test]
+    fn transfers_the_shaders_refuse_still_match() {
+        // Wider than the buffer, and wrapping onto itself.
+        same_memory(|gs| {
+            begin(gs, 0, 1, psm::CT32, (10, 0), (100, 4));
+            send(gs, &pattern(1600, 5));
+            begin(gs, 0, 1, psm::CT32, (0, 0), (64, 300));
+            send(gs, &pattern(64 * 300 * 4, 6));
+        });
+    }
+
+    #[test]
+    fn eligible_uploads_run_on_the_gpu() {
+        let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
+        let registers = [
+            (ps2_gs::draw::reg::BITBLTBUF, 2 << 48),
+            (ps2_gs::draw::reg::TRXPOS, 0),
+            (ps2_gs::draw::reg::TRXREG, (4 << 32) | 64),
+        ];
+        for (register, value) in registers {
+            renderer.set_transfer_register(register, value);
+        }
+        renderer.start_transfer(0);
+        assert!(!renderer.transfers_quiet(), "collecting");
+        renderer.write_transfer(&pattern(64 * 4 * 4, 7));
+        assert!(renderer.transfers_quiet(), "done");
+        assert_eq!(renderer.gpu_uploads(), 1);
+        assert!(renderer.memory().words().iter().any(|&word| word != 0));
+    }
+}
