@@ -13,7 +13,7 @@ use crate::memory::{Buffer, HalfRow, LocalMemory, Row, Scanline, WordRow, Words,
 use crate::pixel::{self, AlphaFail};
 use crate::renderer::{CpuRenderer, Renderer};
 use crate::texture::{
-    AnyFormat, Clut, Fetch, Format, Indexed8, Rgba16, Rgba32, Sampler, Tap, Tex0, Texture,
+    AnyFormat, Clut, Fetch, Format, Indexed8, Lod, Rgba16, Rgba32, Sampler, Tap, Tex0, Texture,
     TextureState,
 };
 
@@ -106,6 +106,129 @@ mod value {
     pub(super) const COUNT: usize = 9;
 }
 
+/// Fraction bits of interpolated attributes.
+const FRACTION: u32 = 16;
+
+/// The interpolated attributes, by index into [`Vertex::values`]: R, G,
+/// B, A, Z, fog, then the texture coordinates S, T, Q (or U, V).
+const FIXED: [usize; 9] = [0, 1, 2, 3, value::Z, value::F, value::S, value::T, value::Q];
+/// Positions in [`FIXED`].
+const FIXED_Z: usize = 4;
+const FIXED_F: usize = 5;
+const FIXED_S: usize = 6;
+const FIXED_T: usize = 7;
+const FIXED_Q: usize = 8;
+/// Bits of the largest texture coordinate of a primitive once scaled to
+/// an integer (see [`Coordinates`]).
+const COORDINATE_BITS: i32 = 30;
+
+/// How a primitive's texture coordinates become integers for its planes.
+///
+/// `UV` texels are 12.4 fixed point already. `S`, `T` and `Q` are floats
+/// with a wide range; for each primitive they are all multiplied by the
+/// same power of two, chosen so that the largest is below
+/// 2^[`COORDINATE_BITS`], and rounded down. The scale cancels in `S/Q` and
+/// `T/Q`, which are then exact integer divisions per pixel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Coordinates {
+    Uv,
+    Stq { scale: f64 },
+}
+
+impl Coordinates {
+    /// The coordinates of a primitive with `vertices`.
+    fn of(fst: bool, vertices: &[Vertex]) -> Self {
+        if fst {
+            return Self::Uv;
+        }
+        let largest = vertices
+            .iter()
+            .flat_map(|v| [v.values[value::S], v.values[value::T], v.values[value::Q]])
+            .filter(|x| x.is_finite())
+            .fold(0.0, |largest: f64, x| largest.max(x.abs()));
+        let scale = if largest == 0.0 {
+            1.0
+        } else {
+            // `largest` < 2^exponent (it is a normal f64: it came from f32).
+            let exponent = ((largest.to_bits() >> 52) & 0x7ff) as i32 - 1022;
+            let biased = (COORDINATE_BITS - exponent + 1023).clamp(1, 2046);
+            f64::from_bits((biased as u64) << 52)
+        };
+        Self::Stq { scale }
+    }
+
+    /// `S`, `T` and `Q` of `vertex` as fixed-point integers.
+    fn convert(self, vertex: &Vertex) -> [i64; 3] {
+        let v = &vertex.values;
+        match self {
+            // U and V are texels (12.4 / 16); Q is not used.
+            Self::Uv => [
+                ((v[value::S] * 16.0) as i64) << FRACTION,
+                ((v[value::T] * 16.0) as i64) << FRACTION,
+                1 << FRACTION,
+            ],
+            Self::Stq { scale } => [value::S, value::T, value::Q].map(|k| {
+                let x = v[k];
+                // Exact: a power-of-two scale of an f32 value.
+                if x.is_finite() { ((x * scale).floor() as i64) << FRACTION } else { 0 }
+            }),
+        }
+    }
+}
+
+/// `floor(a / b)` exactly, for `|a|`, `|b|` below 2^53 (texture
+/// coordinates); a zero `b` gives the extreme of `a`'s sign. One `f64`
+/// division gets within one of the answer, integer products fix it.
+#[inline(always)]
+fn floor_quotient(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return a.signum().saturating_mul(i64::MAX);
+    }
+    let (a, b) = if b < 0 { (-a, -b) } else { (a, b) };
+    let mut q = (a as f64 / b as f64).floor() as i64;
+    if q * b > a {
+        q -= 1;
+    } else if (q + 1) * b <= a {
+        q += 1;
+    }
+    q
+}
+
+/// An attribute over a primitive, in [`FRACTION`]-bit fixed point: at
+/// pixel (`x`, `y`) it is `origin + dx·(x − x0) + dy·(y − y0)` for the
+/// primitive's reference pixel (`x0`, `y0`), computed with wrapping `i64`
+/// arithmetic. The plane is set up once per primitive (with exact `i128`
+/// division); per pixel there are only integer additions, so any renderer
+/// evaluating it gets the same bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Plane {
+    origin: i64,
+    dx: i64,
+    dy: i64,
+}
+
+impl Plane {
+    /// The value `x` pixels right of and `y` pixels below the reference.
+    #[inline(always)]
+    fn at(&self, x: i32, y: i32) -> i64 {
+        self.origin
+            .wrapping_add(self.dx.wrapping_mul(i64::from(x)))
+            .wrapping_add(self.dy.wrapping_mul(i64::from(y)))
+    }
+}
+
+/// `numerator / denominator` rounded down, as `i64` (saturating; only
+/// degenerate slivers come near the limits).
+fn floor_div(numerator: i128, denominator: i128) -> i64 {
+    numerator.div_euclid(denominator).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// The integer part of a fixed-point attribute, clamped to `0..=max`.
+#[inline(always)]
+fn whole(fixed: i64, max: i64) -> i64 {
+    (fixed >> FRACTION).clamp(0, max)
+}
+
 /// A vertex in window coordinates (12.4 fixed point) with its attributes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Vertex {
@@ -119,6 +242,15 @@ impl Vertex {
     /// The colour as packed RGBA (red in the low byte).
     fn rgba(&self) -> u32 {
         pack_colour(|k| self.values[k])
+    }
+
+    /// The attributes in fixed point ([`FIXED`] order): colours, depth and
+    /// fog exactly (they are integers), texture coordinates as `coordinates`
+    /// says.
+    fn fixed(&self, coordinates: Coordinates) -> [i64; FIXED.len()] {
+        let [s, t, q] = coordinates.convert(self);
+        let whole = |k: usize| (self.values[k] as i64) << FRACTION;
+        [whole(0), whole(1), whole(2), whole(3), whole(value::Z), whole(value::F), s, t, q]
     }
 
     /// The same vertex with another vertex's colour (flat shading).
@@ -490,7 +622,7 @@ pub(crate) fn rasterize(renderer: &mut CpuRenderer, draw: &Draw) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct Depth {
     /// Largest storable depth; interpolated Z is clamped to it.
-    max: f64,
+    max: i64,
     /// `TEST.ZTST`.
     method: u64,
     /// Depth writes enabled (`ZBUF.ZMSK` clear).
@@ -689,9 +821,9 @@ impl Ops {
         let depth_buffer = context.depth_buffer();
         let depth = (test & (1 << 16) != 0).then(|| {
             let max = match psm::bits_per_pixel(depth_buffer.psm) {
-                32 => f64::from(u32::MAX),
-                24 => f64::from(0xff_ffffu32),
-                _ => f64::from(0xffffu32),
+                32 => i64::from(u32::MAX),
+                24 => 0xff_ffff,
+                _ => 0xffff,
             };
             Depth { max, method: (test >> 17) & 3, write: !context.depth_masked() }
         });
@@ -782,9 +914,9 @@ impl Ops {
 
     /// An interpolated Z as stored in the depth buffer (0 without one).
     #[inline(always)]
-    fn depth_value(&self, z: f64) -> u32 {
+    fn depth_value(&self, z: i64) -> u32 {
         match self.depth {
-            Some(depth) => z.clamp(0.0, depth.max) as u32,
+            Some(depth) => whole(z, depth.max) as u32,
             None => 0,
         }
     }
@@ -915,22 +1047,27 @@ struct Shading<'a> {
     sampler: Option<&'a Sampler>,
     /// Texture coordinates are `UV` texels rather than `STQ`.
     fst: bool,
+    /// The primitive's filter choice.
+    lod: Lod,
 }
 
 impl Shading<'_> {
-    /// The vertex colour combined with the texture at `S`/`T`/`Q` (or `UV`
-    /// texels with `FST`), if texturing is on.
+    /// The vertex colour combined with the texture at fixed-point `S`, `T`,
+    /// `Q` (or `U`, `V` with `FST`), if texturing is on.
     #[inline(always)]
-    fn shade<K: Fetch>(&self, words: &Words, vertex: u32, s: f64, t: f64, q: f64) -> u32 {
+    fn shade<K: Fetch>(&self, words: &Words, vertex: u32, s: i64, t: i64, q: i64) -> u32 {
         let Some(sampler) = self.sampler else { return vertex };
-        let (u, v) = if self.fst {
-            (s, t)
+        let (u, v, linear) = if self.fst {
+            // 12.4 texels to 8 fraction bits.
+            let shift = FRACTION + 4 - 8;
+            (s >> shift, t >> shift, self.lod.linear(0))
         } else {
+            let (s, t, q) = (s >> FRACTION, t >> FRACTION, q >> FRACTION);
             let (width, height) = sampler.size();
-            let scale = 1.0 / q;
-            (s * scale * width, t * scale * height)
+            let u = floor_quotient(s * width * 256, q);
+            (u, floor_quotient(t * height * 256, q), self.lod.linear(q))
         };
-        Texture { words, clut: self.clut, sampler }.shade::<K>(u, v, q, vertex)
+        Texture { words, clut: self.clut, sampler }.shade::<K>(u, v, linear, vertex)
     }
 }
 
@@ -941,9 +1078,10 @@ struct Span {
     y: i32,
     x: i32,
     count: i32,
-    /// Attributes at the first pixel and their change per pixel.
-    first: [f64; value::COUNT],
-    step: [f64; value::COUNT],
+    /// Attributes ([`FIXED`]) at the first pixel and their change per
+    /// pixel.
+    fixed: [i64; FIXED.len()],
+    fixed_step: [i64; FIXED.len()],
     /// Colour, depth and fog coefficient when they are the same for every
     /// pixel, so they are not interpolated.
     colour: Option<u32>,
@@ -1017,26 +1155,31 @@ fn shaded_span<F: Scanline, D: Scanline, const MODE: u8, K: Fetch>(
     span: &Span,
 ) {
     let lines = ops.lines::<F, D>(span.y);
-    let Span { first, step, .. } = *span;
+    let fixed_step = span.fixed_step;
+    let mut next = span.fixed;
     let fogging = ops.fogcol.is_some();
     // A pixel failing the depth test is dropped whatever its colour, so
     // the test can come before the (costly) shading. The general loop
     // keeps the hardware order.
     let early_depth = MODE & mode::DEPTH_TEST != 0 && MODE & mode::GENERAL == 0;
-    for (k, x) in (span.x..span.x + span.count).enumerate() {
-        let n = k as f64;
-        let at = |k: usize| first[k] + step[k] * n;
-        let z = span.z.unwrap_or_else(|| ops.depth_value(at(value::Z)));
+    for x in span.x..span.x + span.count {
+        let fixed = next;
+        for (value, step) in next.iter_mut().zip(fixed_step) {
+            *value = value.wrapping_add(step);
+        }
+        let z = span.z.unwrap_or_else(|| ops.depth_value(fixed[FIXED_Z]));
         if early_depth && ops.depth_fails(words, &lines, x as u32, z) {
             continue;
         }
         let mut rgba = match span.colour {
             Some(rgba) => rgba,
-            None => pack_colour(at),
+            None => pack_fixed(&fixed),
         };
-        rgba = shading.shade::<K>(words, rgba, at(value::S), at(value::T), at(value::Q));
+        let [s, t, q] = [fixed[FIXED_S], fixed[FIXED_T], fixed[FIXED_Q]];
+        rgba = shading.shade::<K>(words, rgba, s, t, q);
         if fogging {
-            rgba = ops.fogged(rgba, span.fog.unwrap_or_else(|| at(value::F) as u8));
+            let fog = span.fog.unwrap_or_else(|| whole(fixed[FIXED_F], 255) as u8);
+            rgba = ops.fogged(rgba, fog);
         }
         ops.write::<F, D, MODE>(words, &lines, x as u32, rgba, z);
     }
@@ -1054,6 +1197,8 @@ struct Target<'a> {
     texture: Option<Sampler>,
     /// Texture coordinates are `UV` texels rather than `STQ`.
     fst: bool,
+    /// The filter choice for the primitive being drawn.
+    lod: Lod,
     /// Scratch space for the per-column texture taps of a sprite.
     taps: &'a mut Vec<Tap>,
 }
@@ -1074,13 +1219,32 @@ impl<'a> Target<'a> {
             ops: Ops::new(context, settings),
             texture,
             fst: settings.fst,
+            lod: Lod::Fixed(false),
             taps,
         }
     }
 
+    /// How the texture coordinates of `vertices` become integers, and the
+    /// filter choice that goes with it.
+    fn coordinates(&mut self, vertices: &[Vertex]) -> Coordinates {
+        let coordinates = Coordinates::of(self.fst, vertices);
+        if let Some(sampler) = &self.texture {
+            self.lod = match coordinates {
+                Coordinates::Uv => Lod::Fixed(sampler.linear(1.0)),
+                Coordinates::Stq { scale } => sampler.lod(scale),
+            };
+        }
+        coordinates
+    }
+
     /// Shades and writes the pixels of `span`.
     fn draw_span(&mut self, span: &Span) {
-        let shading = Shading { clut: self.clut, sampler: self.texture.as_ref(), fst: self.fst };
+        let shading = Shading {
+            clut: self.clut,
+            sampler: self.texture.as_ref(),
+            fst: self.fst,
+            lod: self.lod,
+        };
         let words = self.memory.words_mut();
         let ops = &self.ops;
         // Each common texture format gets loops of its own (see `Fetch`).
@@ -1092,22 +1256,21 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// Shades and writes one pixel with attributes `values` (points and
+    /// Shades and writes one pixel with attributes `fixed` (points and
     /// lines).
-    fn plot(&mut self, x: i32, y: i32, values: &[f64; value::COUNT]) {
+    fn plot(&mut self, x: i32, y: i32, fixed: [i64; FIXED.len()]) {
         // The scissor's minimum is never negative, so this also rejects
         // pixels left of or above the frame.
         let (x0, x1, y0, y1) = self.scissor;
         if x < x0 || x > x1 || y < y0 || y > y1 {
             return;
         }
-        let step = [0.0; value::COUNT];
         self.draw_span(&Span {
             y,
             x,
             count: 1,
-            first: *values,
-            step,
+            fixed,
+            fixed_step: [0; FIXED.len()],
             colour: None,
             z: None,
             fog: None,
@@ -1115,7 +1278,8 @@ impl<'a> Target<'a> {
     }
 
     fn point(&mut self, v: Vertex) {
-        self.plot(round(v.x), round(v.y), &v.values);
+        let coordinates = self.coordinates(&[v]);
+        self.plot(round(v.x), round(v.y), v.fixed(coordinates));
     }
 
     /// Sprites cover `[x0, x1) × [y0, y1)` in pixel centres with the colour
@@ -1130,13 +1294,10 @@ impl<'a> Target<'a> {
         if columns.is_empty() || rows.is_empty() {
             return;
         }
-        let across = |x: i32| f64::from(x * 16 - a.x) / f64::from(b.x - a.x);
-        let down = |y: i32| f64::from(y * 16 - a.y) / f64::from(b.y - a.y);
-        let lerp = |k: usize, t: f64| a.values[k] + (b.values[k] - a.values[k]) * t;
         let ops = self.ops;
         let vertex = b.rgba();
         let fog = b.values[value::F] as u8;
-        let z = ops.depth_value(b.values[value::Z]);
+        let z = ops.depth_value(b.fixed(Coordinates::Uv)[FIXED_Z]);
 
         let Some(sampler) = self.texture else {
             let rgba = ops.fogged(vertex, fog);
@@ -1146,28 +1307,34 @@ impl<'a> Target<'a> {
             }
             return;
         };
+        // A sprite has no perspective: only the second vertex's Q is valid
+        // and it divides the coordinates of both corners (PCSX2's
+        // `ConvertVertexBuffer`: "q(n) isn't valid, you need to take
+        // q(n+1)").
+        let mut a = a;
+        a.values[value::Q] = b.values[value::Q];
+        let coordinates = self.coordinates(&[a, b]);
+        let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
+        // S (or U) changes along a line and T (or V) from line to line.
+        let s = ramp(from[FIXED_S], to[FIXED_S], a.x, b.x, columns.start);
+        let t = ramp(from[FIXED_T], to[FIXED_T], a.y, b.y, rows.start);
         if !self.fst {
-            // S changes along a line and T from line to line. A sprite has
-            // no perspective: only the second vertex's Q is valid and it
-            // divides the coordinates of both corners (PCSX2's
-            // `ConvertVertexBuffer`: "q(n) isn't valid, you need to take
-            // q(n+1)"), so Q is constant (`first` starts as `b`'s values).
+            let mut fixed_step = [0; FIXED.len()];
+            fixed_step[FIXED_S] = s.dx;
             let mut span = Span {
                 y: 0,
                 x: columns.start,
                 count: columns.len() as i32,
-                first: b.values,
-                step: [0.0; value::COUNT],
+                fixed: to,
+                fixed_step,
                 colour: Some(vertex),
                 z: Some(z),
                 fog: Some(fog),
             };
-            span.first[value::S] = lerp(value::S, across(columns.start));
-            span.step[value::S] =
-                (b.values[value::S] - a.values[value::S]) * 16.0 / f64::from(b.x - a.x);
-            for y in rows {
+            span.fixed[FIXED_S] = s.origin;
+            for y in rows.clone() {
                 span.y = y;
-                span.first[value::T] = lerp(value::T, down(y));
+                span.fixed[FIXED_T] = t.at(y - rows.start, 0);
                 self.draw_span(&span);
             }
             return;
@@ -1175,39 +1342,49 @@ impl<'a> Target<'a> {
         // Texel coordinates (`UV`): U depends on the column only and V on
         // the line only, so each is resolved to texels once.
         let linear = sampler.linear(1.0);
+        let shift = FRACTION + 4 - 8;
         let clut = self.clut;
         let words = self.memory.words_mut();
         let texture = Texture { words, clut, sampler: &sampler };
         self.taps.clear();
-        let taps_of = |x: i32| texture.tap(0, lerp(value::S, across(x)), linear);
+        let taps_of = |x: i32| texture.tap(0, s.at(x - columns.start, 0) >> shift, linear);
         self.taps.extend(columns.clone().map(taps_of));
-        for y in rows {
-            let v =
-                Texture { words, clut, sampler: &sampler }.tap(1, lerp(value::T, down(y)), linear);
+        for y in rows.clone() {
+            let v = t.at(y - rows.start, 0) >> shift;
+            let v = Texture { words, clut, sampler: &sampler }.tap(1, v, linear);
             let line =
                 SpriteLine { y, x: columns.start, taps: self.taps, v, linear, vertex, fog, z };
             dispatch!(ops, sprite_span(&ops, clut, &sampler, words, &line));
         }
     }
 
-    /// DDA line with every attribute interpolated.
+    /// DDA line with every attribute interpolated by exact integer
+    /// division (rounded down).
     fn line(&mut self, a: Vertex, b: Vertex) {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let steps = (dx.abs().max(dy.abs()) + 15) / 16;
+        let coordinates = self.coordinates(&[a, b]);
+        let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
         for step in 0..steps.max(1) {
-            let t = if steps == 0 { 0.0 } else { f64::from(step) / f64::from(steps) };
-            let x = f64::from(a.x) + f64::from(dx) * t;
-            let y = f64::from(a.y) + f64::from(dy) * t;
-            let values = std::array::from_fn(|k| a.values[k] + (b.values[k] - a.values[k]) * t);
-            self.plot(round(x as i32), round(y as i32), &values);
+            let lerp = |from: i64, change: i64| {
+                if steps == 0 {
+                    from
+                } else {
+                    from + floor_div(i128::from(change) * i128::from(step), i128::from(steps))
+                }
+            };
+            let x = lerp(i64::from(a.x), i64::from(dx)) as i32;
+            let y = lerp(i64::from(a.y), i64::from(dy)) as i32;
+            let fixed = std::array::from_fn(|k| lerp(from[k], to[k] - from[k]));
+            self.plot(round(x), round(y), fixed);
         }
     }
 
     /// Edge-function rasterizer sampling pixel centres (top-left rule).
     ///
-    /// Attributes are affine in window space, so each line evaluates them
-    /// barycentrically at its first covered pixel and steps from there by
-    /// the constant per-pixel gradient.
+    /// Attributes are affine in window space: each is a [`Plane`] set up
+    /// once, evaluated at a line's first covered pixel and stepped by its
+    /// constant per-pixel change.
     fn triangle(&mut self, a: Vertex, b: Vertex, c: Vertex) {
         let area = edge(a, b, c.x, c.y);
         if area == 0 {
@@ -1224,24 +1401,19 @@ impl<'a> Target<'a> {
             return;
         }
         let edges = [Edge::new(b, c), Edge::new(c, a), Edge::new(a, b)];
-        let area = area as f64;
-        // Attributes as offsets from `a`, which keeps flat values exact,
-        // and their change per pixel to the right.
-        let base = a.values;
-        let to_b: [f64; value::COUNT] = std::array::from_fn(|k| b.values[k] - base[k]);
-        let to_c: [f64; value::COUNT] = std::array::from_fn(|k| c.values[k] - base[k]);
-        let (step_b, step_c) = (edges[1].step_x as f64 / area, edges[2].step_x as f64 / area);
+        let coordinates = self.coordinates(&[a, b, c]);
+        let planes = planes(a, b, c, area, left, top, coordinates);
         // Attributes equal at all three vertices need no interpolation.
-        let constant = |k: usize| to_b[k] == 0.0 && to_c[k] == 0.0;
+        let constant = |k: usize| a.values[k] == b.values[k] && a.values[k] == c.values[k];
         let mut span = Span {
             y: 0,
             x: 0,
             count: 0,
-            first: base,
-            step: std::array::from_fn(|k| to_b[k] * step_b + to_c[k] * step_c),
+            fixed: [0; FIXED.len()],
+            fixed_step: planes.map(|plane| plane.dx),
             colour: (0..=value::A).all(constant).then(|| a.rgba()),
-            z: constant(value::Z).then(|| self.ops.depth_value(base[value::Z])),
-            fog: constant(value::F).then(|| base[value::F] as u8),
+            z: constant(value::Z).then(|| self.ops.depth_value(planes[FIXED_Z].origin)),
+            fog: constant(value::F).then(|| a.values[value::F] as u8),
         };
 
         let covered =
@@ -1267,7 +1439,6 @@ impl<'a> Target<'a> {
             if x > right {
                 continue;
             }
-            let (l1, l2) = (w[1] as f64 / area, w[2] as f64 / area);
             span.x = x;
             while x <= right && covered(&w) {
                 advance(&mut w);
@@ -1275,7 +1446,7 @@ impl<'a> Target<'a> {
             }
             span.y = y;
             span.count = x - span.x;
-            span.first = std::array::from_fn(|k| base[k] + to_b[k] * l1 + to_c[k] * l2);
+            span.fixed = planes.map(|plane| plane.at(span.x - left, y - top));
             self.draw_span(&span);
         }
     }
@@ -1314,6 +1485,61 @@ fn to_16(colour: u32) -> u32 {
         | ((colour >> 6) & 0x3e0)
         | ((colour >> 9) & 0x7c00)
         | ((colour >> 16) & 0x8000)
+}
+
+/// The [`FIXED`] attributes of triangle (`a`, `b`, `c`) as planes whose
+/// reference pixel is (`left`, `top`); `area` is `edge(a, b, c)`, positive.
+///
+/// An attribute at point `p` is `a + (Δb·edge(c, a, p) + Δc·edge(a, b, p))
+/// / area` (barycentric, Δ from `a`). Its change per pixel and its value at
+/// the reference pixel are that, in fixed point, rounded down.
+fn planes(
+    a: Vertex,
+    b: Vertex,
+    c: Vertex,
+    area: i64,
+    left: i32,
+    top: i32,
+    coordinates: Coordinates,
+) -> [Plane; FIXED.len()] {
+    let wide = |value: i32| i128::from(value);
+    let area = i128::from(area);
+    let (from, to_b, to_c) = (a.fixed(coordinates), b.fixed(coordinates), c.fixed(coordinates));
+    let (weight_b, weight_c) = (edge(c, a, left * 16, top * 16), edge(a, b, left * 16, top * 16));
+    std::array::from_fn(|k| {
+        let (db, dc) = (i128::from(to_b[k] - from[k]), i128::from(to_c[k] - from[k]));
+        if db == 0 && dc == 0 {
+            return Plane { origin: from[k], dx: 0, dy: 0 };
+        }
+        // One pixel is 16 units of 12.4.
+        let dx = 16 * (db * wide(c.y - a.y) + dc * wide(a.y - b.y));
+        let dy = 16 * (db * wide(a.x - c.x) + dc * wide(b.x - a.x));
+        let offset = db * i128::from(weight_b) + dc * i128::from(weight_c);
+        Plane {
+            origin: from[k].wrapping_add(floor_div(offset, area)),
+            dx: floor_div(dx, area),
+            dy: floor_div(dy, area),
+        }
+    })
+}
+
+/// An attribute going from `from` at 12.4 position `a` to `to` at `b` along
+/// one axis, as a plane whose `dx` is the change per pixel and whose
+/// reference is pixel `start` (sprites).
+fn ramp(from: i64, to: i64, a: i32, b: i32, start: i32) -> Plane {
+    let (change, length) = (i128::from(to - from), i128::from(b - a));
+    Plane {
+        origin: from.wrapping_add(floor_div(change * i128::from(start * 16 - a), length)),
+        dx: floor_div(change * 16, length),
+        dy: 0,
+    }
+}
+
+/// Packs fixed-point R, G, B, A ([`FIXED`] order) into an RGBA word.
+#[inline(always)]
+fn pack_fixed(fixed: &[i64; FIXED.len()]) -> u32 {
+    let byte = |k: usize| whole(fixed[k], 255) as u32;
+    byte(0) | (byte(1) << 8) | (byte(2) << 16) | (byte(3) << 24)
 }
 
 /// Twice the signed area of (a, b, p), in 12.4 units squared.
@@ -1825,12 +2051,84 @@ mod tests {
     }
 
     /// Pins the rasterizer's exact output, so speedups can be checked to
-    /// leave every pixel unchanged.
+    /// leave every pixel unchanged. (Changed on purpose when the attributes
+    /// moved to fixed point.)
     #[test]
     fn rasterizer_output_is_unchanged() {
         let memory = scene();
         let written = memory.words().iter().filter(|&&word| word != 0).count();
         assert!(written > 200_000, "the scene covers most of the frame ({written} words)");
-        assert_eq!(checksum(&memory), 7_600_288_849_354_633_043);
+        assert_eq!(checksum(&memory), 10_565_294_202_399_129_240);
+    }
+
+    fn vertex(x: i32, y: i32, red: f64, z: f64) -> Vertex {
+        let mut values = [0.0; value::COUNT];
+        values[0] = red;
+        values[value::Z] = z;
+        Vertex { x: x * 16, y: y * 16, values }
+    }
+
+    #[test]
+    fn floor_quotients_are_exact() {
+        for (a, b, q) in [(7, 2, 3), (-7, 2, -4), (7, -2, -4), (-7, -2, 3), (6, 3, 2), (-6, 3, -2)]
+        {
+            assert_eq!(floor_quotient(a, b), q, "{a} / {b}");
+        }
+        // Just below an integer, where a rounded f64 quotient would not be.
+        let big = (1 << 52) - 1;
+        assert_eq!(floor_quotient(big * 3 - 1, big), 2);
+        assert_eq!(floor_quotient(big * 3, big), 3);
+        assert_eq!(
+            [floor_quotient(5, 0), floor_quotient(-5, 0), floor_quotient(0, 0)],
+            [i64::MAX, -i64::MAX, 0]
+        );
+    }
+
+    #[test]
+    fn texture_coordinates_scale_into_integers_keeping_ratios() {
+        let mut v = vertex(0, 0, 0.0, 0.0);
+        v.values[value::S] = 0.75;
+        v.values[value::T] = -1000.0;
+        v.values[value::Q] = 1.5;
+        let coordinates = Coordinates::of(false, &[v]);
+        let [s, t, q] = coordinates.convert(&v).map(|x| x >> FRACTION);
+        // The largest magnitude lands in [2^29, 2^30).
+        assert!((1 << 29..1 << 30).contains(&-t), "{t}");
+        // Powers-of-two scaling keeps S/Q exact: 0.75 / 1.5 of 256 texels.
+        assert_eq!(floor_quotient(s * 256 * 256, q), 128 * 256);
+        assert_eq!(
+            Coordinates::of(false, &[vertex(0, 0, 0.0, 0.0)]),
+            Coordinates::Stq { scale: 1.0 }
+        );
+        // UV texels are 12.4 fixed point already.
+        v.values[value::S] = 3.5;
+        assert_eq!(Coordinates::Uv.convert(&v)[0], 56 << FRACTION);
+    }
+
+    #[test]
+    fn planes_are_exact_where_the_arithmetic_says() {
+        // Red 0 → 255 across 32 pixels, Z 0 → 2^32 − 1 down 32 lines.
+        let (a, b, c) = (
+            vertex(0, 0, 0.0, 0.0),
+            vertex(32, 0, 255.0, 0.0),
+            vertex(0, 32, 0.0, 4_294_967_295.0),
+        );
+        let area = edge(a, b, c.x, c.y);
+        let planes_at = |left, top| planes(a, b, c, area, left, top, Coordinates::Uv);
+        let (red, z) = (planes_at(0, 0)[0], planes_at(0, 0)[FIXED_Z]);
+        assert_eq!(red.dx, (255 << FRACTION) / 32, "red per pixel, exact here");
+        assert_eq!(red.dy, 0);
+        assert_eq!(whole(red.at(0, 5), 255), 0);
+        assert_eq!(whole(red.at(16, 5), 255), 127, "127.5 rounds down");
+        assert_eq!(whole(red.at(32, 0), 255), 255);
+        assert_eq!(z.dx, 0);
+        assert_eq!(whole(z.at(3, 32), i64::from(u32::MAX)), i64::from(u32::MAX), "far corner");
+        assert_eq!(whole(z.at(3, 16), i64::from(u32::MAX)), 0x7fff_ffff, "halfway rounds down");
+        // A reference pixel elsewhere describes the same plane.
+        let moved = planes_at(10, 7)[0];
+        assert_eq!(moved.at(6, -2), red.at(16, 5));
+        // Outside the range clamps.
+        assert_eq!(whole(red.at(-4, 0), 255), 0);
+        assert_eq!(whole(red.at(40, 0), 255), 255);
     }
 }

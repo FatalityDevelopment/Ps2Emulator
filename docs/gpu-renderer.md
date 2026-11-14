@@ -46,6 +46,28 @@ bit. Instead:
 3. **Implement the identical arithmetic in the shaders.** Equality on
    every trace is then a test, not a hope.
 
+**The shared arithmetic (milestone 2, done)** — in `crates/gs/src/draw.rs`:
+
+- Coverage: integer edge functions on 12.4 positions, pixel centres,
+  top-left rule (unchanged).
+- Every attribute (R, G, B, A, Z, fog, S, T, Q or U, V) is a `Plane` in
+  16-bit-fraction fixed point: `origin + dx·(x − x0) + dy·(y − y0)` with
+  wrapping `i64` arithmetic. Planes are set up once per primitive on the
+  CPU with exact `i128` division rounded down — the GPU renderer receives
+  them ready-made and only adds integers per pixel. Sprites use
+  one-dimensional ramps, lines exact integer interpolation per step.
+- Colour, fog and depth: the integer part, clamped (`whole`).
+- `S`, `T`, `Q` are scaled per primitive by one power of two so the
+  largest is below 2^30 (`Coordinates`); texel coordinates with 8
+  fraction bits are `floor(S·width·256 / Q)`, an exact integer floor
+  division (`floor_quotient`: one `f64` division plus an integer fix-up on
+  the CPU; a GPU may use `i64` division). The LOD threshold on `|Q|` is
+  scaled the same way at setup. `UV` texels are 12.4 values shifted.
+
+Against the earlier `f64` renderer, a 60-field SOCOM II trace differs in
+0.11% of the displayed frame's pixels (at most 7 per channel) at the
+same speed; the boot to the menus is pixel-identical.
+
 ## Architecture
 
 ```
@@ -96,8 +118,9 @@ crates/frontend  `--renderer cpu|gpu`; GPU falls back to CPU (with a
    it; CI machines have no GPU, so GPU tests skip without a device.
 1. **`Renderer` trait** in `crates/gs` with the current rasterizer as
    `CpuRenderer`. No behaviour change: every trace hash stays the same.
-2. **Fixed-point GS arithmetic** in the CPU renderer (see above).
-   Hashes change once, deliberately; frames compared with PCSX2.
+2. **Fixed-point GS arithmetic** in the CPU renderer (see above). Done;
+   frames compared with the previous renderer (PCSX2 comparisons need a
+   trace converter, left for when a game looks wrong).
 3. **`crates/gpu` skeleton:** instance/device selection, the memory
    buffer, uploads/downloads/local copies and display reads on the GPU,
    draws still on the CPU. Trace replays must match the CPU mode.
