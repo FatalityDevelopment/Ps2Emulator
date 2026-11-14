@@ -7,6 +7,12 @@
 //! - [`Vulkan::submit`] records the commands, submits them and waits for
 //!   them to finish before returning: the GPU never runs while Rust code
 //!   can touch a buffer, so host access to mapped memory never races it.
+//! - [`Vulkan::submit_async`] returns without waiting, but only for steps
+//!   whose buffers are device-local, which Rust code cannot touch at all;
+//!   every later submission (and [`Vulkan::wait`]) first waits for it, and
+//!   buffers and pipelines wait for the device to be idle before they are
+//!   destroyed. So the host-visible buffers are still never used by the
+//!   GPU while Rust can reach them.
 //! - Copies and dispatches are checked against the buffers' sizes and the
 //!   pipelines' layouts before they are recorded, and the device runs with
 //!   `robustBufferAccess`, so a shader indexing out of bounds reads zero or
@@ -82,6 +88,11 @@ impl Buffer {
         self.size
     }
 
+    /// Whether the buffer is host-visible (the host can touch it).
+    fn is_host(&self) -> bool {
+        self.mapped.is_some()
+    }
+
     /// Copies `bytes` to `offset` of a host buffer.
     ///
     /// # Panics
@@ -117,9 +128,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         let device = &self.shared.device;
-        // SAFETY: the buffer is not in use (submissions are waited for) and
-        // was created by this device.
+        // SAFETY: the device is idled first, so no submission uses the
+        // buffer; it was created by this device.
         unsafe {
+            let _ = device.device_wait_idle();
             if self.mapped.is_some() {
                 device.unmap_memory(self.memory);
             }
@@ -144,8 +156,10 @@ pub(crate) struct Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         let device = &self.shared.device;
-        // SAFETY: not in use (submissions are waited for); created here.
+        // SAFETY: the device is idled first, so no submission uses the
+        // pipeline; created here.
         unsafe {
+            let _ = device.device_wait_idle();
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -178,6 +192,8 @@ pub(crate) struct Vulkan {
     commands: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
     fence: vk::Fence,
+    /// A submission is running (see [`Vulkan::submit_async`]).
+    in_flight: bool,
     /// Largest workgroup count of a dispatch.
     max_groups: u32,
 }
@@ -310,7 +326,18 @@ impl Vulkan {
         // SAFETY: a pool of this device.
         let commands =
             unsafe { device.allocate_command_buffers(&allocate) }.expect("a command buffer")[0];
-        Self { shared, name, queue, memory_types, pool, commands, descriptors, fence, max_groups }
+        Self {
+            shared,
+            name,
+            queue,
+            memory_types,
+            pool,
+            commands,
+            descriptors,
+            fence,
+            in_flight: false,
+            max_groups,
+        }
     }
 
     /// Largest workgroup count of a dispatch.
@@ -452,6 +479,52 @@ impl Vulkan {
     /// If a step does not fit its buffers or pipeline, or there are more
     /// dispatches than a submission allows.
     pub(crate) fn submit(&mut self, steps: &[Step]) -> Result<(), Error> {
+        self.wait()?;
+        self.start(steps)?;
+        self.wait()
+    }
+
+    /// Starts `steps` and returns without waiting for them; the next
+    /// submission or [`Vulkan::wait`] does.
+    ///
+    /// # Panics
+    ///
+    /// As [`Vulkan::submit`], and if a step uses a host-visible buffer
+    /// (which the host could touch while the GPU runs).
+    pub(crate) fn submit_async(&mut self, steps: &[Step]) -> Result<(), Error> {
+        for step in steps {
+            let host = match *step {
+                Step::Copy { from, to, .. } => from.is_host() || to.is_host(),
+                Step::Dispatch { buffers, .. } => buffers.iter().any(|b| b.is_host()),
+            };
+            assert!(!host, "asynchronous steps use device-local buffers only");
+        }
+        self.wait()?;
+        self.start(steps)
+    }
+
+    /// Waits for the asynchronous submission, if one is running.
+    pub(crate) fn wait(&mut self) -> Result<(), Error> {
+        if !self.in_flight {
+            return Ok(());
+        }
+        self.in_flight = false;
+        let device = &self.shared.device;
+        // SAFETY: the fence and command buffer belong to the submission
+        // `start` made, which is the only one running.
+        unsafe {
+            let waited = device.wait_for_fences(&[self.fence], true, u64::MAX);
+            device.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
+            waited.map_err(failed("vkWaitForFences"))?;
+            device
+                .reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty())
+                .map_err(failed("vkResetCommandBuffer"))?;
+        }
+        Ok(())
+    }
+
+    /// Records and submits `steps` (idle: nothing is in flight).
+    fn start(&mut self, steps: &[Step]) -> Result<(), Error> {
         let device = &self.shared.device;
         let dispatches = steps.iter().filter(|s| matches!(s, Step::Dispatch { .. })).count();
         assert!(dispatches as u32 <= SETS_PER_SUBMIT, "{dispatches} dispatches in one submission");
@@ -583,12 +656,7 @@ impl Vulkan {
             device
                 .queue_submit(self.queue, &[submit], self.fence)
                 .map_err(failed("vkQueueSubmit"))?;
-            let waited = device.wait_for_fences(&[self.fence], true, u64::MAX);
-            device.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
-            waited.map_err(failed("vkWaitForFences"))?;
-            device
-                .reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty())
-                .map_err(failed("vkResetCommandBuffer"))?;
+            self.in_flight = true;
         }
         Ok(())
     }
