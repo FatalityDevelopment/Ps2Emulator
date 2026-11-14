@@ -14,7 +14,7 @@ use crate::pixel::{self, AlphaFail};
 use crate::renderer::{CpuRenderer, Renderer};
 use crate::texture::{
     AnyFormat, Clut, Fetch, Format, Indexed8, Lod, Rgba16, Rgba32, Sampler, Tap, Tex0, Texture,
-    TextureState,
+    TextureSetup, TextureState,
 };
 
 /// General-purpose register addresses (A+D / REGLIST).
@@ -730,7 +730,7 @@ pub struct PixelOps {
     pub colclamp: bool,
 }
 
-/// An untextured triangle or sprite set up so that every pixel can be
+/// A triangle or sprite set up so that every pixel can be
 /// evaluated on its own: coverage from [`Primitive::edges`] (or the bounds
 /// alone for a sprite), attributes from planes — the same integer
 /// arithmetic as the CPU rasterizer, so any renderer following it writes
@@ -743,8 +743,14 @@ pub struct Primitive {
     /// The three edges of a triangle; `None` for a sprite, which covers its
     /// whole bounds.
     pub edges: Option<[EdgeSetup; 3]>,
-    /// R, G, B, A, Z and fog coefficient.
-    pub planes: [PlaneSetup; 6],
+    /// R, G, B, A, Z, fog coefficient, then S, T and Q (or U and V, in
+    /// 12.4 texels shifted to 16 fraction bits, with `Q` unused).
+    pub planes: [PlaneSetup; 9],
+    /// The texture, if the primitive is textured.
+    pub texture: Option<TextureSetup>,
+    /// For an indexed texture, the `TEX0` and `TEXA` its palette is
+    /// expanded for (see `CpuRenderer::palette`).
+    pub palette: Option<(Tex0, u64)>,
     /// What happens to each pixel.
     pub ops: PixelOps,
 }
@@ -754,8 +760,8 @@ pub struct Primitive {
 pub enum Setup {
     /// It draws no pixels.
     Nothing,
-    /// It needs something not set up for per-pixel evaluation yet
-    /// (textures, points, lines) or not emulated at all (the frame format).
+    /// It needs something not set up for per-pixel evaluation yet (points
+    /// and lines) or not emulated at all (the frame format).
     Unsupported,
     /// Pixels to evaluate.
     Primitive(Box<Primitive>),
@@ -769,7 +775,6 @@ impl Draw {
     pub fn setup(&self) -> Setup {
         let Draw { kind, vertices, count, context, attributes, .. } = *self;
         if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S)
-            || attributes & attr::TME != 0
             || !matches!(
                 kind,
                 prim::SPRITE | prim::TRIANGLE | prim::TRIANGLE_STRIP | prim::TRIANGLE_FAN
@@ -787,6 +792,26 @@ impl Draw {
         };
         let ops = Ops::new(context, settings);
         let (sx0, sx1, sy0, sy1) = context.scissor();
+        let sampler = (attributes & attr::TME != 0).then(|| {
+            Sampler::new(TextureState {
+                tex0: Tex0(context.tex0),
+                tex1: context.tex1,
+                clamp: context.clamp,
+                texa: self.texa,
+            })
+        });
+        let tex0 = Tex0(context.tex0);
+        let palette = (sampler.is_some() && tex0.indexed()).then_some((tex0, self.texa));
+        // The texture setup for vertices whose coordinates scale together.
+        let texture = |coordinates: Coordinates| {
+            sampler.map(|sampler| {
+                let lod = match coordinates {
+                    Coordinates::Uv => Lod::Fixed(sampler.linear(1.0)),
+                    Coordinates::Stq { scale } => sampler.lod(scale),
+                };
+                sampler.setup(settings.fst, lod)
+            })
+        };
         let pixel_ops = PixelOps {
             frame: ops.frame,
             depth_buffer: ops.depth_buffer,
@@ -818,13 +843,25 @@ impl Draw {
             if left > right || top > bottom {
                 return Setup::Nothing;
             }
-            // The second vertex's colour, depth and fog, everywhere.
-            let fixed = b.fixed(Coordinates::Uv);
-            let planes = std::array::from_fn(|k| PlaneSetup { origin: fixed[k], dx: 0, dy: 0 });
+            // The second vertex's colour, depth and fog, everywhere. Only its
+            // Q is valid and it divides both corners' coordinates.
+            let mut a = a;
+            a.values[value::Q] = b.values[value::Q];
+            let coordinates = Coordinates::of(settings.fst, &[a, b]);
+            let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
+            let mut planes: [PlaneSetup; 9] =
+                std::array::from_fn(|k| PlaneSetup { origin: to[k], dx: 0, dy: 0 });
+            // S (or U) changes along a line and T (or V) from line to line.
+            let s = ramp(from[FIXED_S], to[FIXED_S], a.x, b.x, left);
+            let t = ramp(from[FIXED_T], to[FIXED_T], a.y, b.y, top);
+            planes[FIXED_S] = PlaneSetup { origin: s.origin, dx: s.dx, dy: 0 };
+            planes[FIXED_T] = PlaneSetup { origin: t.origin, dx: 0, dy: t.dx };
             return Setup::Primitive(Box::new(Primitive {
                 bounds: [left, top, right, bottom],
                 edges: None,
                 planes,
+                texture: texture(coordinates),
+                palette,
                 ops: pixel_ops,
             }));
         }
@@ -853,11 +890,14 @@ impl Draw {
             step_y: e.step_y,
             top_left: e.top_left,
         });
-        let all = planes(a, b, c, area, left, top, Coordinates::Uv);
+        let coordinates = Coordinates::of(settings.fst, &[a, b, c]);
+        let all = planes(a, b, c, area, left, top, coordinates);
         Setup::Primitive(Box::new(Primitive {
             bounds: [left, top, right, bottom],
             edges: Some(edges),
-            planes: std::array::from_fn(|k| all[k].into()),
+            planes: all.map(Into::into),
+            texture: texture(coordinates),
+            palette,
             ops: pixel_ops,
         }))
     }

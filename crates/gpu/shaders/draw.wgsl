@@ -1,4 +1,4 @@
-// Draws untextured triangles and sprites into GS local memory with the
+// Draws triangles and sprites into GS local memory with the
 // arithmetic of the CPU rasterizer (`ps2_gs::draw`): coverage from integer
 // edge values, attributes from 16-bit fixed-point planes in wrapping i64,
 // then the pixel pipeline in hardware order (`write_general`).
@@ -23,14 +23,21 @@
 //   31,32  ALPHA low and high words, 33 FOGCOL
 //   34..55 three edges: start, step_x, step_y (i64 as low/high words),
 //          top_left
-//   55..91 six planes: R, G, B, A, Z, fog: origin, dx, dy (i64 each)
+//   55..109 nine planes: R, G, B, A, Z, fog, S, T, Q: origin, dx, dy (i64
+//          each)
+//   109..119 texture buffer (as the frame buffer), 119 source | tfx << 8,
+//   120,121 TEXA low and high, 122 width, 123 height, 124..130 wrap mode,
+//   min and max for U then V, 130,131 the LOD threshold (i64), 132 the
+//   palette's number in `palettes`
 
 struct Params {
-    // The first pixel of the first tile, tiles per row, primitives.
+    // The first pixel of the first tile, the tiles in a row and a column
+    // of the batch, and the first row of tiles this dispatch covers.
     x: u32,
     y: u32,
     tiles_x: u32,
-    count: u32,
+    tiles_y: u32,
+    row: u32,
 }
 
 var<immediate> params: Params;
@@ -38,8 +45,13 @@ var<immediate> params: Params;
 @group(0) @binding(0) var<storage, read_write> memory: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> tables: array<u32>;
 @group(0) @binding(2) var<storage, read> prims: array<u32>;
+@group(0) @binding(3) var<storage, read> palettes: array<u32>;
+// For each tile of the batch (row-major) where its primitives start in
+// the lists that follow the offsets, then the lists: primitive numbers in
+// drawing order.
+@group(0) @binding(4) var<storage, read> bins: array<u32>;
 
-const STRIDE: u32 = 96u;
+const STRIDE: u32 = 136u;
 const WORDS_IN_MEMORY: u32 = 1048576u;
 
 const FLAG_ALPHA_TEST: u32 = 1u;
@@ -52,6 +64,12 @@ const FLAG_FOG: u32 = 64u;
 const FLAG_BLEND: u32 = 128u;
 const FLAG_PABE: u32 = 256u;
 const FLAG_COLCLAMP: u32 = 512u;
+const FLAG_TEXTURE: u32 = 1024u;
+const FLAG_FST: u32 = 2048u;
+const FLAG_TCC: u32 = 4096u;
+const FLAG_BY_Q: u32 = 8192u;
+const FLAG_MAGNIFY: u32 = 16384u;
+const FLAG_MINIFY: u32 = 32768u;
 
 fn signed(word: u32) -> i32 {
     return bitcast<i32>(word);
@@ -206,6 +224,202 @@ fn to_16(colour: u32) -> u32 {
         | ((colour >> 9u) & 0x7c00u) | ((colour >> 16u) & 0x8000u);
 }
 
+
+// ---- Texturing (ps2_gs::texture) ----
+
+// floor(a / b) exactly; a zero b gives a huge value of a's sign.
+fn floor_div(a: i64, b: i64) -> i64 {
+    if (b == i64(0)) {
+        if (a > i64(0)) {
+            return i64(1) << 40u;
+        }
+        if (a < i64(0)) {
+            return -(i64(1) << 40u);
+        }
+        return i64(0);
+    }
+    var q = a / b;
+    if ((a % b) != i64(0) && ((a < i64(0)) != (b < i64(0)))) {
+        q = q - i64(1);
+    }
+    return q;
+}
+
+// `value` clamped to the i32 range.
+fn saturate(value: i64) -> i32 {
+    if (value > i64(2147483647)) {
+        return 2147483647;
+    }
+    if (value < -i64(2147483647) - i64(1)) {
+        return -2147483647 - 1;
+    }
+    let low = u32(value & i64(65535)) | (u32((value >> 16u) & i64(65535)) << 16u);
+    return bitcast<i32>(low);
+}
+
+fn wrap_texel(coord: i32, size: i32, mode: u32, low: i32, high: i32) -> u32 {
+    var texel: i32;
+    switch (mode) {
+        case 0u: { texel = coord & (size - 1); }
+        case 1u: { texel = clamp(coord, 0, size - 1); }
+        case 2u: { texel = clamp(coord, low, max(high, low)); }
+        default: { texel = (coord & low) | high; }
+    }
+    return bitcast<u32>(texel);
+}
+
+struct Tap {
+    first: u32,
+    second: u32,
+    weight: u32,
+}
+
+// Resolves `coord` (texels with 8 fraction bits) on `axis` (0 = U, 1 = V).
+fn tap(p: u32, axis: u32, coord: i64, linear: bool) -> Tap {
+    let w = p + 124u + axis * 3u;
+    let size = i32(prims[p + 122u + axis]);
+    let mode = prims[w];
+    let low = signed(prims[w + 1u]);
+    let high = signed(prims[w + 2u]);
+    if (linear) {
+        // Texel centres sit at half coordinates.
+        let fixed = saturate(coord - i64(128));
+        let texel = fixed >> 8u;
+        return Tap(
+            wrap_texel(texel, size, mode, low, high),
+            wrap_texel(texel + 1, size, mode, low, high),
+            u32(fixed & 255),
+        );
+    }
+    let texel = wrap_texel(saturate(coord >> 8u), size, mode, low, high);
+    return Tap(texel, texel, 0u);
+}
+
+fn expand_texel(raw: u32, source: u32, texa_low: u32, texa_high: u32) -> u32 {
+    let ta0 = texa_low & 255u;
+    let ta1 = texa_high & 255u;
+    let aem = (texa_low & 32768u) != 0u;
+    if (source == 2u) {
+        var alpha = ta0;
+        if ((raw & 0x8000u) != 0u) {
+            alpha = ta1;
+        } else if (aem && (raw & 0x7fffu) == 0u) {
+            alpha = 0u;
+        }
+        return ((raw & 0x1fu) << 3u) | ((raw & 0x3e0u) << 6u) | ((raw & 0x7c00u) << 9u)
+            | (alpha << 24u);
+    }
+    var alpha = ta0;
+    if (aem && (raw & 0x00ffffffu) == 0u) {
+        alpha = 0u;
+    }
+    return (raw & 0x00ffffffu) | (alpha << 24u);
+}
+
+fn fetch_texel(p: u32, u: u32, v: u32) -> u32 {
+    let raw = read_pixel(p + 109u, vec2<u32>(u, v));
+    let source = prims[p + 119u] & 255u;
+    switch (source) {
+        case 0u: { return raw; }
+        case 1u: { return palettes[prims[p + 132u] * 256u + (raw & 255u)]; }
+        default: { return expand_texel(raw, source, prims[p + 120u], prims[p + 121u]); }
+    }
+}
+
+fn mix_colours(a: u32, b: u32, weight: u32) -> u32 {
+    let pair = 0x00ff00ffu;
+    let keep = 256u - weight;
+    let red_blue = (((a & pair) * keep + (b & pair) * weight) >> 8u) & pair;
+    let green_alpha = ((((a >> 8u) & pair) * keep + ((b >> 8u) & pair) * weight)) & ~pair;
+    return red_blue | green_alpha;
+}
+
+fn modulate(texel: u32, vertex: u32, shift: u32) -> u32 {
+    return min((((texel >> shift) & 255u) * ((vertex >> shift) & 255u)) >> 7u, 255u);
+}
+
+fn highlight(texel: u32, vertex: u32) -> u32 {
+    let vertex_alpha = vertex >> 24u;
+    return (min(modulate(texel, vertex, 0u) + vertex_alpha, 255u))
+        | (min(modulate(texel, vertex, 8u) + vertex_alpha, 255u) << 8u)
+        | (min(modulate(texel, vertex, 16u) + vertex_alpha, 255u) << 16u);
+}
+
+// The texture function: texel and vertex colour combined (`TFX`, `TCC`).
+fn apply_texture(texel: u32, vertex: u32, tfx: u32, tcc: bool) -> u32 {
+    let vertex_alpha = vertex >> 24u;
+    var rgb: u32;
+    var alpha: u32;
+    switch (tfx) {
+        case 0u: {
+            rgb = modulate(texel, vertex, 0u) | (modulate(texel, vertex, 8u) << 8u)
+                | (modulate(texel, vertex, 16u) << 16u);
+            alpha = modulate(texel, vertex, 24u);
+        }
+        case 1u: {
+            rgb = texel & 0x00ffffffu;
+            alpha = texel >> 24u;
+        }
+        case 2u: {
+            rgb = highlight(texel, vertex);
+            alpha = min((texel >> 24u) + vertex_alpha, 255u);
+        }
+        default: {
+            rgb = highlight(texel, vertex);
+            alpha = texel >> 24u;
+        }
+    }
+    if (!tcc) {
+        alpha = vertex_alpha;
+    }
+    return rgb | (alpha << 24u);
+}
+
+// The vertex colour combined with the texture at this pixel.
+fn textured(p: u32, flags: u32, a: u32, dx: i32, dy: i32, vertex: u32) -> u32 {
+    let s = plane(a + 36u, dx, dy);
+    let t = plane(a + 42u, dx, dy);
+    var u: i64;
+    var v: i64;
+    var q = i64(0);
+    if ((flags & FLAG_FST) != 0u) {
+        // 12.4 texels to 8 fraction bits.
+        u = s >> 12u;
+        v = t >> 12u;
+    } else {
+        q = plane(a + 48u, dx, dy) >> 16u;
+        u = floor_div((s >> 16u) * i64(prims[p + 122u]) * i64(256), q);
+        v = floor_div((t >> 16u) * i64(prims[p + 123u]) * i64(256), q);
+    }
+    var linear = (flags & FLAG_MAGNIFY) != 0u;
+    if ((flags & FLAG_BY_Q) != 0u) {
+        let threshold = read_i64(p + 130u);
+        var magnitude = q;
+        if (magnitude < i64(0)) {
+            magnitude = -magnitude;
+        }
+        if (magnitude >= threshold) {
+            linear = (flags & FLAG_MAGNIFY) != 0u;
+        } else {
+            linear = (flags & FLAG_MINIFY) != 0u;
+        }
+    }
+    var texel: u32;
+    if (linear) {
+        let ut = tap(p, 0u, u, true);
+        let vt = tap(p, 1u, v, true);
+        let top = mix_colours(fetch_texel(p, ut.first, vt.first),
+            fetch_texel(p, ut.second, vt.first), ut.weight);
+        let bottom = mix_colours(fetch_texel(p, ut.first, vt.second),
+            fetch_texel(p, ut.second, vt.second), ut.weight);
+        texel = mix_colours(top, bottom, vt.weight);
+    } else {
+        texel = fetch_texel(p, tap(p, 0u, u, false).first, tap(p, 1u, v, false).first);
+    }
+    return apply_texture(texel, vertex, (prims[p + 119u] >> 8u) & 255u,
+        (flags & FLAG_TCC) != 0u);
+}
+
 fn covered(w: i64, top_left: u32) -> bool {
     return w > i64(0) || (w == i64(0) && top_left != 0u);
 }
@@ -237,6 +451,9 @@ fn shade(p: u32, at: vec2<i32>) {
     var z = 0u;
     if ((flags & FLAG_DEPTH_TEST) != 0u) {
         z = whole(plane(a + 24u, dx, dy), prims[p + 30u]);
+    }
+    if ((flags & FLAG_TEXTURE) != 0u) {
+        colour = textured(p, flags, a, dx, dy, colour);
     }
     if ((flags & FLAG_FOG) != 0u) {
         colour = fogged(colour, whole(plane(a + 30u, dx, dy), 255u), prims[p + 33u]);
@@ -307,12 +524,15 @@ fn shade(p: u32, at: vec2<i32>) {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-    let tile = group.x;
+    let column = group.x % params.tiles_x;
+    let row = params.row + group.x / params.tiles_x;
+    let tile = row * params.tiles_x + column;
     let at = vec2<i32>(
-        i32(params.x + (tile % params.tiles_x) * 8u + local.x),
-        i32(params.y + (tile / params.tiles_x) * 8u + local.y),
+        i32(params.x + column * 8u + local.x),
+        i32(params.y + row * 8u + local.y),
     );
-    for (var n = 0u; n < params.count; n++) {
-        shade(n * STRIDE, at);
+    let lists = params.tiles_x * params.tiles_y + 1u;
+    for (var n = bins[tile]; n < bins[tile + 1u]; n++) {
+        shade(bins[lists + n] * STRIDE, at);
     }
 }

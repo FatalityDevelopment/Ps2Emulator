@@ -5,14 +5,25 @@
 use ps2_gs::{
     draw::{EdgeSetup, PixelOps, PlaneSetup, Primitive},
     memory::{Buffer, Layout, psm},
+    texture::{FilterSetup, TextureSource},
 };
 
 use crate::{Error, Gpu, vk::Step};
 
 /// Words of a primitive record.
-pub(crate) const STRIDE: usize = 96;
+pub(crate) const STRIDE: usize = 136;
+/// Palettes (256 colours) the shader can address per batch.
+pub(crate) const PALETTES: usize = 1024;
 /// Pixels along a tile's side (the shader's workgroup).
 const TILE: i32 = 8;
+/// Words of the tile lists of a batch: offsets, then primitive numbers.
+pub(crate) const BIN_ENTRIES: usize = (1 << 20) - 65_537;
+
+/// Tiles `primitive`'s bounds touch.
+fn tile_count(primitive: &Primitive) -> usize {
+    let [left, top, right, bottom] = primitive.bounds;
+    ((right / TILE - left / TILE + 1) * (bottom / TILE - top / TILE + 1)) as usize
+}
 
 fn push_i64(record: &mut [u32], at: usize, value: i64) {
     record[at] = value as u32;
@@ -51,8 +62,9 @@ impl Gpu {
         ]
     }
 
-    /// The record of `primitive`.
-    fn encode(&self, primitive: &Primitive) -> [u32; STRIDE] {
+    /// The record of `primitive`, whose palette (if indexed) is number
+    /// `palette` of the batch's.
+    fn encode(&self, primitive: &Primitive, palette: u32) -> [u32; STRIDE] {
         let mut record = [0; STRIDE];
         let [left, top, right, bottom] = primitive.bounds;
         record[..4].copy_from_slice(&[left as u32, top as u32, right as u32, bottom as u32]);
@@ -91,7 +103,7 @@ impl Gpu {
             pabe,
             colclamp,
         ];
-        record[27] =
+        let mut bits =
             flags.iter().enumerate().fold(0, |bits, (n, &set)| bits | (u32::from(set) << n));
         if let Some((method, reference, fail)) = alpha_test {
             record[28] = u32::from(method) | (u32::from(reference) << 8) | (u32::from(fail) << 16);
@@ -111,21 +123,93 @@ impl Gpu {
         for (n, plane) in primitive.planes.into_iter().enumerate() {
             push_plane(&mut record, 55 + n * 6, plane);
         }
+        if let Some(texture) = primitive.texture {
+            bits |= 1 << 10;
+            bits |= u32::from(texture.fst) << 11;
+            bits |= u32::from(texture.tcc) << 12;
+            match texture.filter {
+                FilterSetup::Fixed(linear) => bits |= u32::from(linear) << 14,
+                FilterSetup::ByQ { threshold, magnify, minify } => {
+                    bits |= (1 << 13) | (u32::from(magnify) << 14) | (u32::from(minify) << 15);
+                    push_i64(&mut record, 130, threshold);
+                }
+            }
+            record[109..119].copy_from_slice(&self.buffer_words(texture.buffer));
+            let source = match texture.source {
+                TextureSource::Raw => 0,
+                TextureSource::Indexed => 1,
+                TextureSource::Expand16 => 2,
+                TextureSource::Expand24 => 3,
+            };
+            record[119] = source | (u32::from(texture.tfx) << 8);
+            record[120] = texture.texa as u32;
+            record[121] = (texture.texa >> 32) as u32;
+            record[122] = texture.size.0;
+            record[123] = texture.size.1;
+            for (axis, wrap) in texture.wrap.iter().enumerate() {
+                record[124 + axis * 3] = u32::from(wrap.mode);
+                record[125 + axis * 3] = wrap.min as u32;
+                record[126 + axis * 3] = wrap.max as u32;
+            }
+            record[132] = palette;
+        }
+        record[27] = bits;
         record
     }
 
-    /// Draws `primitives` in order into local memory.
-    pub fn draw(&mut self, primitives: &[Primitive]) -> Result<(), Error> {
-        let capacity = self.primitives.size() as usize / (STRIDE * 4);
-        for batch in primitives.chunks(capacity) {
-            self.draw_batch(batch)?;
+    /// Draws `primitives` in order into local memory. Each comes with the
+    /// number of its palette in `palettes` (used by indexed textures).
+    ///
+    /// Primitives run concurrently across pixels and in order within each,
+    /// so a primitive must not read what an earlier one of the same call
+    /// writes anywhere but at its own pixel: textures sampled from pages
+    /// drawn into earlier need a separate call.
+    ///
+    /// # Panics
+    ///
+    /// If there are more than [`PALETTES`] palettes or a palette number is
+    /// out of range.
+    pub fn draw(
+        &mut self,
+        primitives: &[(Primitive, u32)],
+        palettes: &[[u32; 256]],
+    ) -> Result<(), Error> {
+        assert!(palettes.len() <= PALETTES, "{} palettes", palettes.len());
+        assert!(
+            primitives.iter().all(|&(_, palette)| (palette as usize) < palettes.len().max(1)),
+            "palette numbers in range"
+        );
+        if !palettes.is_empty() {
+            let bytes: Vec<u8> =
+                palettes.iter().flatten().flat_map(|colour| colour.to_le_bytes()).collect();
+            self.staging.write(0, &bytes);
+            self.vulkan.submit(&[Step::Copy {
+                from: &self.staging,
+                from_offset: 0,
+                to: &self.palettes,
+                to_offset: 0,
+                size: bytes.len() as u64,
+            }])?;
         }
-        Ok(())
+        // Batches as large as the primitive records and the tile lists
+        // (one entry per tile a primitive's bounds touch) allow.
+        let capacity = self.primitives.size() as usize / (STRIDE * 4);
+        let mut start = 0;
+        let mut entries = 0;
+        for (n, (primitive, _)) in primitives.iter().enumerate() {
+            let tiles = tile_count(primitive);
+            if n - start == capacity || entries + tiles > BIN_ENTRIES {
+                self.draw_batch(&primitives[start..n])?;
+                (start, entries) = (n, 0);
+            }
+            entries += tiles;
+        }
+        self.draw_batch(&primitives[start..])
     }
 
-    fn draw_batch(&mut self, batch: &[Primitive]) -> Result<(), Error> {
+    fn draw_batch(&mut self, batch: &[(Primitive, u32)]) -> Result<(), Error> {
         // The pixels any primitive touches, in whole tiles.
-        let bounds = batch.iter().map(|p| p.bounds);
+        let bounds = batch.iter().map(|(p, _)| p.bounds);
         let left = bounds.clone().map(|b| b[0]).min().unwrap_or(0).max(0) / TILE * TILE;
         let top = bounds.clone().map(|b| b[1]).min().unwrap_or(0).max(0) / TILE * TILE;
         let right = bounds.clone().map(|b| b[2]).max().unwrap_or(-1);
@@ -138,7 +222,7 @@ impl Gpu {
 
         let words: Vec<u8> = batch
             .iter()
-            .flat_map(|primitive| self.encode(primitive))
+            .flat_map(|(primitive, palette)| self.encode(primitive, *palette))
             .flat_map(u32::to_le_bytes)
             .collect();
         self.staging.write(0, &words);
@@ -150,14 +234,58 @@ impl Gpu {
             size: words.len() as u64,
         }])?;
 
+        // Each tile's primitives in order: offsets for `tiles` tiles plus
+        // one, then the lists.
+        let tiles = (tiles_x * tiles_y) as usize;
+        let mut offsets = vec![0u32; tiles + 1];
+        let tile_range = |p: &Primitive| {
+            let [l, t, r, b] = p.bounds;
+            let columns = (l.max(left) - left) / TILE..=(r - left) / TILE;
+            let rows = (t.max(top) - top) / TILE..=(b - top) / TILE;
+            (columns, rows)
+        };
+        for (primitive, _) in batch {
+            let (columns, rows) = tile_range(primitive);
+            for row in rows {
+                for column in columns.clone() {
+                    offsets[row as usize * tiles_x as usize + column as usize + 1] += 1;
+                }
+            }
+        }
+        for n in 0..tiles {
+            offsets[n + 1] += offsets[n];
+        }
+        let mut lists = vec![0u32; offsets[tiles] as usize];
+        let mut fill = offsets.clone();
+        for (n, (primitive, _)) in batch.iter().enumerate() {
+            let (columns, rows) = tile_range(primitive);
+            for row in rows {
+                for column in columns.clone() {
+                    let tile = row as usize * tiles_x as usize + column as usize;
+                    lists[fill[tile] as usize] = n as u32;
+                    fill[tile] += 1;
+                }
+            }
+        }
+        let bins: Vec<u8> =
+            offsets.iter().chain(&lists).flat_map(|word| word.to_le_bytes()).collect();
+        self.staging.write(0, &bins);
+        self.vulkan.submit(&[Step::Copy {
+            from: &self.staging,
+            from_offset: 0,
+            to: &self.bins,
+            to_offset: 0,
+            size: bins.len() as u64,
+        }])?;
+
         // Bands of tile rows, as many as a dispatch can hold.
         let rows_per_dispatch = (self.vulkan.max_groups() / tiles_x).max(1);
-        let buffers = [&self.memory, &self.tables, &self.primitives];
+        let buffers = [&self.memory, &self.tables, &self.primitives, &self.palettes, &self.bins];
         let mut steps = Vec::new();
         let immediates: Vec<Vec<u8>> = (0..tiles_y)
             .step_by(rows_per_dispatch as usize)
             .map(|row| {
-                [left as u32, top as u32 + row * TILE as u32, tiles_x, batch.len() as u32]
+                [left as u32, top as u32, tiles_x, tiles_y, row]
                     .iter()
                     .flat_map(|word| word.to_le_bytes())
                     .collect()

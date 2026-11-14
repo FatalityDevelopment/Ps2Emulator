@@ -10,7 +10,7 @@
 
 use crate::{
     draw::Draw,
-    memory::LocalMemory,
+    memory::{Buffer, LocalMemory},
     texture::{Clut, Tap, Tex0},
     transfer::Transfers,
 };
@@ -71,6 +71,25 @@ pub struct CpuRenderer {
     pub(crate) transfers: Transfers,
     /// Scratch space for the per-column texture taps of a sprite.
     pub(crate) taps: Vec<Tap>,
+}
+
+impl CpuRenderer {
+    /// The pixels a `TEX0`/`TEX2` write with this `TEXCLUT` would load the
+    /// CLUT from: the buffer and the rectangle (x, y, columns, rows), or
+    /// `None` if it loads nothing.
+    pub fn clut_load_region(
+        &self,
+        tex0: Tex0,
+        texclut: u64,
+    ) -> Option<(Buffer, u32, u32, u32, u32)> {
+        self.clut.load_region(tex0, texclut)
+    }
+
+    /// The expanded palette of indexed texture `tex0` with `texa`, and a
+    /// number that changes whenever the palette does.
+    pub fn palette(&mut self, tex0: Tex0, texa: u64) -> (u64, &[u32; 256]) {
+        self.clut.palette(tex0, texa)
+    }
 }
 
 impl Renderer for CpuRenderer {
