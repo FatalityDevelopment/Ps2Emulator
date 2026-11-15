@@ -7,13 +7,25 @@
 //! - [`Vulkan::submit`] records the commands, submits them and waits for
 //!   them to finish before returning: the GPU never runs while Rust code
 //!   can touch a buffer, so host access to mapped memory never races it.
+//! - [`Vulkan::submit_async`] returns without waiting. It marks the
+//!   host-visible buffers it uses busy until it is waited for, and host
+//!   reads and writes of a busy buffer panic instead of racing the GPU;
+//!   device-local buffers Rust code cannot touch at all. Every later
+//!   submission (and [`Vulkan::wait`]) first waits for it, and buffers and
+//!   pipelines wait for the device to be idle before they are destroyed.
 //! - Copies and dispatches are checked against the buffers' sizes and the
 //!   pipelines' layouts before they are recorded, and the device runs with
 //!   `robustBufferAccess`, so a shader indexing out of bounds reads zero or
 //!   writes nothing instead of touching other memory.
 #![allow(unsafe_code)]
 
-use std::{ptr::NonNull, sync::Arc};
+use std::{
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use ash::vk;
 
@@ -70,16 +82,29 @@ pub(crate) struct Buffer {
     size: u64,
     /// The mapping of a [`Memory::Host`] buffer.
     mapped: Option<NonNull<u8>>,
+    /// An asynchronous submission that uses the buffer is running.
+    busy: Arc<AtomicBool>,
 }
 
 // SAFETY: the mapping is only reached through `&mut self` (writes) or
-// `&self` (reads) while no GPU work is in flight (see the module docs).
+// `&self` (reads) while no GPU work using the buffer is in flight (see the
+// module docs).
 unsafe impl Send for Buffer {}
 
 impl Buffer {
     /// Size in bytes.
     pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Whether the buffer is host-visible (the host can touch it).
+    fn is_host(&self) -> bool {
+        self.mapped.is_some()
+    }
+
+    /// Whether an asynchronous submission using the buffer is running.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// Copies `bytes` to `offset` of a host buffer.
@@ -89,10 +114,12 @@ impl Buffer {
     /// If the buffer is not a host buffer or the bytes do not fit.
     pub(crate) fn write(&mut self, offset: usize, bytes: &[u8]) {
         let mapped = self.mapped.expect("a host buffer");
+        assert!(!self.is_busy(), "a buffer the GPU is using");
         let end = offset.checked_add(bytes.len()).expect("no overflow");
         assert!(end as u64 <= self.size, "{end} bytes in a {}-byte buffer", self.size);
         // SAFETY: `offset..end` lies inside the mapping (checked above),
-        // which no GPU work is using, and `bytes` cannot overlap it.
+        // which no GPU work is using (not busy, and synchronous submissions
+        // are waited for), and `bytes` cannot overlap it.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.as_ptr().add(offset), bytes.len());
         }
@@ -105,6 +132,7 @@ impl Buffer {
     /// If the buffer is not a host buffer or the range does not fit.
     pub(crate) fn read(&self, offset: usize, out: &mut [u8]) {
         let mapped = self.mapped.expect("a host buffer");
+        assert!(!self.is_busy(), "a buffer the GPU is using");
         let end = offset.checked_add(out.len()).expect("no overflow");
         assert!(end as u64 <= self.size, "{end} bytes in a {}-byte buffer", self.size);
         // SAFETY: as in `write`.
@@ -117,9 +145,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         let device = &self.shared.device;
-        // SAFETY: the buffer is not in use (submissions are waited for) and
-        // was created by this device.
+        // SAFETY: the device is idled first, so no submission uses the
+        // buffer; it was created by this device.
         unsafe {
+            let _ = device.device_wait_idle();
             if self.mapped.is_some() {
                 device.unmap_memory(self.memory);
             }
@@ -144,8 +173,10 @@ pub(crate) struct Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         let device = &self.shared.device;
-        // SAFETY: not in use (submissions are waited for); created here.
+        // SAFETY: the device is idled first, so no submission uses the
+        // pipeline; created here.
         unsafe {
+            let _ = device.device_wait_idle();
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -178,6 +209,10 @@ pub(crate) struct Vulkan {
     commands: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
     fence: vk::Fence,
+    /// A submission is running (see [`Vulkan::submit_async`]).
+    in_flight: bool,
+    /// The busy flags of the host buffers it uses.
+    busy: Vec<Arc<AtomicBool>>,
     /// Largest workgroup count of a dispatch.
     max_groups: u32,
 }
@@ -310,7 +345,24 @@ impl Vulkan {
         // SAFETY: a pool of this device.
         let commands =
             unsafe { device.allocate_command_buffers(&allocate) }.expect("a command buffer")[0];
-        Self { shared, name, queue, memory_types, pool, commands, descriptors, fence, max_groups }
+        Self {
+            shared,
+            name,
+            queue,
+            memory_types,
+            pool,
+            commands,
+            descriptors,
+            fence,
+            in_flight: false,
+            busy: Vec::new(),
+            max_groups,
+        }
+    }
+
+    /// Largest workgroup count of a dispatch.
+    pub(crate) fn max_groups(&self) -> u32 {
+        self.max_groups
     }
 
     /// The device's name.
@@ -375,7 +427,14 @@ impl Vulkan {
         } else {
             None
         };
-        Ok(Buffer { shared: self.shared.clone(), buffer, memory: allocation, size, mapped })
+        Ok(Buffer {
+            shared: self.shared.clone(),
+            buffer,
+            memory: allocation,
+            size,
+            mapped,
+            busy: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// A compute pipeline from SPIR-V (see [`Pipeline`]).
@@ -447,6 +506,59 @@ impl Vulkan {
     /// If a step does not fit its buffers or pipeline, or there are more
     /// dispatches than a submission allows.
     pub(crate) fn submit(&mut self, steps: &[Step]) -> Result<(), Error> {
+        self.wait()?;
+        self.start(steps)?;
+        self.wait()
+    }
+
+    /// Starts `steps` and returns without waiting for them; the next
+    /// submission or [`Vulkan::wait`] does. Host-visible buffers the steps
+    /// use are busy until then (host access to them panics).
+    ///
+    /// # Panics
+    ///
+    /// As [`Vulkan::submit`].
+    pub(crate) fn submit_async(&mut self, steps: &[Step]) -> Result<(), Error> {
+        self.wait()?;
+        self.start(steps)?;
+        for step in steps {
+            let buffers: &[&Buffer] = match step {
+                Step::Copy { from, to, .. } => &[from, to],
+                Step::Dispatch { buffers, .. } => buffers,
+            };
+            for buffer in buffers.iter().filter(|b| b.is_host()) {
+                buffer.busy.store(true, Ordering::Release);
+                self.busy.push(buffer.busy.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for the asynchronous submission, if one is running.
+    pub(crate) fn wait(&mut self) -> Result<(), Error> {
+        if !self.in_flight {
+            return Ok(());
+        }
+        self.in_flight = false;
+        let device = &self.shared.device;
+        // SAFETY: the fence and command buffer belong to the submission
+        // `start` made, which is the only one running.
+        unsafe {
+            let waited = device.wait_for_fences(&[self.fence], true, u64::MAX);
+            device.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
+            waited.map_err(failed("vkWaitForFences"))?;
+            device
+                .reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty())
+                .map_err(failed("vkResetCommandBuffer"))?;
+        }
+        for busy in self.busy.drain(..) {
+            busy.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Records and submits `steps` (idle: nothing is in flight).
+    fn start(&mut self, steps: &[Step]) -> Result<(), Error> {
         let device = &self.shared.device;
         let dispatches = steps.iter().filter(|s| matches!(s, Step::Dispatch { .. })).count();
         assert!(dispatches as u32 <= SETS_PER_SUBMIT, "{dispatches} dispatches in one submission");
@@ -578,12 +690,7 @@ impl Vulkan {
             device
                 .queue_submit(self.queue, &[submit], self.fence)
                 .map_err(failed("vkQueueSubmit"))?;
-            let waited = device.wait_for_fences(&[self.fence], true, u64::MAX);
-            device.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
-            waited.map_err(failed("vkWaitForFences"))?;
-            device
-                .reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty())
-                .map_err(failed("vkResetCommandBuffer"))?;
+            self.in_flight = true;
         }
         Ok(())
     }

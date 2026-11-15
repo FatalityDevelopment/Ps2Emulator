@@ -530,6 +530,129 @@ impl ByteRow {
     }
 }
 
+/// A page table: the offset of each pixel of a page, in the format's
+/// storage units, row-major.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Table {
+    /// 64 × 32 pixels (32-bit formats and the fields of 32-bit words).
+    Page32,
+    /// 64 × 64 pixels (`CT16`, `Z16`).
+    Page16,
+    /// 64 × 64 pixels (`CT16S`, `Z16S`).
+    Page16S,
+    /// 128 × 64 pixels (`T8`).
+    Page8,
+    /// 128 × 128 pixels (`T4`).
+    Page4,
+}
+
+impl Table {
+    /// Every table.
+    pub const ALL: [Self; 5] =
+        [Self::Page32, Self::Page16, Self::Page16S, Self::Page8, Self::Page4];
+
+    /// The offsets, row-major.
+    pub fn offsets(self) -> &'static [u16] {
+        match self {
+            Self::Page32 => PAGE_32_TABLE.as_flattened(),
+            Self::Page16 => PAGE_16_TABLE.as_flattened(),
+            Self::Page16S => PAGE_16S_TABLE.as_flattened(),
+            Self::Page8 => PAGE_8_TABLE.as_flattened(),
+            Self::Page4 => PAGE_4_TABLE.as_flattened(),
+        }
+    }
+}
+
+/// How a storage format lays its pixels out in local memory, as plain
+/// data: what [`Row`] addresses pixels with, and what the GPU renderer's
+/// shaders are given, so both address memory the same way.
+///
+/// Pixel (`x`, `y`) of a buffer at block `base`, `width` × 64 pixels wide,
+/// is storage unit `(base + (y >> page_height_shift) · (width >>
+/// width_shift) · 32) << (6 + unit_shift)`, plus `(x >> page_width_shift)
+/// << (11 + unit_shift)`, plus the table's offset of (`x`, `y`) inside its
+/// page; wrapped to memory and XORed with `xor`. A word holds `1 <<
+/// unit_shift` units; the pixel is the `mask` bits at `shift` of its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// The page table.
+    pub table: Table,
+    /// log2 of a page's width in pixels.
+    pub page_width_shift: u32,
+    /// log2 of a page's height in pixels.
+    pub page_height_shift: u32,
+    /// Pages a line of pages holds per 64-pixel width unit, as a shift
+    /// (1 for the 8- and 4-bit formats, whose pages are 128 pixels wide).
+    pub width_shift: u32,
+    /// log2 of the storage units in a word (0 words ... 3 nibbles).
+    pub unit_shift: u32,
+    /// Block XOR of the Z formats, in storage units.
+    pub xor: u32,
+    /// Bit position of the pixel's field in its unit.
+    pub shift: u32,
+    /// The field's mask.
+    pub mask: u32,
+}
+
+impl Layout {
+    /// The layout of format `psm` (unknown formats as `CT32`).
+    pub fn of(psm: u8) -> Self {
+        let words = |shift: u32, mask: u32, z: bool| Self {
+            table: Table::Page32,
+            page_width_shift: 6,
+            page_height_shift: 5,
+            width_shift: 0,
+            unit_shift: 0,
+            xor: if z { Z_BLOCK_XOR << 6 } else { 0 },
+            shift,
+            mask,
+        };
+        let halfwords = |table: Table, z: bool| Self {
+            table,
+            page_width_shift: 6,
+            page_height_shift: 6,
+            width_shift: 0,
+            unit_shift: 1,
+            xor: if z { Z_BLOCK_XOR << 7 } else { 0 },
+            shift: 0,
+            mask: 0xffff,
+        };
+        match psm {
+            psm::CT24 => words(0, 0x00ff_ffff, false),
+            psm::CT16 => halfwords(Table::Page16, false),
+            psm::CT16S => halfwords(Table::Page16S, false),
+            psm::T8 => Self {
+                table: Table::Page8,
+                page_width_shift: 7,
+                page_height_shift: 6,
+                width_shift: 1,
+                unit_shift: 2,
+                xor: 0,
+                shift: 0,
+                mask: 0xff,
+            },
+            psm::T4 => Self {
+                table: Table::Page4,
+                page_width_shift: 7,
+                page_height_shift: 7,
+                width_shift: 1,
+                unit_shift: 3,
+                xor: 0,
+                shift: 0,
+                mask: 0xf,
+            },
+            psm::T8H => words(24, 0xff, false),
+            psm::T4HL => words(24, 0xf, false),
+            psm::T4HH => words(28, 0xf, false),
+            psm::Z32 => words(0, u32::MAX, true),
+            psm::Z24 => words(0, 0x00ff_ffff, true),
+            psm::Z16 => halfwords(Table::Page16, true),
+            psm::Z16S => halfwords(Table::Page16S, true),
+            _ => words(0, u32::MAX, false),
+        }
+    }
+}
+
 /// A scanline of a buffer of any format. Addresses are in the format's
 /// storage unit (words, halfwords, bytes or nibbles). Unknown formats
 /// behave as `CT32`.
@@ -717,11 +840,68 @@ impl LocalMemory {
     pub fn words(&self) -> &[u32] {
         &self.words[..]
     }
+
+    /// The raw words, writable: for a renderer that keeps memory elsewhere
+    /// and brings parts of this copy up to date.
+    pub fn raw_words_mut(&mut self) -> &mut [u32] {
+        &mut self.words[..]
+    }
+
+    /// Replaces every word (tools comparing renderers, save states).
+    ///
+    /// # Panics
+    ///
+    /// If `words` is not exactly the size of local memory.
+    pub fn load_words(&mut self, words: &[u32]) {
+        self.words.copy_from_slice(words);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_follow_their_layouts() {
+        let formats = [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z24,
+            psm::Z16,
+            psm::Z16S,
+        ];
+        for psm in formats {
+            let layout = Layout::of(psm);
+            for (base, width) in [(0, 1), (0x1234, 4), (0x3fc0, 10)] {
+                let buffer = Buffer { base, width, psm };
+                for y in (0..600).step_by(13) {
+                    let row = Row::new(buffer, y);
+                    let page_width = 1 << layout.page_width_shift;
+                    let line = (y & ((1 << layout.page_height_shift) - 1)) as usize * page_width;
+                    let pages = (y >> layout.page_height_shift) * (width >> layout.width_shift);
+                    assert_eq!(row.offsets, &layout.table.offsets()[line..line + page_width]);
+                    assert_eq!(row.base, (base + pages * 32) << (6 + layout.unit_shift));
+                    let fields = (row.page_shift, row.unit_shift, row.xor, row.shift, row.mask);
+                    let expected = (
+                        layout.page_width_shift,
+                        layout.unit_shift,
+                        layout.xor,
+                        layout.shift,
+                        layout.mask,
+                    );
+                    assert_eq!(fields, expected, "format {psm:#x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn byte_rows_write_where_t8_rows_do() {

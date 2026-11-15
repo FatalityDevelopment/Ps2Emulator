@@ -8,45 +8,66 @@
 //! is sound. Shaders are WGSL in `shaders/`, compiled to SPIR-V and
 //! validated by naga at build time.
 //!
-//! This is the first step (milestone 3): GS local memory lives in a GPU
-//! buffer, and host→local uploads of 32-bit pixels are swizzled into it by
-//! a compute shader that must agree word for word with
-//! [`ps2_gs::LocalMemory::write`]. Drawing comes in later milestones.
+//! GS local memory lives in a GPU buffer. Pixels are written, read and
+//! copied by compute shaders in every storage format, addressed from
+//! [`ps2_gs::memory::Layout`] — the same description the CPU renderer's
+//! addressing is built from — so both agree word for word. Drawing comes
+//! in later milestones.
 
+mod draw;
+mod renderer;
 mod vk;
 
+pub use renderer::GpuRenderer;
+
+use ps2_gs::memory::{Buffer, Layout, Table};
 pub use vk::Error;
-use vk::{Buffer, Memory, Pipeline, Step, Vulkan};
+use vk::{Memory, Pipeline, Step, Vulkan};
 
 /// Words of GS local memory (4 MiB).
 const WORDS: usize = ps2_gs::memory::WORDS;
+/// Words of an 8 KiB page of local memory.
+const PAGE_WORDS: usize = 2048;
 /// Invocations per workgroup of the shaders.
 const WORKGROUP: u32 = 64;
+/// Bytes of the shaders' push constants (`Pixels` in `_pixels.wgsl`).
+const PIXELS_BYTES: u32 = 16 * 4;
 
-/// A host→local upload of 32-bit pixels (`PSMCT32`) into a rectangle.
+/// A set of 8 KiB pages of local memory, one bit each.
+pub type Pages = [u64; WORDS / PAGE_WORDS / 64];
+
+/// The runs of consecutive pages in `set`, as (first page, page count).
+fn runs(set: &Pages) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for page in 0..WORDS / PAGE_WORDS {
+        if set[page / 64] & (1 << (page % 64)) == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((first, count)) if *first + *count == page => *count += 1,
+            _ => runs.push((page, 1)),
+        }
+    }
+    runs
+}
+
+/// A rectangle of pixels in a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Upload32 {
-    /// Buffer base in 256-byte blocks (`DBP`).
-    pub base: u32,
-    /// Buffer width in 64-pixel units (`DBW`).
-    pub width: u32,
-    /// Left column of the rectangle.
+pub struct Rect {
+    /// Left column.
     pub x: u32,
-    /// Top line of the rectangle.
+    /// Top line.
     pub y: u32,
-    /// Width of the rectangle in pixels.
+    /// Width in pixels.
     pub columns: u32,
-    /// Height of the rectangle in pixels.
+    /// Height in pixels.
     pub rows: u32,
 }
 
-impl Upload32 {
-    /// The push constants of `upload_32.wgsl`.
-    fn immediates(self) -> Vec<u8> {
-        [self.base, self.width, self.x, self.y, self.columns, self.rows]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect()
+impl Rect {
+    /// Pixels in the rectangle.
+    pub fn pixels(self) -> usize {
+        self.columns as usize * self.rows as usize
     }
 }
 
@@ -54,12 +75,34 @@ impl Upload32 {
 pub struct Gpu {
     vulkan: Vulkan,
     /// GS local memory.
-    memory: Buffer,
-    /// Host-visible staging for uploads and readbacks (as big as memory).
-    staging: Buffer,
-    /// Word offsets inside a `PSMCT32` page, `[y * 64 + x]`.
-    page_32: Buffer,
-    upload_32: Pipeline,
+    memory: vk::Buffer,
+    /// Host-visible staging for data in and out (as big as memory).
+    staging: vk::Buffer,
+    /// GPU scratch as big as memory (copies).
+    scratch: vk::Buffer,
+    /// Every page table ([`Table::ALL`]), one after the other.
+    tables: vk::Buffer,
+    /// Where each table starts in `tables`, by `Table as usize`.
+    table_starts: [u32; Table::ALL.len()],
+    write_pixels: Pipeline,
+    read_pixels: Pipeline,
+    draw: Pipeline,
+    /// Primitive records for the draw shader (as big as memory).
+    primitives: vk::Buffer,
+    /// Expanded CLUT palettes for the draw shader.
+    palettes: vk::Buffer,
+    /// Per-tile primitive lists for the draw shader.
+    bins: vk::Buffer,
+    /// Two host slots for batch inputs, used in turn so one can be filled
+    /// while the GPU copies from the other.
+    batch_staging: [vk::Buffer; 2],
+    /// The slot the next batch uses.
+    slot: usize,
+    /// Scratch vectors of `draw`, kept to avoid allocating per batch.
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    lists: Vec<u32>,
+    fill: Vec<u32>,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -76,24 +119,42 @@ impl Gpu {
         let bytes = (WORDS * 4) as u64;
         let memory = vulkan.buffer(bytes, Memory::Device)?;
         let mut staging = vulkan.buffer(bytes, Memory::Host)?;
-        let page_32 = vulkan.buffer(32 * 64 * 4, Memory::Device)?;
-        // The page table, from the CPU renderer's own addressing.
-        let table: Vec<u8> = (0..32)
-            .flat_map(|y| (0..64).map(move |x| ps2_gs::memory::address_32(0, 1, x, y) as u32))
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        staging.write(0, &table);
-        let zeros = vec![0; WORDS * 4];
-        let upload_32 =
-            vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/upload_32.spv")), 3, 24)?;
+        let scratch = vulkan.buffer(bytes, Memory::Device)?;
+        let mut table_starts = [0; Table::ALL.len()];
+        let mut offsets = Vec::new();
+        for table in Table::ALL {
+            table_starts[table as usize] = offsets.len() as u32;
+            offsets.extend(table.offsets().iter().map(|&offset| u32::from(offset)));
+        }
+        let tables = vulkan.buffer(offsets.len() as u64 * 4, Memory::Device)?;
+        let write_pixels = vulkan.pipeline(
+            include_bytes!(concat!(env!("OUT_DIR"), "/write_pixels.spv")),
+            3,
+            PIXELS_BYTES,
+        )?;
+        let read_pixels = vulkan.pipeline(
+            include_bytes!(concat!(env!("OUT_DIR"), "/read_pixels.spv")),
+            3,
+            PIXELS_BYTES,
+        )?;
+        let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 5, 20)?;
+        let primitives = vulkan.buffer(bytes, Memory::Device)?;
+        let bins = vulkan.buffer(bytes, Memory::Device)?;
+        let slot_bytes = draw::SLOT_BYTES as u64;
+        let batch_staging =
+            [vulkan.buffer(slot_bytes, Memory::Host)?, vulkan.buffer(slot_bytes, Memory::Host)?];
+        let palettes = vulkan.buffer((draw::PALETTES * 1024) as u64, Memory::Device)?;
+        let table_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        staging.write(0, &table_bytes);
+        let size = tables.size();
         vulkan.submit(&[Step::Copy {
             from: &staging,
             from_offset: 0,
-            to: &page_32,
+            to: &tables,
             to_offset: 0,
-            size: page_32.size(),
+            size,
         }])?;
-        staging.write(0, &zeros);
+        staging.write(0, &vec![0; WORDS * 4]);
         vulkan.submit(&[Step::Copy {
             from: &staging,
             from_offset: 0,
@@ -101,7 +162,26 @@ impl Gpu {
             to_offset: 0,
             size: bytes,
         }])?;
-        Ok(Self { vulkan, memory, staging, page_32, upload_32 })
+        Ok(Self {
+            vulkan,
+            memory,
+            staging,
+            scratch,
+            tables,
+            table_starts,
+            write_pixels,
+            read_pixels,
+            draw,
+            primitives,
+            palettes,
+            bins,
+            batch_staging,
+            slot: 0,
+            bytes: Vec::new(),
+            offsets: Vec::new(),
+            lists: Vec::new(),
+            fill: Vec::new(),
+        })
     }
 
     /// The device's name.
@@ -138,43 +218,252 @@ impl Gpu {
             to_offset: 0,
             size,
         }])?;
-        let mut bytes = vec![0; WORDS * 4];
-        self.staging.read(0, &mut bytes);
-        Ok(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect())
+        Ok(self.staging_words(WORDS))
     }
 
-    /// Uploads `pixels` (row-major, `columns × rows` of them) into the
-    /// rectangle `upload` describes, swizzled as the GS stores `PSMCT32`.
+    /// Writes the pages in `set` from `words` (all of local memory, as the
+    /// CPU has it) to the GPU, in one submission.
     ///
     /// # Panics
     ///
-    /// If `pixels` is not exactly the rectangle's size, or larger than local
-    /// memory.
-    pub fn upload_32(&mut self, upload: Upload32, pixels: &[u32]) -> Result<(), Error> {
-        let count = upload.columns as usize * upload.rows as usize;
-        assert_eq!(pixels.len(), count, "one value per pixel");
-        assert!(count <= WORDS, "an upload fits local memory");
+    /// If `words` is not exactly the size of local memory.
+    pub fn write_pages(&mut self, words: &[u32], set: &Pages) -> Result<(), Error> {
+        assert_eq!(words.len(), WORDS, "all of local memory");
+        let mut steps = Vec::new();
+        for (first, count) in runs(set) {
+            let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
+            let bytes: Vec<u8> = words[start..end].iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.staging.write(start * 4, &bytes);
+            steps.push((start as u64 * 4, bytes.len() as u64));
+        }
+        let steps: Vec<Step> = steps
+            .iter()
+            .map(|&(offset, size)| Step::Copy {
+                from: &self.staging,
+                from_offset: offset,
+                to: &self.memory,
+                to_offset: offset,
+                size,
+            })
+            .collect();
+        if steps.is_empty() { Ok(()) } else { self.vulkan.submit(&steps) }
+    }
+
+    /// Reads the pages in `set` from the GPU into `words` (all of local
+    /// memory), in one submission.
+    ///
+    /// # Panics
+    ///
+    /// If `words` is not exactly the size of local memory.
+    pub fn read_pages(&mut self, words: &mut [u32], set: &Pages) -> Result<(), Error> {
+        assert_eq!(words.len(), WORDS, "all of local memory");
+        let runs = runs(set);
+        let steps: Vec<Step> = runs
+            .iter()
+            .map(|&(first, count)| Step::Copy {
+                from: &self.memory,
+                from_offset: (first * PAGE_WORDS * 4) as u64,
+                to: &self.staging,
+                to_offset: (first * PAGE_WORDS * 4) as u64,
+                size: (count * PAGE_WORDS * 4) as u64,
+            })
+            .collect();
+        if steps.is_empty() {
+            return Ok(());
+        }
+        self.vulkan.submit(&steps)?;
+        for (first, count) in runs {
+            let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
+            let mut bytes = vec![0; (end - start) * 4];
+            self.staging.read(start * 4, &mut bytes);
+            for (word, chunk) in words[start..end].iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*chunk);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `count` pixels of `rect` in `buffer`, from pixel index
+    /// `first` (row-major), out of `data`: pixel `first + n` is bits
+    /// `[n·bits, n·bits + bits)`, little-endian, as host→local transfers
+    /// deliver them. Pixels are written in parallel: where two pixels of
+    /// the rectangle share an address (a rectangle wrapping onto itself),
+    /// which one wins is not defined.
+    ///
+    /// # Panics
+    ///
+    /// If the pixels are not all in the rectangle, `data` is too short or
+    /// larger than local memory, or `bits` is not 4, 8, 16, 24 or 32.
+    pub fn write_pixels(
+        &mut self,
+        buffer: Buffer,
+        rect: Rect,
+        first: u32,
+        bits: u32,
+        data: &[u8],
+        count: u32,
+    ) -> Result<(), Error> {
+        assert!(matches!(bits, 4 | 8 | 16 | 24 | 32), "{bits} bits per pixel");
+        assert!(first as usize + count as usize <= rect.pixels(), "pixels inside the rectangle");
+        assert!(data.len() * 8 >= count as usize * bits as usize, "data for every pixel");
+        assert!(data.len() <= WORDS * 4, "data that fits local memory");
         if count == 0 {
             return Ok(());
         }
-        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
-        self.staging.write(0, &bytes);
-        let immediates = upload.immediates();
-        let groups = (count as u32).div_ceil(WORKGROUP);
+        // Whole words, the last one padded.
+        let mut words = data.to_vec();
+        words.resize(data.len().next_multiple_of(4), 0);
+        self.staging.write(0, &words);
+        let immediates = self.pixels(buffer, rect, first, count, bits);
         self.vulkan.submit(&[Step::Dispatch {
-            pipeline: &self.upload_32,
-            buffers: &[&self.memory, &self.staging, &self.page_32],
+            pipeline: &self.write_pixels,
+            buffers: &[&self.memory, &self.staging, &self.tables],
             immediates: &immediates,
-            groups,
+            groups: count.div_ceil(WORKGROUP),
         }])
     }
+
+    /// The pixels of `rect` in `buffer`, row-major, as `LocalMemory::read`
+    /// gives them.
+    ///
+    /// # Panics
+    ///
+    /// If the rectangle has more pixels than local memory has words.
+    pub fn read_pixels(&mut self, buffer: Buffer, rect: Rect) -> Result<Vec<u32>, Error> {
+        let count = rect.pixels();
+        assert!(count <= WORDS, "{count} pixels at once");
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let immediates = self.pixels(buffer, rect, 0, count as u32, 32);
+        self.vulkan.submit(&[Step::Dispatch {
+            pipeline: &self.read_pixels,
+            buffers: &[&self.memory, &self.staging, &self.tables],
+            immediates: &immediates,
+            groups: (count as u32).div_ceil(WORKGROUP),
+        }])?;
+        Ok(self.staging_words(count))
+    }
+
+    /// Copies a `columns × rows` rectangle from (`sx`, `sy`) of `source` to
+    /// (`dx`, `dy`) of `destination`, as a local→local transfer does.
+    /// Returns `false`, copying nothing, if the two touch a common 8 KiB
+    /// page: the GS copies pixel by pixel in order, which a parallel copy
+    /// only reproduces when no write can land on a pixel still to be read.
+    ///
+    /// # Panics
+    ///
+    /// If the rectangle has more pixels than local memory has words.
+    pub fn copy(
+        &mut self,
+        source: Buffer,
+        (sx, sy): (u32, u32),
+        destination: Buffer,
+        (dx, dy): (u32, u32),
+        (columns, rows): (u32, u32),
+    ) -> Result<bool, Error> {
+        let from = Rect { x: sx, y: sy, columns, rows };
+        let to = Rect { x: dx, y: dy, columns, rows };
+        let count = from.pixels();
+        assert!(count <= WORDS, "{count} pixels at once");
+        if count == 0 {
+            return Ok(true);
+        }
+        let (read, write) = (pages(source, from), pages(destination, to));
+        if read.iter().zip(&write).any(|(a, b)| a & b != 0) {
+            return Ok(false);
+        }
+        let read_immediates = self.pixels(source, from, 0, count as u32, 32);
+        let write_immediates = self.pixels(destination, to, 0, count as u32, 32);
+        let groups = (count as u32).div_ceil(WORKGROUP);
+        self.vulkan.submit(&[
+            Step::Dispatch {
+                pipeline: &self.read_pixels,
+                buffers: &[&self.memory, &self.scratch, &self.tables],
+                immediates: &read_immediates,
+                groups,
+            },
+            Step::Dispatch {
+                pipeline: &self.write_pixels,
+                buffers: &[&self.memory, &self.scratch, &self.tables],
+                immediates: &write_immediates,
+                groups,
+            },
+        ])?;
+        Ok(true)
+    }
+
+    /// The push constants (`Pixels` in `_pixels.wgsl`) for `count` pixels
+    /// of `rect` in `buffer` from index `first`, data at `bits` per pixel.
+    fn pixels(&self, buffer: Buffer, rect: Rect, first: u32, count: u32, bits: u32) -> Vec<u8> {
+        let layout = Layout::of(buffer.psm);
+        [
+            buffer.base,
+            buffer.width,
+            rect.x,
+            rect.y,
+            rect.columns,
+            first,
+            count,
+            bits,
+            self.table_starts[layout.table as usize],
+            layout.page_width_shift,
+            layout.page_height_shift,
+            layout.width_shift,
+            layout.unit_shift,
+            layout.xor,
+            layout.shift,
+            layout.mask,
+        ]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+    }
+
+    /// The first `count` words of the staging buffer.
+    fn staging_words(&self, count: usize) -> Vec<u32> {
+        let mut bytes = vec![0; count * 4];
+        self.staging.read(0, &mut bytes);
+        bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
+    }
+}
+
+/// The 8 KiB pages of local memory a rectangle of `buffer` touches, as a
+/// bit set (a buffer off a page boundary touches two for each of its own
+/// pages). A page holds one page table's worth of pixels whatever the
+/// format, so it is enough to visit each line of pages and each column of
+/// pages of the rectangle.
+fn pages(buffer: Buffer, rect: Rect) -> Pages {
+    let layout = Layout::of(buffer.psm);
+    let mut set = [0; WORDS / PAGE_WORDS / 64];
+    let page_height = 1 << layout.page_height_shift;
+    let columns =
+        rect.x >> layout.page_width_shift..=(rect.x + rect.columns - 1) >> layout.page_width_shift;
+    let wrap = ((WORDS as u32) << layout.unit_shift).wrapping_sub(1);
+    let mut y = rect.y;
+    while y < rect.y + rect.rows {
+        let lines = (y >> layout.page_height_shift) * (buffer.width >> layout.width_shift);
+        let units = (buffer.base + lines * 32) << (6 + layout.unit_shift);
+        for column in columns.clone() {
+            let unit = units.wrapping_add(column << (11 + layout.unit_shift)) & wrap;
+            // A buffer need not start on a page boundary (textures and
+            // transfers are placed in 256-byte blocks): its page then
+            // covers the end of one memory page and the start of the next.
+            let last = unit.wrapping_add((1 << (11 + layout.unit_shift)) - 1) & wrap;
+            for page in [unit >> (11 + layout.unit_shift), last >> (11 + layout.unit_shift)] {
+                set[page as usize / 64] |= 1 << (page % 64);
+            }
+        }
+        y = (y / page_height + 1) * page_height;
+    }
+    set
 }
 
 #[cfg(test)]
 mod tests {
     use ps2_gs::{
         LocalMemory,
-        memory::{Buffer, psm},
+        memory::psm::{self, bits_per_pixel},
     };
 
     use super::*;
@@ -191,6 +480,63 @@ mod tests {
         }
     }
 
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+    }
+
+    /// Every storage format.
+    const FORMATS: [u8; 13] = [
+        psm::CT32,
+        psm::CT24,
+        psm::CT16,
+        psm::CT16S,
+        psm::T8,
+        psm::T4,
+        psm::T8H,
+        psm::T4HL,
+        psm::T4HH,
+        psm::Z32,
+        psm::Z24,
+        psm::Z16,
+        psm::Z16S,
+    ];
+
+    /// The same random contents in both memories.
+    fn random_memory(gpu: &mut Gpu, rng: &mut Rng) -> LocalMemory {
+        let words: Vec<u32> = (0..WORDS).map(|_| rng.next() as u32).collect();
+        gpu.write_memory(&words).unwrap();
+        let mut cpu = LocalMemory::default();
+        cpu.load_words(&words);
+        cpu
+    }
+
+    /// A rectangle inside a buffer of `width` units of format `psm`, so it
+    /// does not wrap onto itself.
+    fn rect(rng: &mut Rng, psm: u8, width: u32) -> Rect {
+        let page_width = 1 << Layout::of(psm).page_width_shift;
+        let span = (width << 6).max(page_width);
+        let x = rng.below(span / 2);
+        let columns = 1 + rng.below(span - x);
+        Rect { x, y: rng.below(300), columns, rows: 1 + rng.below(70) }
+    }
+
+    /// A buffer of format `psm` at a random base, 2, 4 or 10 units wide.
+    fn buffer(rng: &mut Rng, psm: u8) -> Buffer {
+        Buffer { base: rng.below(0x3000), width: [2, 4, 10][rng.below(3) as usize], psm }
+    }
+
     #[test]
     fn local_memory_round_trips() {
         let Some(mut gpu) = gpu() else { return };
@@ -201,32 +547,106 @@ mod tests {
     }
 
     #[test]
-    fn uploads_swizzle_like_the_cpu() {
+    fn writes_match_the_cpu_in_every_format() {
         let Some(mut gpu) = gpu() else { return };
-        let mut cpu = LocalMemory::default();
-        // Rectangles crossing pages and blocks, in narrow and wide buffers,
-        // one wrapping past the end of memory.
-        let uploads = [
-            Upload32 { base: 0, width: 10, x: 0, y: 0, columns: 640, rows: 4 },
-            Upload32 { base: 0x1234, width: 2, x: 37, y: 13, columns: 70, rows: 51 },
-            Upload32 { base: 0x3fe0, width: 4, x: 100, y: 60, columns: 129, rows: 33 },
-            Upload32 { base: 77, width: 1, x: 5, y: 300, columns: 1, rows: 1 },
-        ];
-        for (k, upload) in uploads.into_iter().enumerate() {
-            let count = (upload.columns * upload.rows) as usize;
-            let pixels: Vec<u32> = (0..count as u32)
-                .map(|n| (n ^ (k as u32) << 28).wrapping_mul(2_654_435_761))
-                .collect();
-            gpu.upload_32(upload, &pixels).unwrap();
-            let buffer = Buffer { base: upload.base, width: upload.width, psm: psm::CT32 };
-            for (n, &pixel) in pixels.iter().enumerate() {
-                let (x, y) =
-                    (upload.x + n as u32 % upload.columns, upload.y + n as u32 / upload.columns);
-                cpu.write(buffer, x, y, pixel, 0);
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut cpu = random_memory(&mut gpu, &mut rng);
+        for psm in FORMATS {
+            for _ in 0..3 {
+                let buffer = buffer(&mut rng, psm);
+                let rect = rect(&mut rng, psm, buffer.width);
+                let bits = bits_per_pixel(psm);
+                let count = rect.pixels() as u32;
+                let bytes = (count as usize * bits as usize).div_ceil(8);
+                let data: Vec<u8> = (0..bytes).map(|_| rng.next() as u8).collect();
+                // In two pieces, split where a byte starts.
+                let split = (count / 2) & !7;
+                let split_bytes = (split * bits / 8) as usize;
+                gpu.write_pixels(buffer, rect, 0, bits, &data[..split_bytes], split).unwrap();
+                let rest = &data[split_bytes..];
+                gpu.write_pixels(buffer, rect, split, bits, rest, count - split).unwrap();
+                for n in 0..count {
+                    let bit = u64::from(n) * u64::from(bits);
+                    let value = (0..u64::from(bits)).fold(0u64, |value, k| {
+                        let at = bit + k;
+                        value | (u64::from((data[(at / 8) as usize] >> (at % 8)) & 1) << k)
+                    });
+                    let (x, y) = (rect.x + n % rect.columns, rect.y + n / rect.columns);
+                    cpu.write(buffer, x, y, value as u32, 0);
+                }
+                let gpu_words = gpu.read_memory().unwrap();
+                let differing = gpu_words.iter().zip(cpu.words()).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "format {psm:#x}, {rect:?}, {buffer:?}");
             }
         }
-        let gpu_words = gpu.read_memory().unwrap();
-        let differing = gpu_words.iter().zip(cpu.words()).filter(|(a, b)| a != b).count();
-        assert_eq!(differing, 0, "words differing on {}", gpu.device());
+    }
+
+    #[test]
+    fn reads_match_the_cpu_in_every_format() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut rng = Rng(0x0fed_cba9_8765_4321);
+        let cpu = random_memory(&mut gpu, &mut rng);
+        for psm in FORMATS {
+            let buffer = buffer(&mut rng, psm);
+            let rect = rect(&mut rng, psm, buffer.width);
+            let pixels = gpu.read_pixels(buffer, rect).unwrap();
+            for (n, &pixel) in pixels.iter().enumerate() {
+                let (x, y) = (rect.x + n as u32 % rect.columns, rect.y + n as u32 / rect.columns);
+                assert_eq!(pixel, cpu.read(buffer, x, y), "format {psm:#x} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn copies_match_the_cpu_and_refuse_overlaps() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut rng = Rng(42);
+        let mut cpu = random_memory(&mut gpu, &mut rng);
+        let source = Buffer { base: 0, width: 10, psm: psm::CT32 };
+        let destination = Buffer { base: 0x2000, width: 4, psm: psm::Z32 };
+        let (from, to, size) = ((13, 7), (40, 90), (100, 50));
+        assert!(gpu.copy(source, from, destination, to, size).unwrap());
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let value = cpu.read(source, from.0 + x, from.1 + y);
+                cpu.write(destination, to.0 + x, to.1 + y, value, 0);
+            }
+        }
+        assert!(gpu.read_memory().unwrap() == cpu.words(), "copied like the CPU");
+        assert!(!gpu.copy(source, (0, 0), source, (8, 0), (64, 4)).unwrap(), "overlapping");
+        assert!(gpu.read_memory().unwrap() == cpu.words(), "and left alone");
+    }
+
+    #[test]
+    fn pages_cover_what_a_rectangle_touches() {
+        // CT32, 10 units wide: one line of pages is 10 pages.
+        let buffer = Buffer { base: 0, width: 10, psm: psm::CT32 };
+        let set = pages(buffer, Rect { x: 60, y: 30, columns: 10, rows: 4 });
+        // Columns 0 and 1 of page lines 0 and 1: pages 0, 1, 10, 11.
+        assert_eq!(set[0], (1 << 0) | (1 << 1) | (1 << 10) | (1 << 11));
+        assert!(set[1..].iter().all(|&word| word == 0));
+    }
+
+    #[test]
+    fn pages_move_between_the_cpu_and_the_gpu() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut rng = Rng(7);
+        let cpu: Vec<u32> = (0..WORDS).map(|_| rng.next() as u32).collect();
+        // Every third page, and a long run.
+        let mut set: Pages = [0; WORDS / PAGE_WORDS / 64];
+        for page in (0..WORDS / PAGE_WORDS).filter(|p| p % 3 == 0 || (100..140).contains(p)) {
+            set[page / 64] |= 1 << (page % 64);
+        }
+        gpu.write_pages(&cpu, &set).unwrap();
+        let on_gpu = gpu.read_memory().unwrap();
+        let mut back = vec![0u32; WORDS];
+        gpu.read_pages(&mut back, &set).unwrap();
+        for page in 0..WORDS / PAGE_WORDS {
+            let range = page * PAGE_WORDS..(page + 1) * PAGE_WORDS;
+            let sent = set[page / 64] & (1 << (page % 64)) != 0;
+            let expected: &[u32] = if sent { &cpu[range.clone()] } else { &[0; PAGE_WORDS] };
+            assert!(on_gpu[range.clone()] == *expected, "page {page} on the GPU");
+            assert!(!sent || back[range.clone()] == cpu[range], "page {page} read back");
+        }
     }
 }

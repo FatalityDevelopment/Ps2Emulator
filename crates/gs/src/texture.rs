@@ -71,9 +71,19 @@ pub(crate) enum Format {
 
 /// A decoded `TEX0` register.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Tex0(pub(crate) u64);
+pub struct Tex0(pub(crate) u64);
 
 impl Tex0 {
+    /// Wraps the raw register value.
+    pub const fn new(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// The raw register value.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
     /// Bits a `TEX2` write replaces: `PSM` and the CLUT fields.
     pub(crate) const TEX2_BITS: u64 = (0x3f << 20) | (!0 << 37);
     /// Bits that select how CLUT entries become colours: `PSM` (index
@@ -125,7 +135,7 @@ impl Tex0 {
     }
 
     /// Indexed (CLUT) texture formats: `T8`, `T4`, `T8H`, `T4HL`, `T4HH`.
-    fn indexed(self) -> bool {
+    pub(crate) fn indexed(self) -> bool {
         self.buffer().psm & 7 >= 3
     }
 
@@ -153,6 +163,9 @@ pub(crate) struct Clut {
     /// The `TEX0` fields and `TEXA` that `palette` was expanded for;
     /// `None` after a CLUT load.
     palette_key: Option<(u64, u64)>,
+    /// Counts palette expansions, so a renderer holding copies can tell
+    /// when `palette` changed.
+    generation: u64,
 }
 
 impl Default for Clut {
@@ -162,6 +175,7 @@ impl Default for Clut {
             cbp: [0; 2],
             palette: Box::new([0; 256]),
             palette_key: None,
+            generation: 0,
         }
     }
 }
@@ -215,6 +229,37 @@ impl Clut {
         self.load(tex0, texclut, memory);
     }
 
+    /// The pixels [`Clut::write_tex0`] would read from local memory for
+    /// this write: the buffer and the rectangle (x, y, columns, rows), or
+    /// `None` if it loads nothing. Changes nothing.
+    pub(crate) fn load_region(
+        &self,
+        tex0: Tex0,
+        texclut: u64,
+    ) -> Option<(Buffer, u32, u32, u32, u32)> {
+        if !tex0.indexed() {
+            return None;
+        }
+        match tex0.cld() {
+            1..=3 => {}
+            4 | 5 if self.cbp[(tex0.cld() - 4) as usize] != tex0.cbp() => {}
+            _ => return None,
+        }
+        let csm2 = tex0.csm2();
+        let width = if csm2 { (texclut & 0x3f) as u32 } else { 1 };
+        let buffer = Buffer { base: tex0.cbp(), width, psm: tex0.cpsm() };
+        let count = if tex0.eight_bit() { 256 } else { 16 };
+        Some(if csm2 {
+            let (cou, cov) =
+                (((texclut >> 6) & 0x3f) as u32 * 16, ((texclut >> 12) & 0x3ff) as u32);
+            (buffer, cou, cov, count, 1)
+        } else if tex0.eight_bit() {
+            (buffer, 0, 0, 16, 16)
+        } else {
+            (buffer, 0, 0, 8, 2)
+        })
+    }
+
     fn load(&mut self, tex0: Tex0, texclut: u64, memory: &LocalMemory) {
         self.palette_key = None;
         let count = if tex0.eight_bit() { 256 } else { 16 };
@@ -264,6 +309,14 @@ impl Clut {
             self.palette[index as usize] = expand(self.lookup(tex0, index), format, texa);
         }
         self.palette_key = Some(key);
+        self.generation += 1;
+    }
+
+    /// The expanded palette of `tex0` (see [`Clut::prepare`]) and a number
+    /// that changes whenever the palette does.
+    pub(crate) fn palette(&mut self, tex0: Tex0, texa: u64) -> (u64, &[u32; 256]) {
+        self.prepare(tex0, texa);
+        (self.generation, &self.palette)
     }
 
     /// The colour for `index`, in the CLUT's storage format.
@@ -331,7 +384,156 @@ enum Source {
     Expand(u8),
 }
 
+/// How a stored texel becomes a colour (see [`TextureSetup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureSource {
+    /// The stored value is the RGBA colour (`CT32`, and any other format
+    /// that is neither indexed nor 16 or 24 bits).
+    Raw,
+    /// An index into the expanded palette.
+    Indexed,
+    /// A 16-bit 5:5:5:1 colour, alpha from `TEXA`.
+    Expand16,
+    /// A 24-bit colour, alpha from `TEXA`.
+    Expand24,
+}
+
+/// One axis of `CLAMP`: the wrap mode (0 repeat, 1 clamp, 2 region clamp,
+/// 3 region repeat) and its `MIN` and `MAX` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapSetup {
+    /// The mode.
+    pub mode: u8,
+    /// `MINU`/`MINV`.
+    pub min: i32,
+    /// `MAXU`/`MAXV`.
+    pub max: i32,
+}
+
+/// Which filter a pixel uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterSetup {
+    /// The same for every pixel (`true` = bilinear).
+    Fixed(bool),
+    /// Bilinear if `|Q|` (the fixed-point plane value shifted down by 16
+    /// bits) reaches `threshold` (`magnify`), else `minify`.
+    ByQ {
+        /// The least `|Q|` that magnifies.
+        threshold: i64,
+        /// The magnification filter is bilinear.
+        magnify: bool,
+        /// The minification filter is bilinear.
+        minify: bool,
+    },
+}
+
+/// Texel indices read along one axis, inclusive: one range, or two when
+/// the primitive wraps around the texture's edge.
+pub type TexelRanges = [Option<(u32, u32)>; 2];
+
+/// A primitive's texture, decoded for per-pixel evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureSetup {
+    /// Where the texels are.
+    pub buffer: Buffer,
+    /// How they become colours.
+    pub source: TextureSource,
+    /// `TEXA`.
+    pub texa: u64,
+    /// `TEX0.TFX`.
+    pub tfx: u8,
+    /// `TEX0.TCC`.
+    pub tcc: bool,
+    /// Size in texels.
+    pub size: (u32, u32),
+    /// `CLAMP` for U and V.
+    pub wrap: [WrapSetup; 2],
+    /// Coordinates are `UV` texels, not `STQ`.
+    pub fst: bool,
+    /// The filter choice.
+    pub filter: FilterSetup,
+    /// Texels the primitive can read, for U then V (a superset; the whole
+    /// texture or wrap region when that is all that can be said).
+    pub region: [TexelRanges; 2],
+}
+
+impl TextureSetup {
+    /// The texels a primitive reads, from the texel indices it reaches on
+    /// each axis before wrapping (inclusive, the bilinear neighbour
+    /// included; `None` when nothing is known), through the wrap modes.
+    pub fn wrap_texels(&self, texels: Option<[(i64, i64); 2]>) -> [TexelRanges; 2] {
+        wrap_texels(self.size, self.wrap, texels)
+    }
+}
+
+/// [`TextureSetup::wrap_texels`] for a texture of `size` wrapping as `wrap`.
+fn wrap_texels(
+    size: (u32, u32),
+    wrap: [WrapSetup; 2],
+    texels: Option<[(i64, i64); 2]>,
+) -> [TexelRanges; 2] {
+    let axis = |n: usize| -> TexelRanges {
+        let size = i64::from(if n == 0 { size.0 } else { size.1 });
+        let WrapSetup { mode, min, max } = wrap[n];
+        let (min, max) = (i64::from(min), i64::from(max));
+        let whole = match mode {
+            0 | 1 => (0, size - 1),
+            2 => (min, max.max(min)),
+            // `(coord & MIN) | MAX` lies between MAX and MIN | MAX.
+            _ => (max, min | max),
+        };
+        let range = |(lo, hi): (i64, i64)| Some((lo as u32, hi as u32));
+        let Some((lo, hi)) = texels.map(|t| t[n]) else { return [range(whole), None] };
+        match mode {
+            0 if hi - lo + 1 < size => {
+                let (a, b) = (lo.rem_euclid(size), hi.rem_euclid(size));
+                if a <= b { [range((a, b)), None] } else { [range((a, size - 1)), range((0, b))] }
+            }
+            1 | 2 => [range((lo.clamp(whole.0, whole.1), hi.clamp(whole.0, whole.1))), None],
+            _ => [range(whole), None],
+        }
+    };
+    [axis(0), axis(1)]
+}
+
 impl Sampler {
+    /// The sampler as per-pixel evaluation needs it; `lod` is the
+    /// primitive's filter choice.
+    pub(crate) fn setup(&self, fst: bool, lod: Lod, region: [TexelRanges; 2]) -> TextureSetup {
+        let wrap = self.wrap.map(|(mode, min, max)| WrapSetup { mode: mode as u8, min, max });
+        TextureSetup {
+            buffer: self.buffer,
+            source: match self.source {
+                Source::Rgba => TextureSource::Raw,
+                Source::Indexed => TextureSource::Indexed,
+                Source::Expand(format) => match psm::bits_per_pixel(format) {
+                    16 => TextureSource::Expand16,
+                    24 => TextureSource::Expand24,
+                    _ => TextureSource::Raw,
+                },
+            },
+            texa: self.texa,
+            tfx: self.tfx as u8,
+            tcc: self.tcc,
+            size: (self.size.0 as u32, self.size.1 as u32),
+            wrap,
+            fst,
+            region,
+            filter: match lod {
+                Lod::Fixed(linear) => FilterSetup::Fixed(linear),
+                Lod::ByQ { threshold, magnify, minify } => {
+                    FilterSetup::ByQ { threshold, magnify, minify }
+                }
+            },
+        }
+    }
+
+    /// The texels a primitive reads (see [`TextureSetup::wrap_texels`]).
+    pub(crate) fn region(&self, texels: Option<[(i64, i64); 2]>) -> [TexelRanges; 2] {
+        let wrap = self.wrap.map(|(mode, min, max)| WrapSetup { mode: mode as u8, min, max });
+        wrap_texels((self.size.0 as u32, self.size.1 as u32), wrap, texels)
+    }
+
     /// The most specialised [`Fetch`] that reads this texture exactly as
     /// [`Texture::fetch`] does.
     pub(crate) fn format(&self) -> Format {
@@ -466,7 +668,7 @@ impl Texture<'_> {
         let wrapped = |texel: i32| wrap(texel, size, mode, min, max) as u32;
         if linear {
             // Texel centres sit at half coordinates.
-            let fixed = saturate(coord - 128);
+            let fixed = saturate(coord.saturating_sub(128));
             let texel = fixed >> 8;
             Tap {
                 first: wrapped(texel),

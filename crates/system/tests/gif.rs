@@ -73,7 +73,7 @@ fn store(system: &mut System, addr: u32, qwords: &[u128]) {
     }
 }
 
-fn pixel(system: &System, x: usize, y: usize) -> [u8; 4] {
+fn pixel(system: &mut System, x: usize, y: usize) -> [u8; 4] {
     let frame = system.bus.gs.frame().expect("display enabled");
     frame.rgba[(y * frame.width as usize + x) * 4..][..4].try_into().unwrap()
 }
@@ -91,9 +91,9 @@ fn gif_dma_normal_mode_draws_and_raises_finish() {
     system.bus.write32(GIF_CHCR, CHCR_STR);
     system.run(10).unwrap();
 
-    assert_eq!(pixel(&system, 8, 8), [0xff, 0, 0, 0xff]);
-    assert_eq!(pixel(&system, 11, 9), [0xff, 0, 0, 0xff]);
-    assert_eq!(pixel(&system, 12, 9), [0, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 8, 8), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 11, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 12, 9), [0, 0, 0, 0xff]);
     assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
     assert_ne!(system.bus.intc.stat() & (1 << Interrupt::Gs as u32), 0, "FINISH");
 }
@@ -113,7 +113,7 @@ fn gif_dma_source_chain_follows_tags() {
     system.bus.write32(GIF_TADR, 0x20000);
     system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
     system.run(10).unwrap();
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff]);
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn quadword_stores_to_the_gif_fifo_draw_directly() {
     for qword in sprite_packet(0xff << 32) {
         system.bus.write128(GIF_FIFO, qword); // green
     }
-    assert_eq!(pixel(&system, 10, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 10, 9), [0, 0xff, 0, 0xff]);
 }
 
 const D_STAT: u32 = 0x1000_e010;
@@ -170,7 +170,7 @@ fn gif_mfifo_drains_the_ring_as_spr_fills_it() {
     send_from_scratchpad(&mut system, first);
     assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "waiting for data");
     send_from_scratchpad(&mut system, rest);
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0xff, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff]);
     assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
     assert_eq!(system.bus.read32(GIF_TADR), system.bus.read32(SPR_FROM_MADR), "ring drained");
 }
@@ -191,7 +191,7 @@ fn gif_mode_m3r_holds_path3_and_shows_in_stat() {
 
     system.bus.write32(GIF_MODE, 0);
     system.run(10).unwrap();
-    assert_eq!(pixel(&system, 9, 9), [0xff, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff]);
     assert_eq!(system.bus.read32(GIF_STAT), 0);
 }
 
@@ -211,12 +211,12 @@ fn stall_control_holds_a_refs_tag_until_spr_from_passes_it() {
     system.run(10).unwrap();
     assert_ne!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "stalled");
     assert_ne!(system.bus.read32(D_STAT) & D_STAT_SIS, 0);
-    assert_eq!(pixel(&system, 9, 9), [0, 0, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0, 0xff]);
 
     // SPR_FROM writes the packet; STADR moves past it and the GIF resumes.
     system.bus.write32(SPR_FROM_MADR, data);
     send_from_scratchpad(&mut system, &packet);
     assert_eq!(system.bus.read32(STADR), data + 16 * packet.len() as u32);
-    assert_eq!(pixel(&system, 9, 9), [0, 0xff, 0, 0xff]);
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0xff, 0, 0xff]);
     assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
 }

@@ -10,13 +10,13 @@
 
 use crate::{
     draw::Draw,
-    memory::LocalMemory,
+    memory::{Buffer, LocalMemory},
     texture::{Clut, Tap, Tex0},
     transfer::Transfers,
 };
 
 /// Works on local memory for the front end, in the order the GS would.
-pub(crate) trait Renderer: std::fmt::Debug + Send {
+pub trait Renderer: std::fmt::Debug + Send {
     /// Draws a primitive. Returns `false` if it was skipped because it
     /// needs something not emulated yet.
     fn draw(&mut self, draw: &Draw) -> bool;
@@ -45,8 +45,10 @@ pub(crate) trait Renderer: std::fmt::Debug + Send {
     /// No transfer in progress.
     fn transfers_quiet(&self) -> bool;
 
-    /// Local memory as it is after everything submitted so far.
-    fn memory(&self) -> &LocalMemory;
+    /// Local memory as it is after everything submitted so far. Takes
+    /// `&mut self` because a renderer that keeps memory elsewhere (the
+    /// GPU) brings its CPU copy up to date first.
+    fn memory(&mut self) -> &LocalMemory;
 
     /// Mutable local memory, for the host (loading test images, restoring
     /// traces).
@@ -57,24 +59,37 @@ pub(crate) trait Renderer: std::fmt::Debug + Send {
     fn reset(&mut self);
 
     /// Everything the renderer holds, on the CPU (snapshots and copies).
-    fn to_cpu(&self) -> CpuRenderer;
-}
-
-impl Clone for Box<dyn Renderer> {
-    fn clone(&self) -> Self {
-        Box::new(self.to_cpu())
-    }
+    fn to_cpu(&mut self) -> CpuRenderer;
 }
 
 /// The software renderer: local memory, the CLUT and transfers on the
 /// CPU, primitives drawn by the rasterizer in [`crate::draw`].
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CpuRenderer {
+pub struct CpuRenderer {
     pub(crate) memory: LocalMemory,
     pub(crate) clut: Clut,
     pub(crate) transfers: Transfers,
     /// Scratch space for the per-column texture taps of a sprite.
     pub(crate) taps: Vec<Tap>,
+}
+
+impl CpuRenderer {
+    /// The pixels a `TEX0`/`TEX2` write with this `TEXCLUT` would load the
+    /// CLUT from: the buffer and the rectangle (x, y, columns, rows), or
+    /// `None` if it loads nothing.
+    pub fn clut_load_region(
+        &self,
+        tex0: Tex0,
+        texclut: u64,
+    ) -> Option<(Buffer, u32, u32, u32, u32)> {
+        self.clut.load_region(tex0, texclut)
+    }
+
+    /// The expanded palette of indexed texture `tex0` with `texa`, and a
+    /// number that changes whenever the palette does.
+    pub fn palette(&mut self, tex0: Tex0, texa: u64) -> (u64, &[u32; 256]) {
+        self.clut.palette(tex0, texa)
+    }
 }
 
 impl Renderer for CpuRenderer {
@@ -116,7 +131,7 @@ impl Renderer for CpuRenderer {
         self.transfers.quiet()
     }
 
-    fn memory(&self) -> &LocalMemory {
+    fn memory(&mut self) -> &LocalMemory {
         &self.memory
     }
 
@@ -129,7 +144,7 @@ impl Renderer for CpuRenderer {
         *self = Self { memory, ..Self::default() };
     }
 
-    fn to_cpu(&self) -> CpuRenderer {
+    fn to_cpu(&mut self) -> CpuRenderer {
         self.clone()
     }
 }

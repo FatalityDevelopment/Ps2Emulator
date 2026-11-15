@@ -1,0 +1,870 @@
+//! [`GpuRenderer`]: the GS's [`Renderer`] with local memory on the GPU.
+//!
+//! Two copies of local memory exist, the CPU renderer's and the GPU's,
+//! kept apart per 8 KiB page:
+//!
+//! - `gpu_dirty`: pages the GPU drew into since they were last read back;
+//!   the CPU copy is stale there. Anything the CPU renderer is about to
+//!   read first *pulls* those pages (one submission copying only them).
+//! - `cpu_dirty`: pages the CPU renderer wrote (transfers, the few
+//!   primitives it still draws) since they were last sent; the GPU copy is
+//!   stale there. A batch of draws first *pushes* those pages.
+//!
+//! The two sets never overlap: a CPU write pulls the pages it touches
+//! first, and the GPU only draws after a push.
+//!
+//! Drawing is queued as primitives and run as one batch on the GPU when
+//! something needs the result or would disturb it: every other operation
+//! that touches memory checks the pages involved against the ones pending
+//! draws write or sample ([`GpuRenderer::flush_if_busy`]). Uploads and
+//! local copies are the CPU renderer's own code on its copy, which is the
+//! cheapest way to get the exact semantics (partial pixels, wrapping,
+//! every format); the pages go to the GPU with the next batch. Primitives
+//! the GPU cannot draw (points, lines, a primitive sampling what it
+//! writes) and every draw while a transfer is in progress go to the CPU
+//! renderer too, in order.
+//!
+//! A lost device or failed submission panics: the [`Renderer`] interface
+//! has no way to report it and there is nothing to continue with.
+
+use ps2_gs::{
+    draw::{Draw, Primitive, Setup},
+    memory::{Buffer, psm},
+    renderer::{CpuRenderer, Renderer},
+    texture::Tex0,
+};
+
+use crate::{Error, Gpu, Pages, Rect, WORDS, pages};
+
+/// Every page.
+const ALL: Pages = [!0; WORDS / 2048 / 64];
+/// No page.
+const NONE: Pages = [0; WORDS / 2048 / 64];
+
+fn any(set: &Pages) -> bool {
+    set.iter().any(|&word| word != 0)
+}
+
+fn overlap(a: &Pages, b: &Pages) -> bool {
+    a.iter().zip(b).any(|(a, b)| a & b != 0)
+}
+
+fn add(set: &mut Pages, more: &Pages) {
+    for (a, b) in set.iter_mut().zip(more) {
+        *a |= b;
+    }
+}
+
+/// The pages a rectangle of `buffer` touches (none if it is empty).
+fn rect_pages(buffer: Buffer, rect: Rect) -> Pages {
+    if rect.columns == 0 || rect.rows == 0 { NONE } else { pages(buffer, rect) }
+}
+
+/// `BITBLTBUF`, `TRXPOS` and `TRXREG` as the front end wrote them.
+#[derive(Debug, Clone, Copy, Default)]
+struct TransferRegisters {
+    bitbltbuf: u64,
+    trxpos: u64,
+    trxreg: u64,
+}
+
+impl TransferRegisters {
+    fn field(value: u64, shift: u32, mask: u64) -> u32 {
+        ((value >> shift) & mask) as u32
+    }
+
+    /// The destination buffer and rectangle of a host→local or
+    /// local→local transfer.
+    fn destination(self) -> (Buffer, Rect) {
+        let f = Self::field;
+        let buffer = Buffer {
+            base: f(self.bitbltbuf, 32, 0x3fff),
+            width: f(self.bitbltbuf, 48, 0x3f),
+            psm: f(self.bitbltbuf, 56, 0x3f) as u8,
+        };
+        let rect = Rect {
+            x: f(self.trxpos, 32, 0x7ff),
+            y: f(self.trxpos, 48, 0x7ff),
+            columns: f(self.trxreg, 0, 0xfff),
+            rows: f(self.trxreg, 32, 0xfff),
+        };
+        (buffer, rect)
+    }
+
+    /// The source buffer and rectangle of a local→local or local→host
+    /// transfer.
+    fn source(self) -> (Buffer, Rect) {
+        let f = Self::field;
+        let buffer = Buffer {
+            base: f(self.bitbltbuf, 0, 0x3fff),
+            width: f(self.bitbltbuf, 16, 0x3f),
+            psm: f(self.bitbltbuf, 24, 0x3f) as u8,
+        };
+        let rect = Rect {
+            x: f(self.trxpos, 0, 0x7ff),
+            y: f(self.trxpos, 16, 0x7ff),
+            columns: f(self.trxreg, 0, 0xfff),
+            rows: f(self.trxreg, 32, 0xfff),
+        };
+        (buffer, rect)
+    }
+}
+
+/// The GS renderer with local memory on a GPU.
+#[derive(Debug)]
+pub struct GpuRenderer {
+    cpu: CpuRenderer,
+    gpu: Gpu,
+    /// Pages the GPU wrote that the CPU copy lacks.
+    gpu_dirty: Pages,
+    /// Pages the CPU wrote that the GPU copy lacks.
+    cpu_dirty: Pages,
+    registers: TransferRegisters,
+    /// Pages the active host→local transfer writes.
+    transfer_pages: Pages,
+    /// Primitives queued for the GPU, drawn in order before anything else
+    /// touches the pages they use.
+    pending: Vec<(Primitive, u32)>,
+    /// The palettes the pending primitives index, and the CLUT generation
+    /// of the last one (so a palette is only copied when it changed).
+    palettes: Vec<[u32; 256]>,
+    palette_generation: Option<u64>,
+    /// Pages the pending primitives write.
+    written: Pages,
+    /// And the pages their textures read.
+    sampled: Pages,
+    /// Primitives drawn on the GPU.
+    gpu_draws: u64,
+}
+
+impl GpuRenderer {
+    /// A renderer on the best Vulkan device, starting from `cpu`'s memory,
+    /// CLUT and transfer state.
+    pub fn new(mut cpu: CpuRenderer) -> Result<Self, Error> {
+        let mut gpu = Gpu::new()?;
+        gpu.write_memory(Renderer::memory(&mut cpu).words())?;
+        Ok(Self {
+            cpu,
+            gpu,
+            gpu_dirty: NONE,
+            cpu_dirty: NONE,
+            registers: TransferRegisters::default(),
+            transfer_pages: NONE,
+            pending: Vec::new(),
+            palettes: Vec::new(),
+            palette_generation: None,
+            written: NONE,
+            sampled: NONE,
+            gpu_draws: 0,
+        })
+    }
+
+    /// The device's name.
+    pub fn device(&self) -> &str {
+        self.gpu.device()
+    }
+
+    /// Primitives drawn on the GPU so far.
+    pub fn gpu_draws(&self) -> u64 {
+        self.gpu_draws
+    }
+
+    /// Queues a primitive for the GPU, or returns `false` if it has to go
+    /// to the CPU. The GPU runs the pixels of a primitive concurrently, so
+    /// one sampling pages it writes itself (feedback) is split into bands
+    /// of rows that do not ([`GpuRenderer::queue_rows`]). Primitives of a
+    /// batch run concurrently too and only keep their order per pixel, so
+    /// the batch is drawn first if this one samples pages an earlier one
+    /// writes, or writes pages an earlier one samples.
+    fn queue(&mut self, primitive: Primitive) -> bool {
+        let (written, read) = Self::primitive_pages(&primitive);
+        if overlap(&read, &written) {
+            return self.queue_rows(primitive);
+        }
+        // Read after write, and write after read: pixels of one batch run
+        // concurrently, so either order needs the batch drawn first.
+        if overlap(&read, &self.written) || overlap(&written, &self.sampled) {
+            self.flush_draws();
+        }
+        add(&mut self.sampled, &read);
+        add(&mut self.written, &written);
+        let palette = match primitive.palette {
+            Some((tex0, texa)) => {
+                let (generation, palette) = self.cpu.palette(tex0, texa);
+                if self.palette_generation != Some(generation) {
+                    self.palettes.push(*palette);
+                    self.palette_generation = Some(generation);
+                }
+                self.palettes.len() as u32 - 1
+            }
+            None => 0,
+        };
+        self.pending.push((primitive, palette));
+        if self.palettes.len() >= crate::draw::PALETTES {
+            self.flush_draws();
+        }
+        true
+    }
+
+    /// Queues a primitive that samples pages it writes as bands of rows
+    /// that do not, top to bottom (the CPU's order), halving bands until
+    /// they are free of feedback; `false` if a single row still is (the
+    /// CPU renderer then draws the whole primitive).
+    fn queue_rows(&mut self, primitive: Primitive) -> bool {
+        let mut bands = Vec::new();
+        let [_, top, _, bottom] = primitive.bounds;
+        if !Self::bands(&primitive, top, bottom, &mut bands) {
+            return false;
+        }
+        for band in bands {
+            let queued = self.queue(band);
+            debug_assert!(queued, "bands are free of feedback");
+        }
+        true
+    }
+
+    /// Appends to `bands` rows `top..=bottom` of `primitive` as bands that
+    /// sample none of the pages they write; `false` if impossible.
+    fn bands(primitive: &Primitive, top: i32, bottom: i32, bands: &mut Vec<Primitive>) -> bool {
+        let Some(band) = primitive.rows(top, bottom) else { return false };
+        let (written, read) = Self::primitive_pages(&band);
+        if !overlap(&read, &written) {
+            bands.push(band);
+            return true;
+        }
+        if top == bottom {
+            return false;
+        }
+        let middle = top + (bottom - top) / 2;
+        Self::bands(primitive, top, middle, bands)
+            && Self::bands(primitive, middle + 1, bottom, bands)
+    }
+
+    /// Does a local→local copy on the GPU when that saves reading pages
+    /// back (the source or destination was drawn on the GPU) and the
+    /// parallel copy is exact (same pixel size, no shared page); returns
+    /// whether it did.
+    fn gpu_copy(&mut self) -> bool {
+        let (source, from) = self.registers.source();
+        let (destination, to) = self.registers.destination();
+        let bits = psm::bits_per_pixel;
+        if from.pixels() == 0 || bits(source.psm) != bits(destination.psm) {
+            return false;
+        }
+        let (read, written) = (rect_pages(source, from), rect_pages(destination, to));
+        let mut both = read;
+        add(&mut both, &written);
+        if !overlap(&both, &self.gpu_dirty) && !overlap(&both, &self.written) {
+            return false;
+        }
+        // Pending draws touching either side come first, and the GPU needs
+        // what the CPU wrote there.
+        self.flush_if_busy(&both);
+        self.push();
+        let copied = self
+            .gpu
+            .copy(source, (from.x, from.y), destination, (to.x, to.y), (from.columns, from.rows))
+            .expect("GPU copy");
+        if !copied {
+            return false;
+        }
+        add(&mut self.gpu_dirty, &written);
+        // The CPU renderer's transfer state is idle, as after a copy.
+        self.cpu.start_transfer(3);
+        true
+    }
+
+    /// The pages a primitive writes, and the pages its texture reads.
+    fn primitive_pages(primitive: &Primitive) -> (Pages, Pages) {
+        let [left, top, right, bottom] = primitive.bounds;
+        let rect = Rect {
+            x: left as u32,
+            y: top as u32,
+            columns: (right - left + 1) as u32,
+            rows: (bottom - top + 1) as u32,
+        };
+        let mut written = pages(primitive.ops.frame, rect);
+        if primitive.ops.depth.is_some_and(|(_, _, write)| write) {
+            add(&mut written, &pages(primitive.ops.depth_buffer, rect));
+        }
+        let mut read = NONE;
+        if let Some(texture) = &primitive.texture {
+            let [columns, rows] = texture.region;
+            for (x0, x1) in columns.into_iter().flatten() {
+                for (y0, y1) in rows.into_iter().flatten() {
+                    let rect = Rect { x: x0, y: y0, columns: x1 - x0 + 1, rows: y1 - y0 + 1 };
+                    add(&mut read, &pages(texture.buffer, rect));
+                }
+            }
+        }
+        (written, read)
+    }
+
+    /// Draws the queued primitives, after sending the pages the CPU wrote.
+    fn flush_draws(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.push();
+        self.gpu.draw(&self.pending, &self.palettes).expect("GPU draw");
+        self.gpu_draws += self.pending.len() as u64;
+        self.pending.clear();
+        self.palettes.clear();
+        self.palette_generation = None;
+        add(&mut self.gpu_dirty, &self.written);
+        self.written = NONE;
+        self.sampled = NONE;
+    }
+
+    /// Draws the queued primitives if they write or sample any of `set`.
+    fn flush_if_busy(&mut self, set: &Pages) {
+        if overlap(set, &self.written) || overlap(set, &self.sampled) {
+            self.flush_draws();
+        }
+    }
+
+    /// Sends the pages the CPU wrote to the GPU.
+    fn push(&mut self) {
+        if any(&self.cpu_dirty) {
+            let words = Renderer::memory(&mut self.cpu).words();
+            self.gpu.write_pages(words, &self.cpu_dirty).expect("GPU memory upload");
+            self.cpu_dirty = NONE;
+        }
+    }
+
+    /// Brings the CPU copy of the pages in `set` up to date.
+    fn cpu_read(&mut self, set: &Pages) {
+        if overlap(set, &self.written) {
+            self.flush_draws();
+        }
+        let need: Pages = std::array::from_fn(|n| set[n] & self.gpu_dirty[n]);
+        if any(&need) {
+            let words = Renderer::memory_mut(&mut self.cpu).raw_words_mut();
+            self.gpu.read_pages(words, &need).expect("GPU memory read back");
+            for (dirty, done) in self.gpu_dirty.iter_mut().zip(&need) {
+                *dirty &= !done;
+            }
+        }
+    }
+
+    /// Prepares the CPU renderer to write the pages in `set` (reading
+    /// them too: pixels share words): pending draws using them are drawn,
+    /// the pages are current, and they will be sent to the GPU.
+    fn cpu_write(&mut self, set: &Pages) {
+        self.flush_if_busy(set);
+        self.cpu_read(set);
+        add(&mut self.cpu_dirty, set);
+    }
+
+    /// The pages a primitive the CPU draws may write: the frame and depth
+    /// buffers inside the scissor.
+    fn draw_pages(draw: &Draw) -> Pages {
+        let r = draw.registers();
+        let f = TransferRegisters::field;
+        let width = f(r.frame, 16, 0x3f);
+        let rect = Rect {
+            x: f(r.scissor, 0, 0x7ff),
+            y: f(r.scissor, 32, 0x7ff),
+            columns: (f(r.scissor, 16, 0x7ff) + 1).saturating_sub(f(r.scissor, 0, 0x7ff)),
+            rows: (f(r.scissor, 48, 0x7ff) + 1).saturating_sub(f(r.scissor, 32, 0x7ff)),
+        };
+        let frame =
+            Buffer { base: f(r.frame, 0, 0x1ff) * 32, width, psm: f(r.frame, 24, 0x3f) as u8 };
+        let depth = Buffer {
+            base: f(r.zbuf, 0, 0x1ff) * 32,
+            width,
+            psm: psm::Z32 | f(r.zbuf, 24, 0xf) as u8,
+        };
+        let mut set = rect_pages(frame, rect);
+        add(&mut set, &rect_pages(depth, rect));
+        set
+    }
+}
+
+impl Renderer for GpuRenderer {
+    fn draw(&mut self, draw: &Draw) -> bool {
+        // While a transfer is in progress, draws and the transfer's data
+        // interleave exactly as on the CPU.
+        // What the CPU renderer will touch if it has to draw this.
+        let (mut reads, mut writes) = (ALL, Self::draw_pages(draw));
+        match draw.setup() {
+            Setup::Nothing => return true,
+            Setup::Primitive(primitive) => {
+                if self.cpu.transfers_quiet() && self.queue(primitive) {
+                    return true;
+                }
+                let (written, read) = Self::primitive_pages(&primitive);
+                writes = written;
+                reads = written;
+                add(&mut reads, &read);
+            }
+            Setup::Unsupported => {}
+        }
+        self.cpu_read(&reads);
+        let drawn = self.cpu.draw(draw);
+        if drawn {
+            add(&mut self.cpu_dirty, &writes);
+        }
+        drawn
+    }
+
+    fn write_tex0(&mut self, tex0: Tex0, texclut: u64) {
+        // A CLUT load reads a few pixels.
+        if let Some((buffer, x, y, columns, rows)) = self.cpu.clut_load_region(tex0, texclut) {
+            self.cpu_read(&rect_pages(buffer, Rect { x, y, columns, rows }));
+        }
+        self.cpu.write_tex0(tex0, texclut);
+    }
+
+    fn set_transfer_register(&mut self, register: u8, value: u64) {
+        use ps2_gs::draw::reg;
+        match register {
+            reg::BITBLTBUF => self.registers.bitbltbuf = value,
+            reg::TRXPOS => self.registers.trxpos = value,
+            reg::TRXREG => self.registers.trxreg = value,
+            _ => {}
+        }
+        self.cpu.set_transfer_register(register, value);
+    }
+
+    fn start_transfer(&mut self, direction: u64) {
+        let mut touched = NONE;
+        self.transfer_pages = NONE;
+        match direction & 3 {
+            0 => {
+                let (buffer, rect) = self.registers.destination();
+                touched = rect_pages(buffer, rect);
+                self.transfer_pages = touched;
+            }
+            2 => {
+                if self.gpu_copy() {
+                    return;
+                }
+                let (buffer, rect) = self.registers.destination();
+                touched = rect_pages(buffer, rect);
+                let (buffer, rect) = self.registers.source();
+                add(&mut touched, &rect_pages(buffer, rect));
+            }
+            1 => {
+                let (buffer, rect) = self.registers.source();
+                self.cpu_read(&rect_pages(buffer, rect));
+            }
+            _ => {}
+        }
+        // A copy writes only its destination, but reading the source
+        // needs it current; marking both for the GPU is harmless.
+        if any(&touched) {
+            self.cpu_write(&touched);
+        }
+        self.cpu.start_transfer(direction);
+    }
+
+    fn write_transfer(&mut self, bytes: &[u8]) {
+        // Data lands on pages a batch may have sent already.
+        if any(&self.transfer_pages) {
+            add(&mut self.cpu_dirty, &self.transfer_pages);
+        }
+        self.cpu.write_transfer(bytes);
+    }
+
+    fn download_qwords(&self) -> u32 {
+        self.cpu.download_qwords()
+    }
+
+    fn read_download(&mut self) -> Option<u128> {
+        self.cpu.read_download()
+    }
+
+    fn transfers_quiet(&self) -> bool {
+        self.cpu.transfers_quiet()
+    }
+
+    fn memory(&mut self) -> &ps2_gs::LocalMemory {
+        self.cpu_read(&ALL);
+        self.cpu.memory()
+    }
+
+    fn memory_mut(&mut self) -> &mut ps2_gs::LocalMemory {
+        self.cpu_write(&ALL);
+        self.cpu.memory_mut()
+    }
+
+    fn reset(&mut self) {
+        self.flush_draws();
+        self.cpu.reset();
+        self.registers = TransferRegisters::default();
+        self.transfer_pages = NONE;
+    }
+
+    fn to_cpu(&mut self) -> CpuRenderer {
+        self.cpu_read(&ALL);
+        self.cpu.to_cpu()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ps2_gs::{Gs, draw::reg};
+
+    use super::*;
+
+    /// A GS on the GPU renderer, or `None` (with a note) without Vulkan.
+    fn gpu_gs() -> Option<Gs> {
+        let mut gs = Gs::default();
+        match gs.set_renderer(|cpu| GpuRenderer::new(cpu).map(|r| Box::new(r) as Box<dyn Renderer>))
+        {
+            Ok(()) => Some(gs),
+            Err(error) => {
+                eprintln!("skipped: {error}");
+                None
+            }
+        }
+    }
+
+    /// Sets up a host→local transfer of `width × height` pixels of `psm`
+    /// at (`x`, `y`) of a buffer at block `base`, `units` wide.
+    fn begin(gs: &mut Gs, base: u64, units: u64, psm: u8, (x, y): (u64, u64), (w, h): (u64, u64)) {
+        gs.write_register(reg::BITBLTBUF, (u64::from(psm) << 56) | (units << 48) | (base << 32));
+        gs.write_register(reg::TRXPOS, (y << 48) | (x << 32));
+        gs.write_register(reg::TRXREG, (h << 32) | w);
+        gs.write_register(reg::TRXDIR, 0);
+    }
+
+    fn send(gs: &mut Gs, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            gs.write_register(reg::HWREG, u64::from_le_bytes(word));
+        }
+    }
+
+    /// Runs `script` on a CPU GS and a GPU one and compares local memory.
+    fn same_memory(script: impl Fn(&mut Gs)) {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        script(&mut cpu);
+        script(&mut gpu);
+        assert!(cpu.memory().words() == gpu.memory().words(), "memory differs");
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|n| (n as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn uploads_in_every_format_match_the_cpu() {
+        for psm in [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z24,
+            psm::Z16,
+            psm::Z16S,
+        ] {
+            same_memory(|gs| {
+                let (w, h) = (100, 37);
+                let bytes = (w * h * u64::from(psm::bits_per_pixel(psm))).div_ceil(8) as usize;
+                begin(gs, 0x100, 4, psm, (13, 5), (w, h));
+                send(gs, &pattern(bytes + 8, psm));
+                assert!(gs.memory().words().iter().any(|&word| word != 0));
+            });
+        }
+    }
+
+    #[test]
+    fn a_cut_upload_leaves_what_the_cpu_would() {
+        // Memory is read half way through, then the transfer carries on
+        // and another one replaces it.
+        same_memory(|gs| {
+            begin(gs, 0, 2, psm::CT32, (0, 0), (64, 8));
+            send(gs, &pattern(700, 1));
+            let _ = gs.memory().words()[0];
+            send(gs, &pattern(2000, 2));
+            begin(gs, 0, 2, psm::CT24, (3, 3), (50, 20));
+            send(gs, &pattern(100, 3));
+            begin(gs, 0x40, 2, psm::T8, (0, 0), (64, 8));
+            send(gs, &pattern(512, 4));
+        });
+    }
+
+    #[test]
+    fn transfers_the_shaders_refuse_still_match() {
+        // Wider than the buffer, and wrapping onto itself.
+        same_memory(|gs| {
+            begin(gs, 0, 1, psm::CT32, (10, 0), (100, 4));
+            send(gs, &pattern(1600, 5));
+            begin(gs, 0, 1, psm::CT32, (0, 0), (64, 300));
+            send(gs, &pattern(64 * 300 * 4, 6));
+        });
+    }
+
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Random registers and primitives: untextured triangles, strips,
+    /// fans and sprites through every pixel operation, into every frame
+    /// and depth format.
+    fn scene(gs: &mut Gs, seed: u64) {
+        let mut rng = Rng(seed);
+        let words: Vec<u32> = (0..ps2_gs::memory::WORDS).map(|_| rng.next() as u32).collect();
+        gs.memory_mut().load_words(&words);
+        let frame_psm = [psm::CT32, psm::CT24, psm::CT16, psm::CT16S][rng.below(4) as usize];
+        let depth_psm = [0, 1, 2, 0xa][rng.below(4) as usize];
+        let mask = if rng.below(3) == 0 { rng.next() & 0xffff_ffff } else { 0 };
+        gs.write_register(reg::FRAME_1, (u64::from(frame_psm) << 24) | (4 << 16) | (mask << 32));
+        gs.write_register(reg::ZBUF_1, 64 | (depth_psm << 24) | (rng.below(4) / 3) << 32);
+        gs.write_register(reg::SCISSOR_1, 3 | (250 << 16) | (5 << 32) | (240 << 48));
+        let ate = rng.below(2);
+        let test = ate
+            | (rng.below(8) << 1)
+            | (rng.below(256) << 4)
+            | (rng.below(4) << 12)
+            | (rng.below(3) / 2) << 14
+            | (rng.below(2) << 15)
+            | (u64::from(rng.below(5) != 0) << 16)
+            | (rng.below(4) << 17);
+        gs.write_register(reg::TEST_1, test);
+        gs.write_register(reg::ALPHA_1, rng.below(256) | (rng.below(256) << 32));
+        gs.write_register(reg::COLCLAMP, rng.below(2));
+        gs.write_register(reg::PABE, rng.below(2));
+        gs.write_register(reg::FBA_1, rng.below(2));
+        gs.write_register(reg::FOGCOL, rng.next() & 0xff_ffff);
+        gs.write_register(reg::PRMODECONT, 1);
+        // A texture in any format, sometimes right where the frame is
+        // drawn (render to texture), with random filtering, wrapping and
+        // palette loads.
+        let formats = [
+            psm::CT32,
+            psm::CT24,
+            psm::CT16,
+            psm::CT16S,
+            psm::T8,
+            psm::T4,
+            psm::T8H,
+            psm::T4HL,
+            psm::T4HH,
+            psm::Z32,
+            psm::Z24,
+            psm::Z16,
+            psm::Z16S,
+        ];
+        let texture_psm = u64::from(formats[rng.below(formats.len() as u64) as usize]);
+        let base = if rng.below(4) == 0 { 0 } else { rng.below(0x3000) };
+        let tex0 = base
+            | (1 + rng.below(8)) << 14
+            | texture_psm << 20
+            | rng.below(9) << 26
+            | rng.below(9) << 30
+            | rng.below(2) << 34
+            | rng.below(4) << 35
+            | rng.below(0x3000) << 37
+            | [0, 1, 2, 0xa][rng.below(4) as usize] << 51
+            | (rng.below(4) / 3) << 55
+            | rng.below(32) << 56
+            | [1, 1, 2, 3, 4, 5][rng.below(6) as usize] << 61;
+        gs.write_register(reg::TEX0_1, tex0);
+        gs.write_register(reg::TEX1_1, rng.next() & 0xfff_0000_01ff);
+        let clamp = if rng.below(2) == 0 { rng.below(16) } else { rng.next() & 0xf_ffff_ffff };
+        gs.write_register(reg::CLAMP_1, clamp);
+        gs.write_register(reg::TEXA, rng.below(256) | rng.below(2) << 15 | rng.below(256) << 32);
+        gs.write_register(reg::TEXCLUT, rng.below(64) | rng.below(64) << 6 | rng.below(64) << 12);
+        for _ in 0..40 {
+            let kind = [0, 1, 2, 3, 3, 3, 4, 5, 6][rng.below(9) as usize];
+            let attributes = rng.below(2) << 3
+                | rng.below(2) << 4
+                | rng.below(2) << 5
+                | rng.below(2) << 6
+                | rng.below(2) << 8;
+            let fst = attributes & (1 << 8) != 0;
+            gs.write_register(reg::PRIM, kind | attributes);
+            let vertices = if kind == 6 { 2 } else { 3 + rng.below(3) };
+            for _ in 0..vertices {
+                let channel = |rng: &mut Rng| if rng.below(4) == 0 { 0xff } else { rng.below(256) };
+                let rgba = channel(&mut rng)
+                    | channel(&mut rng) << 8
+                    | channel(&mut rng) << 16
+                    | rng.below(256) << 24;
+                // Q goes in with the colour; texel coordinates are floats,
+                // mostly inside the texture, sometimes far outside.
+                let float = |rng: &mut Rng| {
+                    let range = if rng.below(8) == 0 { 40.0 } else { 1.5 };
+                    ((rng.below(2000) as f32 / 1000.0 - 0.25) * range).to_bits()
+                };
+                let q = if rng.below(8) == 0 {
+                    0
+                } else {
+                    (0.5 + rng.below(1000) as f32 / 400.0).to_bits()
+                };
+                gs.write_register(reg::RGBAQ, rgba | u64::from(q) << 32);
+                if fst {
+                    gs.write_register(reg::UV, rng.below(1 << 14) | rng.below(1 << 14) << 16);
+                } else {
+                    gs.write_register(
+                        reg::ST,
+                        u64::from(float(&mut rng)) | u64::from(float(&mut rng)) << 32,
+                    );
+                }
+                let x = rng.below(300 * 16);
+                let y = rng.below(280 * 16);
+                let z = rng.below(1 << 24);
+                gs.write_register(reg::XYZF2, x | y << 16 | z << 32 | rng.below(256) << 56);
+            }
+        }
+    }
+
+    #[test]
+    fn untextured_primitives_match_the_cpu() {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        for seed in 1..=16u64 {
+            scene(&mut cpu, seed * 0x9e37_79b9);
+            scene(&mut gpu, seed * 0x9e37_79b9);
+            let (a, b) = (cpu.memory().words(), gpu.memory().words());
+            let differing = a.iter().zip(b).filter(|(a, b)| a != b).count();
+            assert_eq!(differing, 0, "scene {seed}");
+        }
+    }
+
+    #[test]
+    fn colour_planes_clamp_whatever_their_low_word() {
+        use ps2_gs::draw::{PixelOps, PlaneSetup};
+        let Ok(mut gpu) = crate::Gpu::new() else { return };
+        let plane = |origin: i64| PlaneSetup { origin, dx: 0, dy: 0 };
+        let primitive = Primitive {
+            bounds: [0, 0, 0, 0],
+            edges: None,
+            line: None,
+            planes: [
+                plane((1 << 31) + (100 << 16)),
+                plane(-(1 << 40)),
+                plane(7 << 16),
+                plane(200 << 16),
+                plane(0),
+                plane(0),
+                plane(0),
+                plane(0),
+                plane(0),
+            ],
+            texture: None,
+            palette: None,
+            ops: PixelOps {
+                frame: Buffer { base: 0, width: 1, psm: psm::CT32 },
+                depth_buffer: Buffer { base: 0, width: 1, psm: psm::Z32 },
+                frame_mask: 0,
+                alpha_test: None,
+                destination_alpha: None,
+                depth: None,
+                alpha: 0,
+                fba: false,
+                fogcol: None,
+                blend: false,
+                pabe: false,
+                colclamp: false,
+            },
+        };
+        // Bit 31 of a plane's low word set (a sign-extension trap), a
+        // huge negative value, an exact one and an alpha.
+        gpu.draw(&[(primitive, 0)], &[]).unwrap();
+        let words = gpu.read_memory().unwrap();
+        assert_eq!(words[0], 0xc8_07_00_ff);
+    }
+
+    /// Draws, uploads, local copies and downloads mixed on the same pages,
+    /// an upload even cut by a draw half way: returns what was downloaded.
+    fn mixed(gs: &mut Gs, seed: u64) -> Vec<u128> {
+        let mut rng = Rng(seed);
+        let words: Vec<u32> = (0..ps2_gs::memory::WORDS).map(|_| rng.next() as u32).collect();
+        gs.memory_mut().load_words(&words);
+        let frame_psm = if rng.below(2) == 0 { psm::CT32 } else { psm::CT16 };
+        gs.write_register(reg::FRAME_1, (u64::from(frame_psm) << 24) | (4 << 16));
+        gs.write_register(reg::SCISSOR_1, 255 << 16 | 127 << 48);
+        gs.write_register(reg::PRMODECONT, 1);
+        let mut downloaded = Vec::new();
+        for _ in 0..60 {
+            match rng.below(5) {
+                0 | 1 => {
+                    gs.write_register(reg::PRIM, 3 | rng.below(2) << 6);
+                    gs.write_register(reg::ALPHA_1, 0x44);
+                    for _ in 0..3 {
+                        gs.write_register(reg::RGBAQ, rng.next() & 0xffff_ffff);
+                        let (x, y) = (rng.below(280 * 16), rng.below(140 * 16));
+                        gs.write_register(reg::XYZF2, x | y << 16);
+                    }
+                }
+                2 => {
+                    let psm = [psm::CT32, psm::CT16, psm::T8][rng.below(3) as usize];
+                    let (w, h) = (1 + rng.below(100), 1 + rng.below(40));
+                    let bytes = (w * h * u64::from(psm::bits_per_pixel(psm))).div_ceil(8) as usize;
+                    begin(gs, 0, 4, psm, (rng.below(150), rng.below(80)), (w, h));
+                    let data = pattern(bytes, rng.next() as u8);
+                    let cut = if rng.below(3) == 0 { bytes / 2 } else { bytes };
+                    send(gs, &data[..cut]);
+                    if cut < bytes {
+                        gs.write_register(reg::PRIM, 6);
+                        gs.write_register(reg::RGBAQ, 0x8000_ff00);
+                        gs.write_register(reg::XYZF2, (60 * 16) | (30 * 16) << 16);
+                        gs.write_register(reg::XYZF2, (90 * 16) | (50 * 16) << 16);
+                        send(gs, &data[cut..]);
+                    }
+                }
+                3 => {
+                    // Local to local, between formats of the same size.
+                    let at = |rng: &mut Rng| (rng.below(150), rng.below(70));
+                    let (sx, sy) = at(&mut rng);
+                    let (dx, dy) = at(&mut rng);
+                    gs.write_register(
+                        reg::BITBLTBUF,
+                        (4 << 16)
+                            | (u64::from(frame_psm) << 24)
+                            | (4 << 48)
+                            | u64::from(frame_psm) << 56,
+                    );
+                    gs.write_register(reg::TRXPOS, sx | sy << 16 | dx << 32 | dy << 48);
+                    gs.write_register(reg::TRXREG, 40 | 30 << 32);
+                    gs.write_register(reg::TRXDIR, 2);
+                }
+                _ => {
+                    gs.write_register(reg::BITBLTBUF, (4 << 16) | (u64::from(frame_psm) << 24));
+                    gs.write_register(reg::TRXPOS, rng.below(100) | rng.below(60) << 16);
+                    gs.write_register(reg::TRXREG, 33 | 20 << 32);
+                    gs.write_register(reg::TRXDIR, 1);
+                    while gs.download_qwords() > 0 {
+                        downloaded.push(gs.read_download());
+                    }
+                }
+            }
+        }
+        downloaded
+    }
+
+    #[test]
+    fn mixed_draws_and_transfers_match_the_cpu() {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        for seed in 1..=12u64 {
+            let (a, b) = (mixed(&mut cpu, seed * 77), mixed(&mut gpu, seed * 77));
+            assert!(a == b, "downloads, scene {seed}");
+            assert!(cpu.memory().words() == gpu.memory().words(), "memory, scene {seed}");
+        }
+    }
+}
