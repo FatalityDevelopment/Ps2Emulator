@@ -14,7 +14,7 @@ use crate::pixel::{self, AlphaFail};
 use crate::renderer::{CpuRenderer, Renderer};
 use crate::texture::{
     AnyFormat, Clut, Fetch, Format, Indexed8, Lod, Rgba16, Rgba32, Sampler, Tap, Tex0, Texture,
-    TextureState,
+    TextureSetup, TextureState,
 };
 
 /// General-purpose register addresses (A+D / REGLIST).
@@ -231,7 +231,7 @@ fn whole(fixed: i64, max: i64) -> i64 {
 
 /// A vertex in window coordinates (12.4 fixed point) with its attributes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Vertex {
+pub struct Vertex {
     x: i32,
     y: i32,
     /// R, G, B, A, S, T, Q, Z and fog.
@@ -239,6 +239,22 @@ struct Vertex {
 }
 
 impl Vertex {
+    /// Window X, 12.4 fixed point (the drawing offset already removed).
+    pub fn x(&self) -> i32 {
+        self.x
+    }
+
+    /// Window Y, 12.4 fixed point.
+    pub fn y(&self) -> i32 {
+        self.y
+    }
+
+    /// R, G, B, A, S (or U), T (or V), Q, Z and fog, as the rasterizer
+    /// interpolates them.
+    pub fn values(&self) -> &[f64; value::COUNT] {
+        &self.values
+    }
+
     /// The colour as packed RGBA (red in the low byte).
     fn rgba(&self) -> u32 {
         pack_colour(|k| self.values[k])
@@ -562,7 +578,7 @@ impl DrawState {
 /// A complete primitive with every register drawing it reads, as the
 /// front end hands it to a [`Renderer`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Draw {
+pub struct Draw {
     /// `PRIM` type (`prim::POINT` ... `prim::SPRITE`).
     kind: u8,
     /// The first `count` are the primitive's (a fan's origin first).
@@ -576,6 +592,509 @@ pub(crate) struct Draw {
     fogcol: u64,
     pabe: bool,
     colclamp: bool,
+}
+
+/// The raw registers a primitive is drawn with, as written by the game.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Registers {
+    /// `XYOFFSET`.
+    pub xyoffset: u64,
+    /// `SCISSOR`.
+    pub scissor: u64,
+    /// `FRAME`.
+    pub frame: u64,
+    /// `TEX0`.
+    pub tex0: u64,
+    /// `TEX1`.
+    pub tex1: u64,
+    /// `CLAMP`.
+    pub clamp: u64,
+    /// `TEST`.
+    pub test: u64,
+    /// `ALPHA`.
+    pub alpha: u64,
+    /// `ZBUF`.
+    pub zbuf: u64,
+    /// `FBA`.
+    pub fba: bool,
+    /// `PRIM` or `PRMODE` attribute bits (`TME`, `FST`, `ABE`, ...).
+    pub attributes: u64,
+    /// `TEXA`.
+    pub texa: u64,
+    /// `FOGCOL`.
+    pub fogcol: u64,
+    /// `PABE`.
+    pub pabe: bool,
+    /// `COLCLAMP`.
+    pub colclamp: bool,
+}
+
+impl Draw {
+    /// `PRIM` type: 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle
+    /// strip, 5 triangle fan, 6 sprite.
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The primitive's vertices (a fan's origin first).
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.vertices[..self.count]
+    }
+
+    /// Every register the primitive reads.
+    pub fn registers(&self) -> Registers {
+        let c = &self.context;
+        Registers {
+            xyoffset: c.xyoffset,
+            scissor: c.scissor,
+            frame: c.frame,
+            tex0: c.tex0,
+            tex1: c.tex1,
+            clamp: c.clamp,
+            test: c.test,
+            alpha: c.alpha,
+            zbuf: c.zbuf,
+            fba: c.fba,
+            attributes: self.attributes,
+            texa: self.texa,
+            fogcol: self.fogcol,
+            pabe: self.pabe,
+            colclamp: self.colclamp,
+        }
+    }
+}
+
+/// An attribute plane (see [`Plane`]) for renderers that evaluate pixels
+/// themselves: at pixel (`x`, `y`) of a primitive whose reference pixel is
+/// (`left`, `top`) of [`Primitive::bounds`], the value in 16-bit fixed point
+/// is `origin + dx·(x − left) + dy·(y − top)` in wrapping `i64` arithmetic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaneSetup {
+    /// Value at the reference pixel.
+    pub origin: i64,
+    /// Change per pixel to the right.
+    pub dx: i64,
+    /// Change per pixel down.
+    pub dy: i64,
+}
+
+impl From<Plane> for PlaneSetup {
+    fn from(plane: Plane) -> Self {
+        Self { origin: plane.origin, dx: plane.dx, dy: plane.dy }
+    }
+}
+
+/// A triangle edge in the form the pixel test needs: the edge value
+/// `w = start + step_x·(x − left) + step_y·(y − top)` is positive inside;
+/// zero counts as inside only when `top_left`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EdgeSetup {
+    /// Edge value at the reference pixel.
+    pub start: i64,
+    /// Change per pixel to the right.
+    pub step_x: i64,
+    /// Change per pixel down.
+    pub step_y: i64,
+    /// Pixels exactly on the edge are inside.
+    pub top_left: bool,
+}
+
+/// The tests and blending a pixel goes through, decoded from the registers
+/// (see [`Primitive`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PixelOps {
+    /// The frame buffer.
+    pub frame: Buffer,
+    /// The depth buffer (only used with `depth`).
+    pub depth_buffer: Buffer,
+    /// `FBMSK`: frame bits left unchanged.
+    pub frame_mask: u32,
+    /// The alpha test, when `TEST.ATE` is set: (`ATST`, `AREF`, `AFAIL`).
+    pub alpha_test: Option<(u8, u8, u8)>,
+    /// `DATE`: the stored alpha bit pixels must match (`DATM`).
+    pub destination_alpha: Option<bool>,
+    /// The depth test, when `TEST.ZTE` is set: (largest depth, `ZTST`,
+    /// writes enabled).
+    pub depth: Option<(u32, u8, bool)>,
+    /// `ALPHA`.
+    pub alpha: u64,
+    /// `FBA`.
+    pub fba: bool,
+    /// `FOGCOL` when fogging.
+    pub fogcol: Option<u64>,
+    /// Alpha blending (`ABE`).
+    pub blend: bool,
+    /// `PABE`.
+    pub pabe: bool,
+    /// `COLCLAMP`.
+    pub colclamp: bool,
+}
+
+/// A line, set up as the CPU's DDA walks it: step `k` of `steps` is at
+/// `start + floor(delta·k / steps)` (12.4 positions, `k` from 0, once when
+/// `steps` is 0) and plots the pixel `(x + 8) >> 4` of it, with the
+/// [`Primitive::planes`] values `origin + floor(dx·k / steps)`. Two steps may
+/// plot the same pixel; the second then blends over the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSetup {
+    /// 12.4 position of the first step.
+    pub start: (i32, i32),
+    /// 12.4 distance from the first to the last point.
+    pub delta: (i32, i32),
+    /// Steps (pixels along the major axis, rounded up).
+    pub steps: i32,
+}
+
+/// A triangle or sprite set up so that every pixel can be
+/// evaluated on its own: coverage from [`Primitive::edges`] (or the bounds
+/// alone for a sprite), attributes from planes — the same integer
+/// arithmetic as the CPU rasterizer, so any renderer following it writes
+/// the same pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct Primitive {
+    /// Pixels to visit, inclusive and inside the scissor: left, top, right,
+    /// bottom.
+    pub bounds: [i32; 4],
+    /// The three edges of a triangle; `None` for a sprite or point, which
+    /// covers its whole bounds, and for a line.
+    pub edges: Option<[EdgeSetup; 3]>,
+    /// The walk of a line.
+    pub line: Option<LineSetup>,
+    /// R, G, B, A, Z, fog coefficient, then S, T and Q (or U and V, in
+    /// 12.4 texels shifted to 16 fraction bits, with `Q` unused).
+    pub planes: [PlaneSetup; 9],
+    /// The texture, if the primitive is textured.
+    pub texture: Option<TextureSetup>,
+    /// For an indexed texture, the `TEX0` and `TEXA` its palette is
+    /// expanded for (see `CpuRenderer::palette`).
+    pub palette: Option<(Tex0, u64)>,
+    /// What happens to each pixel.
+    pub ops: PixelOps,
+}
+
+/// What [`Draw::setup`] makes of a primitive.
+// Returned once per primitive and matched at once: boxing the large
+// variant would cost a heap allocation per primitive instead.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Setup {
+    /// It draws no pixels.
+    Nothing,
+    /// It needs something not emulated at all (the frame format).
+    Unsupported,
+    /// Pixels to evaluate.
+    Primitive(Primitive),
+}
+
+impl Draw {
+    /// Sets the primitive up for per-pixel evaluation, doing the work the
+    /// CPU rasterizer does once per primitive: the edge and attribute
+    /// planes with exact division, the scissor clipping and the decoded
+    /// pixel operations.
+    pub fn setup(&self) -> Setup {
+        let Draw { kind, vertices, count, context, attributes, .. } = *self;
+        if !matches!(context.frame_buffer().psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S)
+            || kind > prim::SPRITE
+        {
+            return Setup::Unsupported;
+        }
+        let vertices = &vertices[..count];
+        let settings = Settings {
+            fst: attributes & attr::FST != 0,
+            fogcol: (attributes & attr::FGE != 0).then_some(self.fogcol),
+            blend: attributes & attr::ABE != 0,
+            pabe: self.pabe,
+            colclamp: self.colclamp,
+        };
+        let ops = Ops::new(context, settings);
+        let (sx0, sx1, sy0, sy1) = context.scissor();
+        let sampler = (attributes & attr::TME != 0).then(|| {
+            Sampler::new(TextureState {
+                tex0: Tex0(context.tex0),
+                tex1: context.tex1,
+                clamp: context.clamp,
+                texa: self.texa,
+            })
+        });
+        let tex0 = Tex0(context.tex0);
+        let palette = (sampler.is_some() && tex0.indexed()).then_some((tex0, self.texa));
+        // The texture setup for vertices whose coordinates scale together.
+        // The texture setup of primitive `p`, whose vertices' coordinates
+        // scale together as `coordinates`.
+        let texture = |p: &Primitive, coordinates: Coordinates, vertices: &[Vertex]| {
+            sampler.map(|sampler| {
+                let lod = match coordinates {
+                    Coordinates::Uv => Lod::Fixed(sampler.linear(1.0)),
+                    Coordinates::Stq { scale } => sampler.lod(scale),
+                };
+                // Coordinates with 8 fraction bits each axis reaches: exactly
+                // from the planes for `UV`; from the vertices with two texels
+                // of margin for `STQ` (float bounds of an integer division).
+                let texels = match coordinates {
+                    Coordinates::Uv => Some(uv_texels(p, lod == Lod::Fixed(true))),
+                    Coordinates::Stq { .. } => {
+                        let extent = texel_range(false, vertices, sampler.size());
+                        let fixed = |(lo, hi): (f64, f64)| {
+                            (
+                                ((lo - 2.0) * 256.0).floor() as i64,
+                                ((hi + 2.0) * 256.0).floor() as i64,
+                            )
+                        };
+                        extent.map(|e| e.map(|range| tap_texels(fixed(range), true)))
+                    }
+                };
+                let region = sampler.region(texels);
+                sampler.setup(settings.fst, lod, region)
+            })
+        };
+        let pixel_ops = PixelOps {
+            frame: ops.frame,
+            depth_buffer: ops.depth_buffer,
+            frame_mask: ops.frame_mask,
+            alpha_test: ops.alpha_test.map(|test| {
+                let fail = match test.fail {
+                    AlphaFail::Keep => 0,
+                    AlphaFail::FrameOnly => 1,
+                    AlphaFail::DepthOnly => 2,
+                    AlphaFail::RgbOnly => 3,
+                };
+                (test.method as u8, test.reference, fail)
+            }),
+            destination_alpha: ops.destination_alpha,
+            depth: ops.depth.map(|depth| (depth.max as u32, depth.method as u8, depth.write)),
+            alpha: ops.alpha,
+            fba: ops.fba,
+            fogcol: ops.fogcol,
+            blend: ops.blend,
+            pabe: ops.pabe,
+            colclamp: ops.colclamp,
+        };
+        // Flat shading takes the colour of the last vertex.
+        let last = vertices[vertices.len() - 1];
+        let flat = |v: Vertex| {
+            if attributes & attr::IIP != 0 { v } else { v.with_colour_of(&last) }
+        };
+        if kind == prim::POINT {
+            let v = vertices[0];
+            let (x, y) = (round(v.x), round(v.y));
+            if x < sx0 || x > sx1 || y < sy0 || y > sy1 {
+                return Setup::Nothing;
+            }
+            let coordinates = Coordinates::of(settings.fst, &[v]);
+            let fixed = v.fixed(coordinates);
+            let mut primitive = Primitive {
+                bounds: [x, y, x, y],
+                edges: None,
+                line: None,
+                planes: std::array::from_fn(|k| PlaneSetup { origin: fixed[k], dx: 0, dy: 0 }),
+                texture: None,
+                palette,
+                ops: pixel_ops,
+            };
+            primitive.texture = texture(&primitive, coordinates, &[v]);
+            return Setup::Primitive(primitive);
+        }
+        if matches!(kind, prim::LINE | prim::LINE_STRIP) {
+            let (a, b) = (flat(vertices[0]), flat(vertices[1]));
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let steps = (dx.abs().max(dy.abs()) + 15) / 16;
+            let left = round(a.x.min(b.x)).max(sx0);
+            let right = round(a.x.max(b.x)).min(sx1);
+            let top = round(a.y.min(b.y)).max(sy0);
+            let bottom = round(a.y.max(b.y)).min(sy1);
+            if left > right || top > bottom {
+                return Setup::Nothing;
+            }
+            let coordinates = Coordinates::of(settings.fst, &[a, b]);
+            let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
+            let mut primitive = Primitive {
+                bounds: [left, top, right, bottom],
+                edges: None,
+                line: Some(LineSetup { start: (a.x, a.y), delta: (dx, dy), steps }),
+                planes: std::array::from_fn(|k| PlaneSetup {
+                    origin: from[k],
+                    dx: to[k] - from[k],
+                    dy: 0,
+                }),
+                texture: None,
+                palette,
+                ops: pixel_ops,
+            };
+            primitive.texture = texture(&primitive, coordinates, &[a, b]);
+            return Setup::Primitive(primitive);
+        }
+        if kind == prim::SPRITE {
+            let (a, b) = (vertices[0], vertices[1]);
+            let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+            let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+            let (left, right) = (ceil(x0).max(sx0), ceil(x1).min(sx1 + 1) - 1);
+            let (top, bottom) = (ceil(y0).max(sy0), ceil(y1).min(sy1 + 1) - 1);
+            if left > right || top > bottom {
+                return Setup::Nothing;
+            }
+            // The second vertex's colour, depth and fog, everywhere. Only its
+            // Q is valid and it divides both corners' coordinates.
+            let mut a = a;
+            a.values[value::Q] = b.values[value::Q];
+            let coordinates = Coordinates::of(settings.fst, &[a, b]);
+            let (from, to) = (a.fixed(coordinates), b.fixed(coordinates));
+            let mut planes: [PlaneSetup; 9] =
+                std::array::from_fn(|k| PlaneSetup { origin: to[k], dx: 0, dy: 0 });
+            // S (or U) changes along a line and T (or V) from line to line.
+            let s = ramp(from[FIXED_S], to[FIXED_S], a.x, b.x, left);
+            let t = ramp(from[FIXED_T], to[FIXED_T], a.y, b.y, top);
+            planes[FIXED_S] = PlaneSetup { origin: s.origin, dx: s.dx, dy: 0 };
+            planes[FIXED_T] = PlaneSetup { origin: t.origin, dx: 0, dy: t.dx };
+            let mut primitive = Primitive {
+                bounds: [left, top, right, bottom],
+                edges: None,
+                line: None,
+                planes,
+                texture: None,
+                palette,
+                ops: pixel_ops,
+            };
+            primitive.texture = texture(&primitive, coordinates, &[a, b]);
+            return Setup::Primitive(primitive);
+        }
+        let (a, b, c) = (flat(vertices[0]), flat(vertices[1]), flat(vertices[2]));
+        let area = edge(a, b, c.x, c.y);
+        if area == 0 {
+            return Setup::Nothing;
+        }
+        // Counter-clockwise, as `Target::triangle` does.
+        let (b, c, area) = if area < 0 { (c, b, -area) } else { (b, c, area) };
+        let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+        let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+        let (left, right) = (ceil(x0).max(sx0), (ceil(x1) - 1).min(sx1));
+        let (top, bottom) = (ceil(y0).max(sy0), (ceil(y1) - 1).min(sy1));
+        if left > right || top > bottom {
+            return Setup::Nothing;
+        }
+        let edges = [Edge::new(b, c), Edge::new(c, a), Edge::new(a, b)].map(|e| EdgeSetup {
+            start: e.at(left * 16, top * 16),
+            step_x: e.step_x,
+            step_y: e.step_y,
+            top_left: e.top_left,
+        });
+        let coordinates = Coordinates::of(settings.fst, &[a, b, c]);
+        let all = planes(a, b, c, area, left, top, coordinates);
+        let mut primitive = Primitive {
+            bounds: [left, top, right, bottom],
+            edges: Some(edges),
+            line: None,
+            planes: all.map(Into::into),
+            texture: None,
+            palette,
+            ops: pixel_ops,
+        };
+        primitive.texture = texture(&primitive, coordinates, &[a, b, c]);
+        Setup::Primitive(primitive)
+    }
+}
+
+/// The texels the taps of coordinates `lo..=hi` (8 fraction bits) fetch,
+/// with the bilinear neighbour if `linear`.
+fn tap_texels((lo, hi): (i64, i64), linear: bool) -> (i64, i64) {
+    if linear {
+        (lo.saturating_sub(128) >> 8, (hi.saturating_sub(128) >> 8) + 1)
+    } else {
+        (lo >> 8, hi >> 8)
+    }
+}
+
+/// The texels a `UV`-textured primitive fetches on each axis, before
+/// wrapping.
+fn uv_texels(p: &Primitive, linear: bool) -> [(i64, i64); 2] {
+    uv_extent(p).map(|range| tap_texels(range, linear))
+}
+
+impl Primitive {
+    /// The rows `top..=bottom` of the primitive (inside its bounds) as a
+    /// primitive of its own that draws exactly those pixels the same way:
+    /// the planes and edges are moved to the new reference pixel with the
+    /// same wrapping arithmetic, and a `UV` texture's region narrows to
+    /// what those rows read. `None` for a line, whose steps are not rows.
+    pub fn rows(&self, top: i32, bottom: i32) -> Option<Primitive> {
+        if self.line.is_some() {
+            return None;
+        }
+        let [left, old_top, right, old_bottom] = self.bounds;
+        assert!(old_top <= top && top <= bottom && bottom <= old_bottom, "rows inside the bounds");
+        let down = i64::from(top - old_top);
+        let mut p = *self;
+        p.bounds = [left, top, right, bottom];
+        for plane in &mut p.planes {
+            plane.origin = plane.origin.wrapping_add(plane.dy.wrapping_mul(down));
+        }
+        if let Some(edges) = &mut p.edges {
+            for edge in edges {
+                edge.start = edge.start.wrapping_add(edge.step_y.wrapping_mul(down));
+            }
+        }
+        if let Some(mut texture) = p.texture
+            && texture.fst
+        {
+            let linear = texture.filter == crate::texture::FilterSetup::Fixed(true);
+            texture.region = texture.wrap_texels(Some(uv_texels(&p, linear)));
+            p.texture = Some(texture);
+        }
+        Some(p)
+    }
+}
+
+/// The `UV` coordinates (with 8 fraction bits) primitive `p` reaches on
+/// each axis: its S and T planes are affine over its bounds, so the extremes
+/// are at the corners (for a line, at its two ends).
+fn uv_extent(p: &Primitive) -> [(i64, i64); 2] {
+    let [left, top, right, bottom] = p.bounds;
+    let (w, h) = (i64::from(right - left), i64::from(bottom - top));
+    let extent = |plane: PlaneSetup| {
+        let values: [i64; 4] = if p.line.is_some() {
+            [plane.origin, plane.origin.wrapping_add(plane.dx), plane.origin, plane.origin]
+        } else {
+            let at = |x: i64, y: i64| {
+                plane
+                    .origin
+                    .wrapping_add(plane.dx.wrapping_mul(x))
+                    .wrapping_add(plane.dy.wrapping_mul(y))
+            };
+            [at(0, 0), at(w, 0), at(0, h), at(w, h)]
+        };
+        // 12.4 texels with 16 fraction bits to 8 fraction bits.
+        let values = values.map(|v| v >> 12);
+        (*values.iter().min().expect("four"), *values.iter().max().expect("four"))
+    };
+    [extent(p.planes[FIXED_S]), extent(p.planes[FIXED_T])]
+}
+
+/// The range of texel coordinates (U and V, divided by `Q` and scaled by
+/// the texture `size` for `STQ`) over `vertices`, or `None` where the
+/// division can go anywhere (a `Q` that is zero, changes sign or is not
+/// finite). Between the vertices `S/Q` stays inside this range because
+/// `S`, `T` and `Q` are interpolated linearly and `Q` keeps its sign.
+fn texel_range(fst: bool, vertices: &[Vertex], size: (i64, i64)) -> Option<[(f64, f64); 2]> {
+    let mut range = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+    let (mut positive, mut negative) = (false, false);
+    for v in vertices {
+        let (u, w) = if fst {
+            (v.values[value::S], v.values[value::T])
+        } else {
+            let q = v.values[value::Q];
+            if !q.is_finite() || q == 0.0 {
+                return None;
+            }
+            (positive, negative) = (positive || q > 0.0, negative || q < 0.0);
+            let (w, h) = (size.0 as f64, size.1 as f64);
+            (v.values[value::S] / q * w, v.values[value::T] / q * h)
+        };
+        if !u.is_finite() || !w.is_finite() {
+            return None;
+        }
+        range[0] = (range[0].0.min(u), range[0].1.max(u));
+        range[1] = (range[1].0.min(w), range[1].1.max(w));
+    }
+    (!(positive && negative)).then_some(range)
 }
 
 /// Draws `draw` into `renderer`'s local memory. Returns `false` if the

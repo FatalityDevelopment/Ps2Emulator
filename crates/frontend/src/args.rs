@@ -7,11 +7,11 @@ use crate::input::Press;
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
-            [--steps N] [--trace N] [--window | --interactive]
+            [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
   ps2 bench [--steps N]
-  ps2 bench-gs [<trace>] [--steps N]
+  ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
 
 options:
@@ -33,6 +33,8 @@ options:
                      regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
                      trace <count>, hot <count>, quit
   --window           show the display live; runs until the window is closed (or N steps)
+  --renderer cpu|gpu GS renderer: the software rasterizer (default) or Vulkan compute
+                     (falls back to the software one if no Vulkan device is usable)
   --interpreter      interpret every EE instruction (no native code)";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,6 +74,8 @@ pub(crate) struct Args {
     pub(crate) interactive: bool,
     /// Keep the EE recompiler off.
     pub(crate) interpreter: bool,
+    /// `--renderer gpu`.
+    pub(crate) gpu: bool,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -83,6 +87,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut window = false;
     let mut interactive = false;
     let mut interpreter = false;
+    let mut gpu = false;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
 
@@ -107,6 +112,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--window" => window = true,
             "--interactive" => interactive = true,
             "--interpreter" => interpreter = true,
+            "--renderer" => {
+                gpu = match value("--renderer")?.as_str() {
+                    "cpu" => false,
+                    "gpu" => true,
+                    other => return Err(format!("--renderer is cpu or gpu, not `{other}`")),
+                }
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -130,6 +142,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             || matches!(command, Command::Bench | Command::BenchGs { .. } | Command::BenchVu))
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
+    }
+    if gpu
+        && !matches!(
+            command,
+            Command::Bios { .. } | Command::Elf { .. } | Command::BenchGs { trace: Some(_) }
+        )
+    {
+        return Err("--renderer gpu works with `bios`, `elf` and `bench-gs <trace>`".into());
     }
     if window && (screenshot_every.is_some() || !presses.is_empty()) {
         return Err("--press and --screenshot-every work without --window".into());
@@ -156,6 +176,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         window,
         interactive,
         interpreter,
+        gpu,
     })
 }
 
@@ -202,6 +223,7 @@ mod tests {
                 window: false,
                 interactive: false,
                 interpreter: false,
+                gpu: false,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -228,6 +250,11 @@ mod tests {
         assert!(parse_str("bios b.bin --screenshot-every 5").is_err());
         assert!(parse_str("bios b.bin --interactive --window").is_err());
         assert!(parse_str("bench --interactive").is_err());
+        assert!(parse_str("bench-gs t.gstrace --renderer vulkan").is_err());
+        assert!(parse_str("bench-gs --renderer gpu").is_err());
+        assert!(parse_str("bench --renderer gpu").is_err());
+        assert!(parse_str("bios b.bin --renderer gpu").unwrap().gpu);
+        assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().gpu);
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
     }
 
