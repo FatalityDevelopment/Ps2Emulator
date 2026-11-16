@@ -25,6 +25,8 @@ struct Pixels {
     xor_: u32,
     shift: u32,
     mask: u32,
+    // Where the packed data starts in `data`, in words (write_pixels).
+    data: u32,
 }
 
 var<immediate> pixels: Pixels;
