@@ -179,7 +179,10 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
                     }
                 },
                 _ => {
-                    let funct = rng.pick(&[0x05, 0x06, 0x07, 0x28, 0x29, 0x30, 0x32, 0x34, 0x36]);
+                    let funct = rng.pick(&[
+                        0x00, 0x01, 0x02, 0x05, 0x06, 0x07, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e,
+                        0x1f, 0x28, 0x29, 0x30, 0x32, 0x34, 0x36,
+                    ]);
                     cop1(0x10, ft, fs, fd, funct)
                 }
             }
@@ -203,12 +206,12 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
                 }
             }
         }
-        // Instructions left to the interpreter: PADDW, DIVU, ADD.S, MADD.S.
+        // Instructions left to the interpreter: PADDW, DIVU, DIV.S, SQRT.S.
         _ => rng.pick(&[
             (0x1c << 26) | r(4, 5, 6, 0x00, 0x08),
             r(3, 4, 0, 0, 0x1b),
-            (0x11 << 26) | r(0x10, 2, 1, 3, 0x00),
-            (0x11 << 26) | r(0x10, 5, 4, 6, 0x1c),
+            (0x11 << 26) | r(0x10, 2, 1, 3, 0x03),
+            (0x11 << 26) | r(0x10, 5, 0, 6, 0x04),
         ]),
     }
 }
@@ -275,6 +278,58 @@ fn run_both(
         }
     }
     ([interpreted, (ee, bus)], recompiler.executed())
+}
+
+#[test]
+fn float_arithmetic_matches_the_interpreter_on_edge_values() {
+    if !Recompiler::new().is_enabled() {
+        return;
+    }
+    // Zeros, denormals, all-ones exponents (read as ±max), values whose
+    // sums and products overflow or underflow, and ones a sum rounds.
+    let values: [u32; 14] = [
+        0,
+        0x8000_0000,
+        1,
+        0x8000_0001,
+        0x7f80_0000,
+        0xff80_0001,
+        0x7f7f_ffff,
+        0x0080_0000,
+        0x8080_0001,
+        0x3f80_0000,
+        0xbf80_0001,
+        0x4b00_0001,
+        0x3380_0000,
+        0x1f00_0000,
+    ];
+    let mut rng = Rng(11);
+    for funct in [0x00, 0x01, 0x02, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x1f] {
+        for (n, &s) in values.iter().enumerate() {
+            for &t in &values {
+                // The instruction, then ones that leave its result alone.
+                let program =
+                    [(0x11 << 26) | r(0x10, 2, 1, 3, funct), i(0x09, 0, 9, 1), i(0x09, 0, 9, 2)];
+                let (mut ee, bus) = machine(&program, &mut rng);
+                // COP1 usable, and the event time that write makes due settled.
+                ee.cop0.write(reg::STATUS, STATUS_KERNEL);
+                ee.cop0.service();
+                ee.fpu_mut().set_reg(1, s);
+                ee.fpu_mut().set_reg(2, t);
+                ee.fpu_mut().set_acc(values[(n * 5 + 3) % values.len()]);
+                // One block: these three and the zeroed words (NOPs) after
+                // them, up to MAX_BLOCK.
+                let (mut reference, mut reference_bus) = (ee.clone(), bus.clone());
+                reference.run(&mut reference_bus, 64).unwrap();
+                let (mut ee, mut bus) = (ee, bus);
+                let mut recompiler = Recompiler::new();
+                ee.step_compiled(&mut bus, &mut recompiler, 64).unwrap();
+                let what = format!("funct {funct:#x} of {s:#010x} and {t:#010x}");
+                assert_same(&(reference, reference_bus), &(ee, bus), &what);
+                assert_eq!(recompiler.executed(), 64, "{what}: compiled");
+            }
+        }
+    }
 }
 
 #[test]

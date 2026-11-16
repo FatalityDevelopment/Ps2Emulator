@@ -22,6 +22,7 @@ const A: Temp = Temp(0);
 const B: Temp = Temp(1);
 const C: Temp = Temp(2);
 const D: Temp = Temp(3);
+const E: Temp = Temp(4);
 
 /// Slot of FPR `n`.
 const fn fpr(n: usize) -> usize {
@@ -29,6 +30,14 @@ const fn fpr(n: usize) -> usize {
 }
 /// Slot of FCR31.
 const FCR31: usize = FPU_SLOT + fpu::FCR31;
+/// Slot of the FPU accumulator.
+const FPU_ACC: usize = FPU_SLOT + fpu::ACC;
+/// The `f64` exponent bias minus the `f32` one.
+const REBIAS: u64 = 1023 - 127;
+/// The `f64` exponents of `f32::MIN_POSITIVE` (2^-126) and of the first
+/// magnitude that overflows the PS2 range (2^128).
+const SMALLEST_EXPONENT: u64 = 1023 - 126;
+const OVERFLOW_EXPONENT: u64 = 1023 + 128;
 
 /// Return address register of `JAL` and the linking branches.
 const RA: usize = 31;
@@ -659,6 +668,142 @@ impl Builder {
     }
 
     /// COP1 (opcode 0x11), but for the arithmetic (left to the interpreter).
+    /// `temp` = FPR `reg` (or [`FPU_ACC`]) at `slot` as the `f64` operand
+    /// [`fpu::operand`] makes of it: a zero exponent reads as signed zero,
+    /// an all-ones one as `±f32::MAX`, otherwise the same value (the `f32`
+    /// exponent rebiased, the mantissa shifted). Uses `C` and `D`.
+    fn float_operand(&mut self, temp: Temp, slot: usize) {
+        self.op(Op::Load(temp, slot));
+        self.float_from_bits(temp);
+    }
+
+    /// `temp` = the PS2 float in `temp`'s low word as an `f64` operand
+    /// (see [`Builder::float_operand`]). Uses `C` and `D`.
+    fn float_from_bits(&mut self, temp: Temp) {
+        let (nonzero, normal, done) = (self.label(), self.label(), self.label());
+        self.op(Op::ZeroExtend32(temp));
+        self.op(Op::Move(C, temp));
+        self.op(Op::ShiftRight(C, 23));
+        self.op(Op::Const(D, 0xff));
+        self.op(Op::And(C, D));
+        self.op(Op::JumpIfNotZero(C, nonzero));
+        // Signed zero.
+        self.op(Op::ShiftRight(temp, 31));
+        self.op(Op::ShiftLeft(temp, 63));
+        self.op(Op::Jump(done));
+        self.op(Op::Label(nonzero));
+        self.op(Op::Xor(C, D));
+        self.op(Op::JumpIfNotZero(C, normal));
+        self.op(Op::Const(D, u64::from(SIGN)));
+        self.op(Op::And(temp, D));
+        self.op(Op::Const(D, 0x7f7f_ffff));
+        self.op(Op::Or(temp, D));
+        self.op(Op::Label(normal));
+        // sign << 63 | (exponent + REBIAS) << 52 | mantissa << 29.
+        self.op(Op::Move(C, temp));
+        self.op(Op::ShiftRight(C, 31));
+        self.op(Op::ShiftLeft(C, 63));
+        self.op(Op::Move(D, temp));
+        self.op(Op::ShiftLeft(D, 33));
+        self.op(Op::ShiftRight(D, 56));
+        self.op(Op::ShiftLeft(D, 52));
+        self.op(Op::ShiftLeft(temp, 41));
+        self.op(Op::ShiftRight(temp, 12));
+        self.op(Op::Or(temp, D));
+        self.op(Op::Or(temp, C));
+        self.op(Op::Const(D, REBIAS << 52));
+        self.op(Op::Add(temp, D));
+        self.op(Op::Label(done));
+    }
+
+    /// `A` = the `f64` (bits) in `A` rounded into PS2 format as
+    /// [`fpu::round_toward_zero`] does: at or above 2^128 the signed
+    /// maximum (overflow), below 2^-126 but not zero signed zero
+    /// (underflow), otherwise truncated to 23 mantissa bits. With `flags`,
+    /// FCR31's O and U are cleared and the status sets O/SO or U/SU, as
+    /// `FpuMut::round` does. Uses `B` to `E`.
+    fn float_round(&mut self, flags: bool) {
+        let (overflow, small, zero, done) =
+            (self.label(), self.label(), self.label(), self.label());
+        let set = |l: &mut Self, status: u32| {
+            if flags {
+                l.op(Op::Load(D, FCR31));
+                l.op(Op::Const(E, u64::from(!(flag::O | flag::U))));
+                l.op(Op::And(D, E));
+                if status != 0 {
+                    l.op(Op::Const(E, u64::from(status)));
+                    l.op(Op::Or(D, E));
+                }
+                l.op(Op::Store(FCR31, D));
+            }
+        };
+        // B = exponent, C = sign as a PS2 float.
+        self.op(Op::Move(B, A));
+        self.op(Op::ShiftLeft(B, 1));
+        self.op(Op::ShiftRight(B, 53));
+        self.op(Op::Move(C, A));
+        self.op(Op::ShiftRight(C, 63));
+        self.op(Op::ShiftLeft(C, 31));
+        self.op(Op::Const(D, OVERFLOW_EXPONENT - 1));
+        self.op(Op::SetLessUnsigned(D, B));
+        self.op(Op::JumpIfNotZero(D, overflow));
+        self.op(Op::Move(D, B));
+        self.op(Op::Const(E, SMALLEST_EXPONENT));
+        self.op(Op::SetLessUnsigned(D, E));
+        self.op(Op::JumpIfNotZero(D, small));
+        // In range: sign | (exponent - REBIAS) << 23 | mantissa >> 29.
+        self.op(Op::ShiftLeft(A, 12));
+        self.op(Op::ShiftRight(A, 41));
+        self.op(Op::Const(D, REBIAS));
+        self.op(Op::Sub(B, D));
+        self.op(Op::ShiftLeft(B, 23));
+        self.op(Op::Or(A, B));
+        self.op(Op::Or(A, C));
+        set(self, 0);
+        self.op(Op::Jump(done));
+        self.op(Op::Label(overflow));
+        self.op(Op::Const(A, 0x7f7f_ffff));
+        self.op(Op::Or(A, C));
+        set(self, flag::O | flag::SO);
+        self.op(Op::Jump(done));
+        // Zero stays zero; anything else below 2^-126 underflows.
+        self.op(Op::Label(small));
+        self.op(Op::ShiftLeft(A, 1));
+        self.op(Op::JumpIfZero(A, zero));
+        self.op(Op::Move(A, C));
+        set(self, flag::U | flag::SU);
+        self.op(Op::Jump(done));
+        self.op(Op::Label(zero));
+        self.op(Op::Move(A, C));
+        set(self, 0);
+        self.op(Op::Label(done));
+    }
+
+    /// `ADD.S`, `SUB.S`, `MUL.S` and their `ACC` forms (`op` the float
+    /// operation, the result going to `to`), and with `accumulate`
+    /// (`MADD`/`MSUB` and their `ACC` forms) `ACC op round(fs · ft)`, the
+    /// product rounded first, as the interpreter does.
+    fn float_arithmetic(
+        &mut self,
+        i: Instruction,
+        op: fn(Temp, Temp) -> Op,
+        accumulate: bool,
+        to: usize,
+    ) {
+        self.float_operand(A, fpr(i.fs()));
+        self.float_operand(B, fpr(i.ft()));
+        if accumulate {
+            self.op(Op::FloatMul(A, B));
+            self.float_round(false);
+            self.float_from_bits(A);
+            self.op(Op::Move(B, A));
+            self.float_operand(A, FPU_ACC);
+        }
+        self.op(op(A, B));
+        self.float_round(true);
+        self.op(Op::Store(to, A));
+    }
+
     fn cop1(&mut self, i: Instruction, exit: Label) -> bool {
         let (rt, fs, ft, fd) = (i.rt(), i.fs(), i.ft(), i.fd());
         self.require_cop1(exit);
@@ -697,6 +842,19 @@ impl Builder {
                 }
             }
             0x10 => match i.funct() {
+                // ADD.S, SUB.S, MUL.S
+                0x00 => self.float_arithmetic(i, Op::FloatAdd, false, fpr(fd)),
+                0x01 => self.float_arithmetic(i, Op::FloatSub, false, fpr(fd)),
+                0x02 => self.float_arithmetic(i, Op::FloatMul, false, fpr(fd)),
+                // ADDA.S, SUBA.S, MULA.S
+                0x18 => self.float_arithmetic(i, Op::FloatAdd, false, FPU_ACC),
+                0x19 => self.float_arithmetic(i, Op::FloatSub, false, FPU_ACC),
+                0x1a => self.float_arithmetic(i, Op::FloatMul, false, FPU_ACC),
+                // MADD.S, MSUB.S, MADDA.S, MSUBA.S
+                0x1c => self.float_arithmetic(i, Op::FloatAdd, true, fpr(fd)),
+                0x1d => self.float_arithmetic(i, Op::FloatSub, true, fpr(fd)),
+                0x1e => self.float_arithmetic(i, Op::FloatAdd, true, FPU_ACC),
+                0x1f => self.float_arithmetic(i, Op::FloatSub, true, FPU_ACC),
                 // ABS.S, NEG.S: bitwise, clearing O and U.
                 0x05 | 0x07 => {
                     self.set_fcr31(flag::O | flag::U, None);
