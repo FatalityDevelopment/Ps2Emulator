@@ -148,6 +148,19 @@ so no renderer can beat ~20 s there.
   2.08–2.37 s → 1.85–1.98 s; replay 4.38–4.63 s → 4.21–4.46 s; BIOS boot
   median ~11.1 s → ~10.7 s. A unit test checks the split arithmetic against
   i64 on 20 000 random planes.
+- **Task 5, small vs large primitives:** idle SIMD lanes on small
+  primitives are not the cost. Skipping every primitive with bounds of 64
+  pixels or fewer changes nothing; skipping the 3.7% over 4096 pixels
+  (full-screen post-processing sprites, big triangles) halves GPU time.
+  So the work is per covered pixel of large textured primitives, and of
+  that: texel fetches ~0.4 s (address and page-table lookup per texel; 1
+  or 4 per pixel), the rest of texturing ~0.5 s, blending little.
+  Z-order invocations (compact SIMD blocks) made no difference; a 32-bit
+  `tap` and LOD test made no difference either (reverted). Computing the
+  frame and depth addresses once per pixel instead of once per read and
+  write: GPU time 2.04–2.25 s → 1.88–2.02 s. Next: cheaper texel
+  addressing (per-primitive precomputed layout values, sharing work
+  between the four bilinear texels).
 
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630
