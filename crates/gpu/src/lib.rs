@@ -80,6 +80,12 @@ pub struct Gpu {
     staging: vk::Buffer,
     /// GPU scratch as big as memory (copies).
     scratch: vk::Buffer,
+    /// Host-visible data of uploads (each as big as memory), used in turn
+    /// and kept apart from `staging`, so an upload waits neither for the
+    /// ones before it nor for a push.
+    uploads: [vk::Buffer; vk::IN_FLIGHT],
+    /// The upload buffer the next upload uses.
+    upload_slot: usize,
     /// Every page table ([`Table::ALL`]), one after the other.
     tables: vk::Buffer,
     /// Where each table starts in `tables`, by `Table as usize`.
@@ -120,6 +126,11 @@ impl Gpu {
         let memory = vulkan.buffer(bytes, Memory::Device)?;
         let mut staging = vulkan.buffer(bytes, Memory::Host)?;
         let scratch = vulkan.buffer(bytes, Memory::Device)?;
+        let uploads: Vec<vk::Buffer> = (0..vk::IN_FLIGHT)
+            .map(|_| vulkan.buffer(bytes, Memory::Host))
+            .collect::<Result<_, _>>()?;
+        let uploads: [vk::Buffer; vk::IN_FLIGHT] =
+            uploads.try_into().unwrap_or_else(|_| unreachable!("IN_FLIGHT buffers"));
         let mut table_starts = [0; Table::ALL.len()];
         let mut offsets = Vec::new();
         for table in Table::ALL {
@@ -167,6 +178,8 @@ impl Gpu {
             memory,
             staging,
             scratch,
+            uploads,
+            upload_slot: 0,
             tables,
             table_starts,
             write_pixels,
@@ -197,6 +210,7 @@ impl Gpu {
     pub fn write_memory(&mut self, words: &[u32]) -> Result<(), Error> {
         assert_eq!(words.len(), WORDS, "all of local memory");
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.vulkan.wait_free(&self.staging)?;
         self.staging.write(0, &bytes);
         let size = self.memory.size();
         self.vulkan.submit(&[Step::Copy {
@@ -222,7 +236,8 @@ impl Gpu {
     }
 
     /// Writes the pages in `set` from `words` (all of local memory, as the
-    /// CPU has it) to the GPU, in one submission.
+    /// CPU has it) to the GPU, in one submission that runs after the work
+    /// already submitted, without waiting for it.
     ///
     /// # Panics
     ///
@@ -230,6 +245,9 @@ impl Gpu {
     pub fn write_pages(&mut self, words: &[u32], set: &Pages) -> Result<(), Error> {
         assert_eq!(words.len(), WORDS, "all of local memory");
         let mut steps = Vec::new();
+        if set.iter().any(|&word| word != 0) {
+            self.vulkan.wait_free(&self.staging)?;
+        }
         for (first, count) in runs(set) {
             let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
             let bytes: Vec<u8> = words[start..end].iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -246,7 +264,7 @@ impl Gpu {
                 size,
             })
             .collect();
-        if steps.is_empty() { Ok(()) } else { self.vulkan.submit(&steps) }
+        if steps.is_empty() { Ok(()) } else { self.vulkan.submit_async(&steps) }
     }
 
     /// Reads the pages in `set` from the GPU into `words` (all of local
@@ -288,7 +306,8 @@ impl Gpu {
     /// `[n·bits, n·bits + bits)`, little-endian, as host→local transfers
     /// deliver them. Pixels are written in parallel: where two pixels of
     /// the rectangle share an address (a rectangle wrapping onto itself),
-    /// which one wins is not defined.
+    /// which one wins is not defined. The write runs after the work already
+    /// submitted, without waiting for it.
     ///
     /// # Panics
     ///
@@ -313,11 +332,14 @@ impl Gpu {
         // Whole words, the last one padded.
         let mut words = data.to_vec();
         words.resize(data.len().next_multiple_of(4), 0);
-        self.staging.write(0, &words);
+        let slot = self.upload_slot;
+        self.upload_slot = (slot + 1) % vk::IN_FLIGHT;
+        self.vulkan.wait_free(&self.uploads[slot])?;
+        self.uploads[slot].write(0, &words);
         let immediates = self.pixels(buffer, rect, first, count, bits);
-        self.vulkan.submit(&[Step::Dispatch {
+        self.vulkan.submit_async(&[Step::Dispatch {
             pipeline: &self.write_pixels,
-            buffers: &[&self.memory, &self.staging, &self.tables],
+            buffers: &[&self.memory, &self.uploads[slot], &self.tables],
             immediates: &immediates,
             groups: count.div_ceil(WORKGROUP),
         }])
