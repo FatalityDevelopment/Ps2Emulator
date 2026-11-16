@@ -116,7 +116,18 @@ pub struct Recompiler {
     /// Calls into native code (each runs one block or a chain of linked
     /// ones).
     entries: u64,
+    /// The interpreter is finishing a block that did not fit before a
+    /// deadline: until control flow leaves the straight run it is in, no
+    /// blocks are compiled (see [`Recompiler::find`]).
+    tail: bool,
+    /// The address after the instruction the interpreter last stepped, or
+    /// [`NOT_STEPPED`] if blocks ran since.
+    stepped_to: u32,
 }
+
+/// [`Recompiler::stepped_to`] when blocks ran since the last interpreted
+/// instruction (no instruction address is odd).
+const NOT_STEPPED: u32 = 1;
 
 /// A [`Recompiler::lookup`] entry.
 #[derive(Debug, Clone, Copy)]
@@ -182,6 +193,8 @@ impl Recompiler {
             clears: 0,
             executed: 0,
             entries: 0,
+            tail: false,
+            stepped_to: NOT_STEPPED,
         }
     }
 
@@ -211,6 +224,10 @@ impl Recompiler {
         while let Some(line) = bus.take_written_code_line() {
             self.check_line(bus, line);
         }
+        if ee.pc != self.stepped_to {
+            // A jump, branch or exception: the tail is behind us.
+            self.tail = false;
+        }
         let budget = stop - ee.cop0.cycle;
         ee.state[BUDGET] = budget;
         ee.state[COP1_USABLE] = u64::from(ee.cop0.coprocessor_usable(1));
@@ -225,7 +242,9 @@ impl Recompiler {
             let (Some(arena), Some(ram)) = (&mut self.arena, bus.ram()) else { break };
             let block = &mut self.blocks[index as usize];
             if ee.state[BUDGET] < u64::from(block.len) {
-                // The block would return at once.
+                // The block would return at once. The interpreter runs it
+                // up to the deadline and on to its end.
+                self.tail = true;
                 break;
             }
             // Compiling may have dropped the exit's block.
@@ -253,11 +272,22 @@ impl Recompiler {
         let executed = budget - ee.state[BUDGET];
         ee.cop0.cycle += executed;
         self.executed += executed;
+        if executed != 0 {
+            self.stepped_to = NOT_STEPPED;
+            self.tail = false;
+        }
         executed != 0
     }
 
     /// The page entry for virtual `pc`, compiling a block there if it was
     /// not looked at yet, and remembered in the lookup.
+    ///
+    /// In a [`Recompiler::tail`] nothing is compiled: the interpreter is
+    /// stepping through the middle of a block that did not fit before a
+    /// deadline, and deadlines fall on any instruction. Compiling there
+    /// would, over time, give hot code a block at every instruction (each
+    /// up to [`MAX_BLOCK`] long), filling the arena and forcing everything
+    /// to be compiled again.
     #[inline(never)]
     fn find<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, pc: u32) -> u32 {
         if pc % 4 != 0 || self.arena.is_none() {
@@ -267,6 +297,10 @@ impl Recompiler {
         let Some(page) = bus.code_page(addr) else { return INTERPRET };
         let word = addr as usize % CODE_PAGE_SIZE / 4;
         let mut entry = self.entries(page)[word];
+        if entry == UNKNOWN && self.tail {
+            // Not remembered: reached another way, it is compiled.
+            return INTERPRET;
+        }
         if entry == UNKNOWN {
             entry = self.compile(ee, bus, pc, addr);
             // Compiling may have emptied the cache (and this page).
@@ -395,6 +429,7 @@ impl Ee {
         if !self.branch_pending && self.cop0.cycle < stop && recompiler.run(self, bus, stop) {
             return Ok(());
         }
+        recompiler.stepped_to = self.pc.wrapping_add(4);
         self.step(bus)
     }
 }

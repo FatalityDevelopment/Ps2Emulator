@@ -348,10 +348,13 @@ fn random_programs_match_the_interpreter() {
         assert_same(&interpreted, &compiled, &format!("program {program}"));
         compiled_instructions += executed;
     }
-    // Most of the time goes to blocks (the rest to instructions they
-    // leave to the interpreter and to deadlines cutting them short).
+    // A good part of the time goes to blocks. The rest goes to
+    // instructions they leave to the interpreter and to deadlines: with
+    // one every 40 cycles on average (real ones are far apart), the
+    // interpreter often finishes a block a deadline cut short, up to its
+    // branch.
     let share = compiled_instructions as f64 / (programs * cycles) as f64;
-    assert!(share > 0.3, "only {:.0}% ran in blocks", share * 100.0);
+    assert!(share > 0.2, "only {:.0}% ran in blocks", share * 100.0);
     eprintln!("{:.0}% ran in blocks", share * 100.0);
 }
 
@@ -379,9 +382,14 @@ fn blocks_run_and_side_exits_resume_in_the_interpreter() {
     assert_eq!(bus.read32(0x7_8000), 5, "through the kernel window to RAM");
     ee.step_compiled(&mut bus, &mut recompiler, 5).unwrap();
     assert_eq!(ee.cycles(), 4, "the block does not fit before cycle 5: one step");
-    ee.step_compiled(&mut bus, &mut recompiler, 6).unwrap();
-    assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 6), "branch and delay slot as a block");
+    let blocks = recompiler.blocks();
+    while ee.cycles() < 6 {
+        ee.step_compiled(&mut bus, &mut recompiler, 6).unwrap();
+    }
+    assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 6), "the rest of the block interpreted");
     assert_eq!(ee.gpr(2) as u64, 4);
+    assert_eq!(recompiler.blocks(), blocks, "nothing compiled in the middle of the block");
+    // The branch target compiles: control flow left the straight run.
     ee.step_compiled(&mut bus, &mut recompiler, 11).unwrap();
     assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 10), "blocks back to back up to the deadline");
     assert_eq!(ee.gpr(2) as u64, 2);
