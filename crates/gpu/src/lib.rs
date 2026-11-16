@@ -31,7 +31,10 @@ const PAGE_WORDS: usize = 2048;
 /// Invocations per workgroup of the shaders.
 const WORKGROUP: u32 = 64;
 /// Bytes of the shaders' push constants (`Pixels` in `_pixels.wgsl`).
-const PIXELS_BYTES: u32 = 16 * 4;
+const PIXELS_BYTES: u32 = 17 * 4;
+/// Uploads queued before they are submitted together (each is a dispatch;
+/// a submission takes at most 64).
+const QUEUED_UPLOADS: usize = 64;
 
 /// A set of 8 KiB pages of local memory, one bit each.
 pub type Pages = [u64; WORDS / PAGE_WORDS / 64];
@@ -84,8 +87,12 @@ pub struct Gpu {
     /// and kept apart from `staging`, so an upload waits neither for the
     /// ones before it nor for a push.
     uploads: [vk::Buffer; vk::IN_FLIGHT],
-    /// The upload buffer the next upload uses.
+    /// The upload buffer queued uploads use, and its bytes in use.
     upload_slot: usize,
+    upload_used: usize,
+    /// Uploads written to `uploads[upload_slot]` but not submitted yet:
+    /// their push constants and workgroups ([`Gpu::submit_uploads`]).
+    queued: Vec<(Vec<u8>, u32)>,
     /// Every page table ([`Table::ALL`]), one after the other.
     tables: vk::Buffer,
     /// Where each table starts in `tables`, by `Table as usize`.
@@ -180,6 +187,8 @@ impl Gpu {
             scratch,
             uploads,
             upload_slot: 0,
+            upload_used: 0,
+            queued: Vec::new(),
             tables,
             table_starts,
             write_pixels,
@@ -209,6 +218,7 @@ impl Gpu {
     /// If `words` is not exactly the size of local memory.
     pub fn write_memory(&mut self, words: &[u32]) -> Result<(), Error> {
         assert_eq!(words.len(), WORDS, "all of local memory");
+        self.submit_uploads()?;
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.vulkan.wait_free(&self.staging)?;
         self.staging.write(0, &bytes);
@@ -224,6 +234,7 @@ impl Gpu {
 
     /// All of local memory, read back from the GPU.
     pub fn read_memory(&mut self) -> Result<Vec<u32>, Error> {
+        self.submit_uploads()?;
         let size = self.memory.size();
         self.vulkan.submit(&[Step::Copy {
             from: &self.memory,
@@ -244,6 +255,7 @@ impl Gpu {
     /// If `words` is not exactly the size of local memory.
     pub fn write_pages(&mut self, words: &[u32], set: &Pages) -> Result<(), Error> {
         assert_eq!(words.len(), WORDS, "all of local memory");
+        self.submit_uploads()?;
         let mut steps = Vec::new();
         if set.iter().any(|&word| word != 0) {
             self.vulkan.wait_free(&self.staging)?;
@@ -275,6 +287,7 @@ impl Gpu {
     /// If `words` is not exactly the size of local memory.
     pub fn read_pages(&mut self, words: &mut [u32], set: &Pages) -> Result<(), Error> {
         assert_eq!(words.len(), WORDS, "all of local memory");
+        self.submit_uploads()?;
         let runs = runs(set);
         let steps: Vec<Step> = runs
             .iter()
@@ -332,17 +345,47 @@ impl Gpu {
         // Whole words, the last one padded.
         let mut words = data.to_vec();
         words.resize(data.len().next_multiple_of(4), 0);
-        let slot = self.upload_slot;
-        self.upload_slot = (slot + 1) % vk::IN_FLIGHT;
-        self.vulkan.wait_free(&self.uploads[slot])?;
-        self.uploads[slot].write(0, &words);
-        let immediates = self.pixels(buffer, rect, first, count, bits);
-        self.vulkan.submit_async(&[Step::Dispatch {
-            pipeline: &self.write_pixels,
-            buffers: &[&self.memory, &self.uploads[slot], &self.tables],
-            immediates: &immediates,
-            groups: count.div_ceil(WORKGROUP),
-        }])
+        let full = self.upload_used + words.len() > self.uploads[self.upload_slot].size() as usize;
+        if full || self.queued.len() == QUEUED_UPLOADS {
+            self.submit_uploads()?;
+        }
+        if self.queued.is_empty() {
+            // A buffer the GPU may still be reading from its last turn.
+            self.vulkan.wait_free(&self.uploads[self.upload_slot])?;
+        }
+        let at = self.upload_used;
+        self.uploads[self.upload_slot].write(at, &words);
+        self.upload_used = at + words.len();
+        let immediates = self.pixels(buffer, rect, first, count, bits, (at / 4) as u32);
+        self.queued.push((immediates, count.div_ceil(WORKGROUP)));
+        Ok(())
+    }
+
+    /// Submits the queued uploads, in order, in one submission. Uploads are
+    /// queued rather than submitted one by one (games send many small
+    /// ones, and each submission costs the GPU far more than a small
+    /// upload); everything else that submits work calls this first, so the
+    /// GPU sees all of it in the order it was asked for.
+    fn submit_uploads(&mut self) -> Result<(), Error> {
+        if self.queued.is_empty() {
+            return Ok(());
+        }
+        let buffers = [&self.memory, &self.uploads[self.upload_slot], &self.tables];
+        let steps: Vec<Step> = self
+            .queued
+            .iter()
+            .map(|(immediates, groups)| Step::Dispatch {
+                pipeline: &self.write_pixels,
+                buffers: &buffers,
+                immediates,
+                groups: *groups,
+            })
+            .collect();
+        self.vulkan.submit_async(&steps)?;
+        self.queued.clear();
+        self.upload_slot = (self.upload_slot + 1) % vk::IN_FLIGHT;
+        self.upload_used = 0;
+        Ok(())
     }
 
     /// The pixels of `rect` in `buffer`, row-major, as `LocalMemory::read`
@@ -357,7 +400,8 @@ impl Gpu {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let immediates = self.pixels(buffer, rect, 0, count as u32, 32);
+        self.submit_uploads()?;
+        let immediates = self.pixels(buffer, rect, 0, count as u32, 32, 0);
         self.vulkan.submit(&[Step::Dispatch {
             pipeline: &self.read_pixels,
             buffers: &[&self.memory, &self.staging, &self.tables],
@@ -395,10 +439,13 @@ impl Gpu {
         if read.iter().zip(&write).any(|(a, b)| a & b != 0) {
             return Ok(false);
         }
-        let read_immediates = self.pixels(source, from, 0, count as u32, 32);
-        let write_immediates = self.pixels(destination, to, 0, count as u32, 32);
+        self.submit_uploads()?;
+        let read_immediates = self.pixels(source, from, 0, count as u32, 32, 0);
+        let write_immediates = self.pixels(destination, to, 0, count as u32, 32, 0);
         let groups = (count as u32).div_ceil(WORKGROUP);
-        self.vulkan.submit(&[
+        // Without waiting: the next use of `scratch` is a later submission,
+        // which starts with a barrier on this one.
+        self.vulkan.submit_async(&[
             Step::Dispatch {
                 pipeline: &self.read_pixels,
                 buffers: &[&self.memory, &self.scratch, &self.tables],
@@ -416,8 +463,17 @@ impl Gpu {
     }
 
     /// The push constants (`Pixels` in `_pixels.wgsl`) for `count` pixels
-    /// of `rect` in `buffer` from index `first`, data at `bits` per pixel.
-    fn pixels(&self, buffer: Buffer, rect: Rect, first: u32, count: u32, bits: u32) -> Vec<u8> {
+    /// of `rect` in `buffer` from index `first`, data at `bits` per pixel
+    /// from word `data` of the data buffer.
+    fn pixels(
+        &self,
+        buffer: Buffer,
+        rect: Rect,
+        first: u32,
+        count: u32,
+        bits: u32,
+        data: u32,
+    ) -> Vec<u8> {
         let layout = Layout::of(buffer.psm);
         [
             buffer.base,
@@ -436,6 +492,7 @@ impl Gpu {
             layout.xor,
             layout.shift,
             layout.mask,
+            data,
         ]
         .iter()
         .flat_map(|value| value.to_le_bytes())
@@ -601,6 +658,44 @@ mod tests {
                 assert_eq!(differing, 0, "format {psm:#x}, {rect:?}, {buffer:?}");
             }
         }
+    }
+
+    #[test]
+    fn queued_uploads_land_in_order() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut rng = Rng(0x0bad_cafe_f00d_d00d);
+        let mut cpu = random_memory(&mut gpu, &mut rng);
+        // More small uploads than one submission takes, onto two buffers
+        // that share memory, so later uploads overwrite earlier ones.
+        let buffers = [
+            Buffer { base: 0x100, width: 4, psm: psm::CT32 },
+            Buffer { base: 0x100, width: 4, psm: psm::CT16 },
+        ];
+        for n in 0..3 * QUEUED_UPLOADS + 5 {
+            let buffer = buffers[n % 2];
+            let bits = bits_per_pixel(buffer.psm);
+            let rect = Rect {
+                x: rng.below(200),
+                y: rng.below(40),
+                columns: 1 + rng.below(40),
+                rows: 1 + rng.below(4),
+            };
+            let count = rect.pixels() as u32;
+            let values: Vec<u32> =
+                (0..count).map(|_| rng.next() as u32 & ((1u64 << bits) - 1) as u32).collect();
+            let data: Vec<u8> = values
+                .iter()
+                .flat_map(|&v| v.to_le_bytes()[..bits as usize / 8].to_vec())
+                .collect();
+            gpu.write_pixels(buffer, rect, 0, bits, &data, count).unwrap();
+            for (k, &value) in values.iter().enumerate() {
+                let k = k as u32;
+                cpu.write(buffer, rect.x + k % rect.columns, rect.y + k / rect.columns, value, 0);
+            }
+        }
+        let gpu_words = gpu.read_memory().unwrap();
+        let differing = gpu_words.iter().zip(cpu.words()).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0);
     }
 
     #[test]

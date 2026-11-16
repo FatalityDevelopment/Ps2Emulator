@@ -302,6 +302,8 @@ impl Gpu {
         palettes: &[[u32; 256]],
     ) -> Result<(), Error> {
         assert!(palettes.len() <= PALETTES, "{} palettes", palettes.len());
+        // Uploads asked for before the draws run first.
+        self.submit_uploads()?;
         assert!(
             primitives.iter().all(|&(_, palette)| (palette as usize) < palettes.len().max(1)),
             "palette numbers in range"
