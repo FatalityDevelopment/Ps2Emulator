@@ -5,11 +5,12 @@
 //! it does not compile, at the end of the 4 KiB page or after
 //! [`MAX_BLOCK`] instructions. [`lower`] decides what compiles: integer
 //! arithmetic, branches and jumps, loads and stores, multiplies and HI/LO
-//! moves, and the FPU's moves, loads, stores, compares and branches.
-//! Everything else (FPU arithmetic, COP0, COP2, most of MMI, divides,
-//! traps, system calls) is left to the interpreter, which stays the
-//! reference: a block must leave exactly the state stepping its
-//! instructions would.
+//! moves, and the FPU's moves, loads, stores, compares, branches and
+//! arithmetic (`ADD`, `SUB`, `MUL` and the `MADD` family, in `f64` like the
+//! interpreter, rounded with integer operations). Everything else (FPU
+//! division and square roots, COP0, COP2, most of MMI, divides, traps,
+//! system calls) is left to the interpreter, which stays the reference: a
+//! block must leave exactly the state stepping its instructions would.
 //!
 //! An exit that continues at a known address is *linked* to the block
 //! there once both exist: it jumps straight into that block instead of
