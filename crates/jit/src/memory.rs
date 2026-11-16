@@ -110,7 +110,9 @@ impl Code {
     /// bytes of second memory: a System V `fn(*mut u64, *mut u8) -> u64`
     /// that also takes the second memory's pointer in `rbx`, reads and
     /// writes only those slots and bytes, writes caller-saved registers
-    /// only (it reads `rbx`, never writes it), uses no stack and returns.
+    /// only (it reads `rbx`, never writes it; every SSE register is
+    /// caller-saved in System V, and it leaves `MXCSR` alone), uses no
+    /// stack and returns.
     /// It may continue, through the arena's link table, into other such
     /// code for the same slots and bytes: the table only ever points at the
     /// entries of blocks compiled for the same layout or at return stubs
