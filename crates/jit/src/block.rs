@@ -14,6 +14,9 @@ const TEMP_REGISTERS: [Reg; TEMPS] = [Reg::Rax, Reg::Rdx, Reg::R8, Reg::R9, Reg:
 const STATE: Reg = Reg::Rdi;
 /// The register holding the memory pointer (the second argument).
 const MEMORY: Reg = Reg::Rsi;
+/// The register holding the second memory's pointer, which the entry
+/// trampoline (`memory.rs`) loads and restores; blocks only read it.
+const SECOND: Reg = Reg::Rbx;
 /// Scratch register for shift counts, flags and addresses (caller-saved,
 /// never a temporary).
 const SCRATCH: Reg = Reg::Rcx;
@@ -64,14 +67,26 @@ impl Width {
     }
 }
 
-/// What a block works on: `slots` 64-bit state slots and `memory` bytes
-/// of memory (0, or a power of two from 8 to 1 GiB).
+/// What a block works on: `slots` 64-bit state slots, `memory` bytes of
+/// memory and `second` bytes of a second memory (each 0, or a power of two
+/// from 8 to 1 GiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     /// State slots.
     pub slots: usize,
     /// Memory bytes.
     pub memory: usize,
+    /// Second memory bytes.
+    pub second: usize,
+}
+
+/// Which of a block's two memories an access goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    /// The memory ([`Layout::memory`]).
+    Main,
+    /// The second memory ([`Layout::second`]).
+    Second,
 }
 
 /// One operation of a block. Arithmetic is 64-bit and wraps.
@@ -128,9 +143,9 @@ pub enum Op {
     SetLess(Temp, Temp),
     /// `destination = destination < source` (0 or 1).
     SetLessUnsigned(Temp, Temp),
-    /// Reads `width` bytes of memory (little-endian), zero- or
-    /// sign-extended. The offset is `address` wrapped to the memory size
-    /// and rounded down to a multiple of the width.
+    /// Reads `width` bytes of memory `region` (little-endian), zero- or
+    /// sign-extended. The offset is `address` wrapped to the region's
+    /// size and rounded down to a multiple of the width.
     LoadMemory {
         /// Destination.
         temp: Temp,
@@ -140,9 +155,11 @@ pub enum Op {
         width: Width,
         /// Sign-extend rather than zero-extend.
         signed: bool,
+        /// The memory read.
+        region: Region,
     },
-    /// Writes the low `width` bytes of `value` to memory, at an offset
-    /// formed as for [`Op::LoadMemory`].
+    /// Writes the low `width` bytes of `value` to memory `region`, at an
+    /// offset formed as for [`Op::LoadMemory`].
     StoreMemory {
         /// Byte offset.
         address: Temp,
@@ -150,6 +167,8 @@ pub enum Op {
         value: Temp,
         /// Access size.
         width: Width,
+        /// The memory written.
+        region: Region,
     },
     /// Marks the position jumps to this label go to.
     Label(Label),
@@ -186,7 +205,7 @@ pub enum Error {
     /// A table length that is not a power of two.
     BadTableLength(usize),
     /// A memory size that is not 0 or a power of two from 8 to 1 GiB, or
-    /// a memory access in a block without memory.
+    /// a memory access in a block without that memory.
     BadMemorySize(usize),
     /// A jump to a label the block does not contain.
     UnboundLabel,
@@ -302,7 +321,8 @@ impl Arena {
             // A link exit is more than 16 bytes of code, so this many
             // slots are never what fills an arena.
             let links = vec![0; (code.capacity() / 16).min(MAX_LINKS)].into_boxed_slice();
-            Ok(Self { code, used: 0, blocks: Vec::new(), links, link_slots: Vec::new(), epoch: 0 })
+            let used = crate::memory::Code::RESERVED;
+            Ok(Self { code, used, blocks: Vec::new(), links, link_slots: Vec::new(), epoch: 0 })
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -392,15 +412,16 @@ impl Arena {
         self.entry(id).layout
     }
 
-    /// Runs block `id` on `state` and `memory` and returns its result.
+    /// Runs block `id` on `state`, `memory` and `second` and returns its
+    /// result.
     ///
     /// # Panics
     ///
     /// If `id` is not a block of this arena since its last clear, if
     /// `state` has fewer slots than the block was compiled for, or if
-    /// `memory` is not exactly the size it was compiled for.
+    /// `memory` or `second` is not exactly the size it was compiled for.
     #[inline]
-    pub fn run(&self, id: BlockId, state: &mut [u64], memory: &mut [u8]) -> u64 {
+    pub fn run(&self, id: BlockId, state: &mut [u64], memory: &mut [u8], second: &mut [u8]) -> u64 {
         let entry = self.entry(id);
         assert!(
             state.len() >= entry.layout.slots,
@@ -409,9 +430,10 @@ impl Arena {
             state.len()
         );
         assert_eq!(memory.len(), entry.layout.memory, "a block was given the wrong memory size");
+        assert_eq!(second.len(), entry.layout.second, "a block was given the wrong second memory");
         #[cfg(target_arch = "x86_64")]
         {
-            self.code.run_verified(entry.offset, state, memory)
+            self.code.run_verified(entry.offset, state, memory, second)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -425,7 +447,10 @@ impl Arena {
         // The slots' targets are stale, but only code compiled from now on
         // (which sets its slots first) can reach them.
         self.link_slots.clear();
-        self.used = 0;
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.used = crate::memory::Code::RESERVED;
+        }
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -467,6 +492,8 @@ impl Block {
     /// operation; running off the end returns 0.
     pub fn compile(ops: &[Op], layout: Layout) -> Result<Self, Error> {
         let size = emit(ops, layout, Links { address: 0, first: 0 })?.code.len();
+        #[cfg(target_arch = "x86_64")]
+        let size = size + crate::memory::Code::RESERVED.next_multiple_of(16);
         let mut arena = Arena::new(size)?;
         let id = arena.add(ops, layout)?;
         Ok(Self { arena, id })
@@ -477,14 +504,15 @@ impl Block {
         self.arena.layout(self.id)
     }
 
-    /// Runs the block on `state` and `memory` and returns its result.
+    /// Runs the block on `state`, `memory` and `second` and returns its
+    /// result.
     ///
     /// # Panics
     ///
     /// If `state` has fewer slots than the block was compiled for, or
-    /// `memory` is not exactly the size it was compiled for.
-    pub fn run(&self, state: &mut [u64], memory: &mut [u8]) -> u64 {
-        self.arena.run(self.id, state, memory)
+    /// `memory` or `second` is not exactly the size it was compiled for.
+    pub fn run(&self, state: &mut [u64], memory: &mut [u8], second: &mut [u8]) -> u64 {
+        self.arena.run(self.id, state, memory, second)
     }
 }
 
@@ -505,17 +533,21 @@ struct Emitted {
 }
 
 /// Checks `ops` and translates them to x86-64 code: a System V function of
-/// the state and memory pointers that reads and writes only slots below
-/// `layout.slots` and bytes below `layout.memory`, uses only
-/// [`TEMP_REGISTERS`] and [`SCRATCH`] and no stack, jumps only inside
+/// the state and memory pointers (with the second memory's pointer in
+/// [`SECOND`], see `memory.rs`) that reads and writes only slots below
+/// `layout.slots`, bytes below `layout.memory` of the memory and bytes
+/// below `layout.second` of the second memory, writes only
+/// [`TEMP_REGISTERS`] and [`SCRATCH`], uses no stack, jumps only inside
 /// itself or through its slots of the link table `links` (whose targets
 /// [`Arena`] keeps to its own stubs and blocks of the same layout), and
 /// always returns unless the program loops forever. `Arena::run` is sound
 /// because of exactly these properties, so each arm below must keep them.
 fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
-    let Layout { slots, memory } = layout;
-    if memory != 0 && !(memory.is_power_of_two() && (8..=MAX_MEMORY).contains(&memory)) {
-        return Err(Error::BadMemorySize(memory));
+    let Layout { slots, memory, second } = layout;
+    for size in [memory, second] {
+        if size != 0 && !(size.is_power_of_two() && (8..=MAX_MEMORY).contains(&size)) {
+            return Err(Error::BadMemorySize(size));
+        }
     }
     let register = |temp: Temp| {
         TEMP_REGISTERS.get(usize::from(temp.0)).copied().ok_or(Error::NoSuchTemp(temp.0))
@@ -527,17 +559,21 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
         offset.filter(|_| in_range).ok_or(Error::SlotOutOfRange { slot, slots })
     };
     let count = |count: u8| if count < 64 { Ok(count) } else { Err(Error::ShiftTooLong(count)) };
-    // Mask keeping a `width` access inside memory: wrapped to the size,
-    // rounded down to the width. Both are powers of two, so the access
-    // ends at or before `memory`.
-    let memory_mask = |width: Width| {
+    // Mask keeping a `width` access inside its memory: wrapped to the
+    // size, rounded down to the width. Both are powers of two, so the
+    // access ends at or before the memory's end. And the address form.
+    let memory_access = |width: Width, region: Region| {
+        let (size, base) = match region {
+            Region::Main => (memory, MEMORY),
+            Region::Second => (second, SECOND),
+        };
         let bytes = width.bytes();
-        if memory < bytes || memory < 8 {
-            return Err(Error::BadMemorySize(memory));
+        if size < bytes || size < 8 {
+            return Err(Error::BadMemorySize(size));
         }
-        Ok(i32::try_from((memory - 1) & !(bytes - 1)).expect("memory is at most 1 GiB"))
+        let mask = i32::try_from((size - 1) & !(bytes - 1)).expect("memory is at most 1 GiB");
+        Ok((mask, Indexed { base, index: SCRATCH, scale: 1, displacement: 0 }))
     };
-    let in_memory = Indexed { base: MEMORY, index: SCRATCH, scale: 1, displacement: 0 };
 
     let mut assembler = Assembler::default();
     let mut stubs = Vec::new();
@@ -620,17 +656,17 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
                     if matches!(op, Op::SetLess(..)) { Condition::Less } else { Condition::Below };
                 assembler.set_if(condition, destination);
             }
-            Op::LoadMemory { temp, address, width, signed } => {
-                let mask = memory_mask(width)?;
+            Op::LoadMemory { temp, address, width, signed, region } => {
+                let (mask, at) = memory_access(width, region)?;
                 assembler.mov(SCRATCH, register(address)?);
                 assembler.and_immediate(SCRATCH, mask);
-                assembler.load_indexed(width.size(), signed, register(temp)?, in_memory);
+                assembler.load_indexed(width.size(), signed, register(temp)?, at);
             }
-            Op::StoreMemory { address, value, width } => {
-                let mask = memory_mask(width)?;
+            Op::StoreMemory { address, value, width, region } => {
+                let (mask, at) = memory_access(width, region)?;
                 assembler.mov(SCRATCH, register(address)?);
                 assembler.and_immediate(SCRATCH, mask);
-                assembler.store_indexed(width.size(), in_memory, register(value)?);
+                assembler.store_indexed(width.size(), at, register(value)?);
             }
             Op::Label(label) => {
                 let label = target(&mut assembler, label);
@@ -688,7 +724,7 @@ mod tests {
     const C: Temp = Temp(2);
 
     const fn slots(slots: usize) -> Layout {
-        Layout { slots, memory: 0 }
+        Layout { slots, memory: 0, second: 0 }
     }
 
     #[test]
@@ -711,9 +747,18 @@ mod tests {
         );
         assert_eq!(compile(&[table(0, 3)], slots(5)), Err(Error::BadTableLength(3)));
         assert_eq!(compile(&[table(1, 4)], slots(5)), Ok(()));
-        let load = Op::LoadMemory { temp: A, address: B, width: Width::Double, signed: false };
+        let load = Op::LoadMemory {
+            temp: A,
+            address: B,
+            width: Width::Double,
+            signed: false,
+            region: Region::Main,
+        };
         assert_eq!(compile(&[load], slots(0)), Err(Error::BadMemorySize(0)), "no memory");
-        assert_eq!(compile(&[], Layout { slots: 0, memory: 24 }), Err(Error::BadMemorySize(24)));
+        assert_eq!(
+            compile(&[], Layout { slots: 0, memory: 24, second: 0 }),
+            Err(Error::BadMemorySize(24))
+        );
         assert_eq!(compile(&[Op::Const(Temp(6), 0)], slots(1)), Err(Error::NoSuchTemp(6)));
         assert_eq!(compile(&[Op::ShiftLeft(A, 64)], slots(1)), Err(Error::ShiftTooLong(64)));
         assert_eq!(compile(&[Op::Jump(Label(1))], slots(1)), Err(Error::UnboundLabel));
@@ -727,7 +772,7 @@ mod tests {
 
         /// Runs `ops` on no state and returns the result.
         fn result(ops: &[Op]) -> u64 {
-            Block::compile(ops, slots(0)).unwrap().run(&mut [], &mut [])
+            Block::compile(ops, slots(0)).unwrap().run(&mut [], &mut [], &mut [])
         }
 
         #[test]
@@ -736,7 +781,7 @@ mod tests {
                 [Op::Load(A, 0), Op::Load(B, 1), Op::Add(A, B), Op::Store(2, A), Op::Return(B)];
             let block = Block::compile(&ops, slots(3)).unwrap();
             let mut state = [40, 2, 0, 99];
-            assert_eq!(block.run(&mut state, &mut []), 2);
+            assert_eq!(block.run(&mut state, &mut [], &mut []), 2);
             assert_eq!(state, [40, 2, 42, 99], "slot 3 is outside the block and untouched");
             assert_eq!(block.layout(), slots(3));
         }
@@ -819,7 +864,7 @@ mod tests {
             ops.extend(temps.clone().map(|t| Op::Move(t, Temp(last - t.0))));
             ops.extend(temps.map(|t| Op::Store(TEMPS + usize::from(t.0), t)));
             let mut state = [0; 2 * TEMPS];
-            Block::compile(&ops, slots(2 * TEMPS)).unwrap().run(&mut state, &mut []);
+            Block::compile(&ops, slots(2 * TEMPS)).unwrap().run(&mut state, &mut [], &mut []);
             let value = |n: u64| 0x1_0000_0001 * (n + 1);
             let expected: Vec<u64> =
                 (0..6).map(value).chain([5, 4, 3, 3, 4, 5].map(value)).collect();
@@ -837,33 +882,33 @@ mod tests {
             let block = Block::compile(&ops, slots(6)).unwrap();
             for (index, expected) in [(0, 10), (3, 13), (6, 12), (u64::MAX, 13)] {
                 state[0] = index;
-                block.run(&mut state, &mut []);
+                block.run(&mut state, &mut [], &mut []);
                 assert_eq!(state[5], expected, "index {index}");
             }
 
-            let layout = Layout { slots: 0, memory: 16 };
+            let layout = Layout { slots: 0, memory: 16, second: 0 };
             let mut memory = [0u8; 16];
             let store = |address: u64, value: u64, width| {
                 let ops = [
                     Op::Const(A, address),
                     Op::Const(B, value),
-                    Op::StoreMemory { address: A, value: B, width },
+                    Op::StoreMemory { address: A, value: B, width, region: Region::Main },
                 ];
                 Block::compile(&ops, layout).unwrap()
             };
-            store(17, 0x1122_3344_5566_7788, Width::Byte).run(&mut [], &mut memory);
+            store(17, 0x1122_3344_5566_7788, Width::Byte).run(&mut [], &mut memory, &mut []);
             assert_eq!(memory[1], 0x88, "wrapped to 1");
-            store(0x1f, u64::MAX, Width::Double).run(&mut [], &mut memory);
+            store(0x1f, u64::MAX, Width::Double).run(&mut [], &mut memory, &mut []);
             assert_eq!(memory[8..], [0xff; 8], "wrapped and rounded down to 8");
-            store(4, 0x8000_0001, Width::Word).run(&mut [], &mut memory);
-            store(2, 0xfffe, Width::Half).run(&mut [], &mut memory);
+            store(4, 0x8000_0001, Width::Word).run(&mut [], &mut memory, &mut []);
+            store(2, 0xfffe, Width::Half).run(&mut [], &mut memory, &mut []);
             let mut load = |address: u64, width, signed| {
                 let ops = [
                     Op::Const(B, address),
-                    Op::LoadMemory { temp: A, address: B, width, signed },
+                    Op::LoadMemory { temp: A, address: B, width, signed, region: Region::Main },
                     Op::Return(A),
                 ];
-                Block::compile(&ops, layout).unwrap().run(&mut [], &mut memory)
+                Block::compile(&ops, layout).unwrap().run(&mut [], &mut memory, &mut [])
             };
             assert_eq!(load(4, Width::Word, true), 0xffff_ffff_8000_0001);
             assert_eq!(load(4, Width::Word, false), 0x8000_0001);
@@ -895,10 +940,10 @@ mod tests {
             ];
             let block = Block::compile(&ops, slots(2)).unwrap();
             let mut state = [100_000, 0];
-            assert_eq!(block.run(&mut state, &mut []), 0, "running off the end returns 0");
+            assert_eq!(block.run(&mut state, &mut [], &mut []), 0, "running off the end returns 0");
             assert_eq!(state[1], 100_000 * 100_001 / 2);
             let mut state = [0, 5];
-            assert_eq!((block.run(&mut state, &mut []), state[1]), (7, 0));
+            assert_eq!((block.run(&mut state, &mut [], &mut []), state[1]), (7, 0));
         }
 
         #[test]
@@ -908,7 +953,8 @@ mod tests {
                 .map(|n| arena.add(&[Op::Const(A, n), Op::Return(A)], slots(0)).unwrap())
                 .collect();
             assert_eq!(arena.len(), 200);
-            let results: Vec<u64> = ids.iter().map(|&id| arena.run(id, &mut [], &mut [])).collect();
+            let results: Vec<u64> =
+                ids.iter().map(|&id| arena.run(id, &mut [], &mut [], &mut [])).collect();
             assert_eq!(results, (0..200).collect::<Vec<_>>());
             let mut full = arena.add(&[Op::Return(A)], slots(0));
             while full.is_ok() {
@@ -918,7 +964,7 @@ mod tests {
             arena.clear();
             assert!(arena.is_empty());
             let id = arena.add(&[Op::Const(A, 5), Op::Return(A)], slots(0)).unwrap();
-            assert_eq!(arena.run(id, &mut [], &mut []), 5);
+            assert_eq!(arena.run(id, &mut [], &mut [], &mut []), 5);
         }
 
         #[test]
@@ -938,19 +984,19 @@ mod tests {
             };
             let (first, second) = (block(&mut arena, 1), block(&mut arena, 2));
             let mut state = [0];
-            let result = arena.run(first, &mut state, &mut []);
+            let result = arena.run(first, &mut state, &mut [], &mut []);
             assert_eq!((result as u32, state[0]), (11, 1), "unlinked: returns");
             let exit = arena.returned_link(result).unwrap();
             assert_eq!(arena.returned_link(11), None);
 
             arena.link(exit, second);
-            let result = arena.run(first, &mut state, &mut []);
+            let result = arena.run(first, &mut state, &mut [], &mut []);
             assert_eq!((result as u32, state[0]), (12, 4), "ran on into the second block");
             assert_ne!(arena.returned_link(result), Some(exit));
             assert_eq!(result >> 63, 0);
 
             arena.unlink(exit);
-            assert_eq!(arena.run(first, &mut state, &mut []) as u32, 11);
+            assert_eq!(arena.run(first, &mut state, &mut [], &mut []) as u32, 11);
 
             // A block linked to itself loops until it returns some other
             // way.
@@ -969,9 +1015,10 @@ mod tests {
             ];
             let looping = arena.add(&countdown, slots(1)).unwrap();
             let mut state = [5];
-            let exit = arena.returned_link(arena.run(looping, &mut state, &mut [])).unwrap();
+            let exit =
+                arena.returned_link(arena.run(looping, &mut state, &mut [], &mut [])).unwrap();
             arena.link(exit, looping);
-            assert_eq!((arena.run(looping, &mut state, &mut []), state[0]), (99, 0));
+            assert_eq!((arena.run(looping, &mut state, &mut [], &mut []), state[0]), (99, 0));
         }
 
         #[test]
@@ -980,7 +1027,7 @@ mod tests {
             let mut arena = Arena::new(4096).unwrap();
             let from = arena.add(&[Op::Link(0)], slots(1)).unwrap();
             let to = arena.add(&[], slots(2)).unwrap();
-            let exit = arena.returned_link(arena.run(from, &mut [0], &mut [])).unwrap();
+            let exit = arena.returned_link(arena.run(from, &mut [0], &mut [], &mut [])).unwrap();
             arena.link(exit, to);
         }
 
@@ -989,7 +1036,7 @@ mod tests {
         fn cleared_links_are_refused() {
             let mut arena = Arena::new(4096).unwrap();
             let from = arena.add(&[Op::Link(0)], slots(0)).unwrap();
-            let exit = arena.returned_link(arena.run(from, &mut [], &mut [])).unwrap();
+            let exit = arena.returned_link(arena.run(from, &mut [], &mut [], &mut [])).unwrap();
             arena.clear();
             arena.unlink(exit);
         }
@@ -1000,7 +1047,7 @@ mod tests {
             let mut arena = Arena::new(64).unwrap();
             let id = arena.add(&[], slots(0)).unwrap();
             arena.clear();
-            arena.run(id, &mut [], &mut []);
+            arena.run(id, &mut [], &mut [], &mut []);
         }
 
         #[test]
@@ -1010,21 +1057,87 @@ mod tests {
                 .map(|n| arena.add(&[Op::Const(A, n), Op::Return(A)], slots(0)).unwrap())
                 .collect();
             let results = std::thread::spawn(move || {
-                ids.iter().map(|&id| arena.run(id, &mut [], &mut [])).collect::<Vec<_>>()
+                ids.iter().map(|&id| arena.run(id, &mut [], &mut [], &mut [])).collect::<Vec<_>>()
             });
             assert_eq!(results.join().unwrap(), (0..50).collect::<Vec<_>>());
         }
 
         #[test]
+        fn the_second_memory_is_its_own_and_wraps_to_its_size() {
+            let layout = Layout { slots: 1, memory: 32, second: 16 };
+            let ops = [
+                // second[5] = 0xab (wrapped from 21), memory[5] = 0xcd.
+                Op::Const(A, 21),
+                Op::Const(B, 0xab),
+                Op::StoreMemory {
+                    address: A,
+                    value: B,
+                    width: Width::Byte,
+                    region: Region::Second,
+                },
+                Op::Const(A, 5),
+                Op::Const(B, 0xcd),
+                Op::StoreMemory { address: A, value: B, width: Width::Byte, region: Region::Main },
+                // state[0] = second[8..16] (from 0x1b, rounded down and wrapped).
+                Op::Const(A, 0x1b),
+                Op::LoadMemory {
+                    temp: B,
+                    address: A,
+                    width: Width::Double,
+                    signed: false,
+                    region: Region::Second,
+                },
+                Op::Store(0, B),
+            ];
+            let block = Block::compile(&ops, layout).unwrap();
+            let (mut state, mut memory, mut second) = ([0], [0u8; 32], [0u8; 16]);
+            second[8..].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+            // Many runs: the trampoline keeps the caller's registers.
+            for _ in 0..1000 {
+                block.run(&mut state, &mut memory, &mut second);
+            }
+            assert_eq!((second[5], memory[5]), (0xab, 0xcd));
+            assert_eq!(memory.iter().filter(|&&b| b != 0).count(), 1, "one byte of memory");
+            assert_eq!(state[0], 0x0102_0304_0506_0708);
+        }
+
+        #[test]
+        fn a_second_memory_access_needs_a_second_memory() {
+            let ops = [
+                Op::Const(A, 0),
+                Op::LoadMemory {
+                    temp: B,
+                    address: A,
+                    width: Width::Byte,
+                    signed: false,
+                    region: Region::Second,
+                },
+            ];
+            let layout = Layout { slots: 0, memory: 16, second: 0 };
+            assert_eq!(Block::compile(&ops, layout).err(), Some(Error::BadMemorySize(0)));
+        }
+
+        #[test]
+        #[should_panic(expected = "the wrong second memory")]
+        fn another_second_memory_is_refused() {
+            let layout = Layout { slots: 0, memory: 0, second: 8 };
+            Block::compile(&[], layout).unwrap().run(&mut [], &mut [], &mut [0; 16]);
+        }
+
+        #[test]
         #[should_panic(expected = "a block for 2 slots was given 1")]
         fn a_short_state_is_refused() {
-            Block::compile(&[Op::Load(A, 1)], slots(2)).unwrap().run(&mut [0], &mut []);
+            Block::compile(&[Op::Load(A, 1)], slots(2)).unwrap().run(&mut [0], &mut [], &mut []);
         }
 
         #[test]
         #[should_panic(expected = "the wrong memory size")]
         fn other_memory_is_refused() {
-            Block::compile(&[], Layout { slots: 0, memory: 8 }).unwrap().run(&mut [], &mut [0; 16]);
+            Block::compile(&[], Layout { slots: 0, memory: 8, second: 0 }).unwrap().run(
+                &mut [],
+                &mut [0; 16],
+                &mut [],
+            );
         }
     }
 }

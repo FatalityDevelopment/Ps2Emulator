@@ -3,7 +3,7 @@
 use crate::{Bus, Ee, Exception, cop0::reg};
 
 /// Base virtual address of the scratchpad mapping.
-const SCRATCHPAD_BASE: u32 = 0x7000_0000;
+pub(crate) const SCRATCHPAD_BASE: u32 = 0x7000_0000;
 /// Base of the 32 KiB KSEG3 window the BIOS kernel maps for its own data.
 const KERNEL_WINDOW_BASE: u32 = 0xffff_8000;
 /// Main RAM backing [`KERNEL_WINDOW_BASE`] (TLB entry 1 as set by the BIOS).
