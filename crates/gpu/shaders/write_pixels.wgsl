@@ -17,9 +17,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let bit = n * pixels.bits;
     let word = bit >> 5u;
     let offset = bit & 31u;
-    var value = data[word] >> offset;
+    var value = data[pixels.data + word] >> offset;
     if (offset + pixels.bits > 32u) {
-        value |= data[word + 1u] << (32u - offset);
+        value |= data[pixels.data + word + 1u] << (32u - offset);
     }
     if (pixels.bits < 32u) {
         value &= (1u << pixels.bits) - 1u;
