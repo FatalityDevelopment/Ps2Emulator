@@ -50,6 +50,14 @@ var<immediate> params: Params;
 // the lists that follow the offsets, then the lists: primitive numbers in
 // drawing order.
 @group(0) @binding(4) var<storage, read> bins: array<u32>;
+// The same local memory as `memory`, read plainly for texels (atomic
+// loads are slower: on the UHD 630 about a tenth of the shader's time).
+// That is safe because a batch never writes pages it samples
+// (`GpuRenderer::queue` draws the batch first), and writes of earlier
+// batches and uploads are behind barriers. Frame and depth reads stay
+// atomic: an invocation reads words it and its neighbours write in the
+// same dispatch.
+@group(0) @binding(5) var<storage, read> texels: array<u32>;
 
 const STRIDE: u32 = 136u;
 const WORDS_IN_MEMORY: u32 = 1048576u;
@@ -445,7 +453,9 @@ fn expand_texel(raw: u32, source: u32, texa_low: u32, texa_high: u32) -> u32 {
 }
 
 fn fetch_texel(p: u32, u: u32, v: u32) -> u32 {
-    let raw = read_pixel(p + 109u, vec2<u32>(u, v));
+    let texture = p + 109u;
+    let place = locate_in(texture, vec2<u32>(u, v));
+    let raw = (texels[place.x] >> place.y) & prims[texture + 9u];
     let source = prims[p + 119u] & 255u;
     switch (source) {
         case 0u: { return raw; }
