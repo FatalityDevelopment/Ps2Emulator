@@ -10,9 +10,7 @@ says where the time goes, what was done and what is left, in order. Design
 background: [`gpu-renderer.md`](gpu-renderer.md); overall state:
 [`remaining-work.md`](remaining-work.md).
 
-Branch: `gpu-draw` (on top of `gpu-transfers` → PR 35 `gpu-skeleton`).
-Last commit: `214e7fd gpu: run a batch's dispatch while the CPU carries on`.
-Nothing is pushed.
+The drawing work up to here was merged in PR 36 (`gpu-draw`).
 
 ## Where it stands
 
@@ -93,6 +91,14 @@ so no renderer can beat ~20 s there.
   allocation per primitive gone); `draw_batch` reuses its vectors.
 - Binning skips tiles a triangle's bounds touch but the triangle misses
   (`touches` in `crates/gpu/src/draw.rs`).
+
+- **32-bit fast path (task 5, first part):** `encode` flags the edges and
+  each plane whose values provably stay in the i32 range over the bounds
+  (`narrow` in `crates/gpu/src/draw.rs`), and the shader then uses i32
+  arithmetic, exact by construction. Pixels that fill their whole word are
+  written with one `atomicStore` instead of an AND and an OR. Trace: GPU
+  best of 3 5.10 → 5.02 s, median 5.45 → 5.20 s, CPU renderer 5.2–5.3 s.
+  A small gain: the arithmetic is not the main cost; the waits are.
 
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630

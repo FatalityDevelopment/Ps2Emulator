@@ -17,6 +17,16 @@ pub(crate) const STRIDE: usize = 136;
 fn whole(fixed: i64, limit: u32) -> u32 {
     (fixed >> 16).clamp(0, i64::from(limit)) as u32
 }
+/// Whether `start + step_x·x + step_y·y`, and every partial sum the shader
+/// forms on the way, stays in the i32 range for `x` in `0..=width` and `y`
+/// in `0..=height`: then i32 arithmetic gives exactly the i64 value.
+fn narrow(start: i64, step_x: i64, step_y: i64, width: i32, height: i32) -> bool {
+    let reach = i128::from(start).abs()
+        + i128::from(step_x).abs() * i128::from(width.max(0))
+        + i128::from(step_y).abs() * i128::from(height.max(0));
+    reach <= i128::from(i32::MAX)
+}
+
 /// Palettes (256 colours) the shader can address per batch.
 pub(crate) const PALETTES: usize = 1024;
 /// Where a batch's tile lists and palettes start in its staging slot (the
@@ -208,6 +218,21 @@ impl Gpu {
         if still(&planes[5]) {
             bits |= 1 << 18;
             record[135] = whole(planes[5].origin, 255);
+        }
+        // Values that stay in the i32 range over the bounds get the
+        // shader's 32-bit arithmetic.
+        let fits = |start: i64, step_x: i64, step_y: i64| {
+            narrow(start, step_x, step_y, right - left, bottom - top)
+        };
+        if let Some(edges) = &primitive.edges
+            && edges.iter().all(|e| fits(e.start, e.step_x, e.step_y))
+        {
+            bits |= 1 << 19;
+        }
+        if primitive.line.is_none() {
+            for (n, plane) in planes.iter().enumerate() {
+                bits |= u32::from(fits(plane.origin, plane.dx, plane.dy)) << (20 + n);
+            }
         }
         record[27] = bits;
         record

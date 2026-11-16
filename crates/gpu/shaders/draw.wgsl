@@ -75,6 +75,9 @@ const FLAG_MINIFY: u32 = 32768u;
 const FLAG_STILL_COLOUR: u32 = 65536u;
 const FLAG_STILL_Z: u32 = 131072u;
 const FLAG_STILL_FOG: u32 = 262144u;
+// The edge values fit in 32 bits over the bounds; bits 20..29 say the same
+// of each plane (see `plane`).
+const FLAG_NARROW_EDGES: u32 = 524288u;
 
 fn signed(word: u32) -> i32 {
     return bitcast<i32>(word);
@@ -94,14 +97,25 @@ var<private> line_step: i64;
 var<private> line_steps: i64;
 var<private> on_line: bool;
 
-// The attribute whose plane is at `at`, at pixel (x, y) of the primitive
-// (origin + dx·x + dy·y, wrapping) or at the step of the line.
-fn plane(at: u32, x: i32, y: i32) -> i64 {
+// Bit n set: plane n of the primitive being shaded fits in 32 bits over its
+// bounds (FLAG_NARROW_PLANES).
+var<private> narrow_planes: u32;
+
+// Attribute n (planes start at `a`) at pixel (x, y) of the primitive
+// (origin + dx·x + dy·y, wrapping) or at the step of the line. A narrow
+// plane's sums never leave the i32 range, so i32 arithmetic on the low
+// words gives the same value as i64 at a fraction of the cost (i64 is
+// emulated on the GPUs this runs on).
+fn plane(a: u32, n: u32, x: i32, y: i32) -> i64 {
+    let at = a + n * 6u;
     if (on_line) {
         if (line_steps == i64(0)) {
             return read_i64(at);
         }
         return read_i64(at) + floor_div(read_i64(at + 2u) * line_step, line_steps);
+    }
+    if (((narrow_planes >> n) & 1u) != 0u) {
+        return i64(signed(prims[at]) + signed(prims[at + 2u]) * x + signed(prims[at + 4u]) * y);
     }
     return read_i64(at) + read_i64(at + 2u) * i64(x) + read_i64(at + 4u) * i64(y);
 }
@@ -152,6 +166,11 @@ fn write_pixel(b: u32, at: vec2<u32>, value: u32, keep: u32) {
     let place = locate_in(b, at);
     let field = prims[b + 9u] & ~keep;
     if (field == 0u) {
+        return;
+    }
+    if (field == 0xffffffffu) {
+        // The pixel is the whole word: one store instead of two updates.
+        atomicStore(&memory[place.x], value);
         return;
     }
     atomicAnd(&memory[place.x], ~(field << place.y));
@@ -417,8 +436,8 @@ fn apply_texture(texel: u32, vertex: u32, tfx: u32, tcc: bool) -> u32 {
 
 // The vertex colour combined with the texture at this pixel.
 fn textured(p: u32, flags: u32, a: u32, dx: i32, dy: i32, vertex: u32) -> u32 {
-    let s = plane(a + 36u, dx, dy);
-    let t = plane(a + 42u, dx, dy);
+    let s = plane(a, 6u, dx, dy);
+    let t = plane(a, 7u, dx, dy);
     var u: i64;
     var v: i64;
     var q = i64(0);
@@ -427,7 +446,7 @@ fn textured(p: u32, flags: u32, a: u32, dx: i32, dy: i32, vertex: u32) -> u32 {
         u = s >> 12u;
         v = t >> 12u;
     } else {
-        q = plane(a + 48u, dx, dy) >> 16u;
+        q = plane(a, 8u, dx, dy) >> 16u;
         u = floor_div((s >> 16u) * i64(prims[p + 122u]) * i64(256), q);
         v = floor_div((t >> 16u) * i64(prims[p + 123u]) * i64(256), q);
     }
@@ -473,11 +492,22 @@ fn shade(p: u32, at: vec2<i32>) {
     let dx = at.x - left;
     let dy = at.y - top;
     let kind = prims[p + 4u];
+    let flags = prims[p + 27u];
+    narrow_planes = flags >> 20u;
     if (kind == 1u) {
+        let narrow = (flags & FLAG_NARROW_EDGES) != 0u;
         for (var e = 0u; e < 3u; e++) {
             let q = p + 34u + e * 7u;
-            let w = read_i64(q) + read_i64(q + 2u) * i64(dx) + read_i64(q + 4u) * i64(dy);
-            if (!covered(w, prims[q + 6u])) {
+            var inside: bool;
+            if (narrow) {
+                // As for narrow planes: the same value as in i64.
+                let w = signed(prims[q]) + signed(prims[q + 2u]) * dx + signed(prims[q + 4u]) * dy;
+                inside = w > 0 || (w == 0 && prims[q + 6u] != 0u);
+            } else {
+                let w = read_i64(q) + read_i64(q + 2u) * i64(dx) + read_i64(q + 4u) * i64(dy);
+                inside = covered(w, prims[q + 6u]);
+            }
+            if (!inside) {
                 return;
             }
         }
@@ -528,16 +558,16 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     let a = p + 55u;
     var colour = prims[p + 133u];
     if ((flags & FLAG_STILL_COLOUR) == 0u) {
-        colour = whole(plane(a, dx, dy), 255u)
-            | (whole(plane(a + 6u, dx, dy), 255u) << 8u)
-            | (whole(plane(a + 12u, dx, dy), 255u) << 16u)
-            | (whole(plane(a + 18u, dx, dy), 255u) << 24u);
+        colour = whole(plane(a, 0u, dx, dy), 255u)
+            | (whole(plane(a, 1u, dx, dy), 255u) << 8u)
+            | (whole(plane(a, 2u, dx, dy), 255u) << 16u)
+            | (whole(plane(a, 3u, dx, dy), 255u) << 24u);
     }
     var z = 0u;
     if ((flags & FLAG_DEPTH_TEST) != 0u) {
         z = prims[p + 134u];
         if ((flags & FLAG_STILL_Z) == 0u) {
-            z = whole(plane(a + 24u, dx, dy), prims[p + 30u]);
+            z = whole(plane(a, 4u, dx, dy), prims[p + 30u]);
         }
     }
     if ((flags & FLAG_TEXTURE) != 0u) {
@@ -546,7 +576,7 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     if ((flags & FLAG_FOG) != 0u) {
         var coefficient = prims[p + 135u];
         if ((flags & FLAG_STILL_FOG) == 0u) {
-            coefficient = whole(plane(a + 30u, dx, dy), 255u);
+            coefficient = whole(plane(a, 5u, dx, dy), 255u);
         }
         colour = fogged(colour, coefficient, prims[p + 33u]);
     }
