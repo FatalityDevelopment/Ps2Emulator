@@ -27,15 +27,33 @@ unsafe impl Send for Code {}
 // SAFETY: see `Send`; shared references only run the code.
 unsafe impl Sync for Code {}
 
+/// The entry trampoline at the start of every region, a System V
+/// `fn(state, memory, second, entry) -> u64`: it saves `rbx`, puts the
+/// second memory's pointer there for the block (which only reads it), calls
+/// the block at `entry` with the state and memory pointers still in `rdi`
+/// and `rsi`, restores `rbx` and returns the block's result.
+const TRAMPOLINE: [u8; 8] = [
+    0x53, // push rbx
+    0x48, 0x89, 0xd3, // mov rbx, rdx
+    0xff, 0xd1, // call rcx
+    0x5b, // pop rbx
+    0xc3, // ret
+];
+
 impl Code {
-    /// Maps a region of at least `capacity` bytes.
+    /// Bytes at the start of the region taken by the trampoline: code is
+    /// written after them.
+    pub(crate) const RESERVED: usize = TRAMPOLINE.len();
+
+    /// Maps a region of at least `capacity` bytes, with the trampoline.
     pub(crate) fn new(capacity: usize) -> io::Result<Self> {
-        let mapped = capacity.max(1).div_ceil(PAGE) * PAGE;
+        let mapped = (capacity + Self::RESERVED).max(1).div_ceil(PAGE) * PAGE;
         let start = NonNull::new(os::map_writable(mapped)?)
             .ok_or_else(|| io::Error::other("the system mapped code at address zero"))?;
-        let code = Self { start, mapped };
+        let mut code = Self { start, mapped };
         // On failure `code` is dropped here, which unmaps the pages.
         os::make_executable(start.as_ptr(), mapped)?;
+        code.write(0, &TRAMPOLINE)?;
         Ok(code)
     }
 
@@ -54,7 +72,8 @@ impl Code {
     ///
     /// Writing code is harmless; what makes running it sound is the
     /// contract of [`Code::run_verified`], so only `block.rs` calls this,
-    /// with code it has generated and checked.
+    /// with code it has generated and checked, at offsets from
+    /// [`Code::RESERVED`] (and `new`, for the trampoline).
     ///
     /// # Panics
     ///
@@ -82,30 +101,48 @@ impl Code {
         os::make_executable(pages, length)
     }
 
-    /// Runs the code at `offset` with `state` and `memory` as its
-    /// arguments and returns its result.
+    /// Runs the code at `offset` on `state`, `memory` and `second` and
+    /// returns its result.
     ///
     /// The caller (`Arena::run`) guarantees that `offset` is the entry of
-    /// code produced by the block compiler for at most `state.len()` slots
-    /// and exactly `memory.len()` bytes of memory: a System V
-    /// `fn(*mut u64, *mut u8) -> u64` that reads and writes only those
-    /// slots and bytes, keeps to caller-saved registers, uses no stack and
-    /// returns. It may continue, through the arena's link table, into
-    /// other such code for the same slots and bytes: the table only ever
-    /// points at the entries of blocks compiled for the same layout or at
-    /// return stubs of the block owning the slot.
-    pub(crate) fn run_verified(&self, offset: usize, state: &mut [u64], memory: &mut [u8]) -> u64 {
-        assert!(offset < self.mapped, "entry inside the region");
+    /// code produced by the block compiler for at most `state.len()` slots,
+    /// exactly `memory.len()` bytes of memory and exactly `second.len()`
+    /// bytes of second memory: a System V `fn(*mut u64, *mut u8) -> u64`
+    /// that also takes the second memory's pointer in `rbx`, reads and
+    /// writes only those slots and bytes, writes caller-saved registers
+    /// only (it reads `rbx`, never writes it), uses no stack and returns.
+    /// It may continue, through the arena's link table, into other such
+    /// code for the same slots and bytes: the table only ever points at the
+    /// entries of blocks compiled for the same layout or at return stubs
+    /// of the block owning the slot.
+    ///
+    /// It is called through [`TRAMPOLINE`], written at offset 0 by
+    /// [`Code::new`] and never overwritten (code is written after
+    /// [`Code::RESERVED`]), which saves `rbx`, sets it and restores it, so
+    /// the call keeps every register the System V convention says it must.
+    pub(crate) fn run_verified(
+        &self,
+        offset: usize,
+        state: &mut [u64],
+        memory: &mut [u8],
+        second: &mut [u8],
+    ) -> u64 {
+        assert!(
+            (Self::RESERVED..self.mapped).contains(&offset),
+            "entry inside the region, after the trampoline"
+        );
         // SAFETY: `offset` lies in the mapping (checked above).
         let entry = unsafe { self.start.as_ptr().add(offset) };
-        // SAFETY: `entry` is the entry of code with the signature below
-        // (the contract above). A function pointer and a data pointer have
-        // the same size and representation on x86-64.
-        let entry: extern "sysv64" fn(*mut u64, *mut u8) -> u64 =
-            unsafe { std::mem::transmute::<*mut u8, _>(entry) };
-        // The code only touches `state`'s slots and `memory`'s bytes,
-        // which are borrowed mutably for the duration of the call.
-        entry(state.as_mut_ptr(), memory.as_mut_ptr())
+        // SAFETY: offset 0 holds `TRAMPOLINE` (written by `new`; `write`
+        // is only given offsets from `RESERVED` by `block.rs`), a function
+        // with the signature below. A function pointer and a data pointer
+        // have the same size and representation on x86-64.
+        let trampoline: extern "sysv64" fn(*mut u64, *mut u8, *mut u8, *const u8) -> u64 =
+            unsafe { std::mem::transmute::<*mut u8, _>(self.start.as_ptr()) };
+        // The code only touches `state`'s slots, `memory`'s bytes and
+        // `second`'s bytes, which are borrowed mutably for the duration of
+        // the call, and `entry` is code with the contract above.
+        trampoline(state.as_mut_ptr(), memory.as_mut_ptr(), second.as_mut_ptr(), entry)
     }
 }
 

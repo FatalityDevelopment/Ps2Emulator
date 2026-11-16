@@ -5,16 +5,17 @@
 //! which is all non-MMI instructions read or write, so the upper halves
 //! are preserved for free.
 
-use ps2_jit::{Label, Op, Temp, Width};
+use ps2_jit::{Label, Op, Region, Temp, Width};
 
 use super::{
     BRANCH_TAKEN, BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, COP1_USABLE,
     DELAY_SLOT,
 };
 use crate::{
-    Instruction,
+    Instruction, SCRATCHPAD_SIZE,
     cpu::{FPU_SLOT, HI_SLOT, LO_SLOT, sign_extend32},
     fpu::{self, FCR0_REVISION, FCR31_WRITABLE, SIGN, flag},
+    memory::SCRATCHPAD_BASE,
 };
 
 const A: Temp = Temp(0);
@@ -543,19 +544,21 @@ impl Builder {
                 // LWC1
                 self.require_cop1(exit);
                 self.address(i);
-                self.require_ram(4, exit);
-                self.op(Op::LoadMemory { temp: B, address: A, width: Width::Word, signed: false });
-                self.op(Op::Store(fpr(rt), B));
+                self.memory_access(4, false, exit, |l, region| {
+                    let width = Width::Word;
+                    l.op(Op::LoadMemory { temp: B, address: A, width, signed: false, region });
+                    l.op(Op::Store(fpr(rt), B));
+                });
             }
             0x37 => self.load(i, Width::Double, false, exit),
             0x39 => {
                 // SWC1
                 self.require_cop1(exit);
                 self.address(i);
-                self.require_ram(4, exit);
-                self.require_data_line(exit);
-                self.op(Op::Load(B, fpr(rt)));
-                self.op(Op::StoreMemory { address: A, value: B, width: Width::Word });
+                self.memory_access(4, true, exit, |l, region| {
+                    l.op(Op::Load(B, fpr(rt)));
+                    l.op(Op::StoreMemory { address: A, value: B, width: Width::Word, region });
+                });
             }
             0x3f => self.store(i, Width::Double, exit),
             _ => return false,
@@ -802,53 +805,98 @@ impl Builder {
         self.op(Op::JumpIfNotZero(C, exit));
     }
 
+    /// Emits `access` for the `bytes`-wide access at virtual address `A`
+    /// where it lands, as [`Ee::translate`] maps it: in the scratchpad
+    /// (`0x7000_0000..0x8000_0000`, mirrored) with `A` its offset and
+    /// [`Region::Second`], or in main RAM with `A` the RAM offset and
+    /// [`Region::Main`] after [`Builder::require_ram`] (and for a store
+    /// [`Builder::require_data_line`]; code never runs from the
+    /// scratchpad, so its stores need no check). A misaligned access or
+    /// any other address leaves through `exit`.
+    fn memory_access(
+        &mut self,
+        bytes: u32,
+        store: bool,
+        exit: Label,
+        mut access: impl FnMut(&mut Self, Region),
+    ) {
+        let scratchpad = self.label();
+        let done = self.label();
+        self.op(Op::Move(B, A));
+        self.op(Op::ShiftRight(B, 28));
+        self.op(Op::Const(C, u64::from(SCRATCHPAD_BASE >> 28)));
+        self.op(Op::Xor(B, C));
+        self.op(Op::JumpIfZero(B, scratchpad));
+        self.require_ram(bytes, exit);
+        if store {
+            self.require_data_line(exit);
+        }
+        access(self, Region::Main);
+        self.op(Op::Jump(done));
+        self.op(Op::Label(scratchpad));
+        if bytes > 1 {
+            self.op(Op::Move(B, A));
+            self.op(Op::Const(C, u64::from(bytes - 1)));
+            self.op(Op::And(B, C));
+            self.op(Op::JumpIfNotZero(B, exit));
+        }
+        self.op(Op::Const(C, (SCRATCHPAD_SIZE - 1) as u64));
+        self.op(Op::And(A, C));
+        access(self, Region::Second);
+        self.op(Op::Label(done));
+    }
+
     fn load(&mut self, i: Instruction, width: Width, signed: bool, exit: Label) {
         self.address(i);
-        self.require_ram(width.bytes() as u32, exit);
-        self.op(Op::LoadMemory { temp: B, address: A, width, signed });
-        self.set(i.rt(), B);
+        self.memory_access(width.bytes() as u32, false, exit, |l, region| {
+            l.op(Op::LoadMemory { temp: B, address: A, width, signed, region });
+            l.set(i.rt(), B);
+        });
     }
 
     fn store(&mut self, i: Instruction, width: Width, exit: Label) {
         self.address(i);
-        self.require_ram(width.bytes() as u32, exit);
-        self.require_data_line(exit);
-        self.get(B, i.rt());
-        self.op(Op::StoreMemory { address: A, value: B, width });
+        self.memory_access(width.bytes() as u32, true, exit, |l, region| {
+            l.get(B, i.rt());
+            l.op(Op::StoreMemory { address: A, value: B, width, region });
+        });
     }
 
-    /// `A` = the quadword address of `LQ`/`SQ` (low four bits ignored),
-    /// `C` = `A + 8`, after checking it maps to RAM.
-    fn quad_address(&mut self, i: Instruction, exit: Label) {
+    /// `A` = the quadword address of `LQ`/`SQ` (low four bits ignored).
+    fn quad_address(&mut self, i: Instruction) {
         self.address(i);
         self.op(Op::Const(B, u64::from(!0xfu32)));
         self.op(Op::And(A, B));
-        self.require_ram(1, exit);
     }
 
     fn load_quad(&mut self, i: Instruction, exit: Label) {
-        self.quad_address(i, exit);
-        self.op(Op::LoadMemory { temp: B, address: A, width: Width::Double, signed: false });
-        self.op(Op::Const(C, 8));
-        self.op(Op::Add(A, C));
-        self.op(Op::LoadMemory { temp: C, address: A, width: Width::Double, signed: false });
+        self.quad_address(i);
         let rt = i.rt();
-        if rt != 0 {
-            self.op(Op::Store(2 * rt, B));
-            self.op(Op::Store(2 * rt + 1, C));
-        }
+        self.memory_access(1, false, exit, |l, region| {
+            let width = Width::Double;
+            l.op(Op::LoadMemory { temp: B, address: A, width, signed: false, region });
+            l.op(Op::Const(C, 8));
+            l.op(Op::Add(A, C));
+            l.op(Op::LoadMemory { temp: C, address: A, width, signed: false, region });
+            if rt != 0 {
+                l.op(Op::Store(2 * rt, B));
+                l.op(Op::Store(2 * rt + 1, C));
+            }
+        });
     }
 
     fn store_quad(&mut self, i: Instruction, exit: Label) {
-        self.quad_address(i, exit);
-        self.require_data_line(exit);
+        self.quad_address(i);
         let rt = i.rt();
-        self.get(B, rt);
-        self.op(Op::StoreMemory { address: A, value: B, width: Width::Double });
-        self.op(Op::Const(C, 8));
-        self.op(Op::Add(A, C));
-        self.op(if rt == 0 { Op::Const(B, 0) } else { Op::Load(B, 2 * rt + 1) });
-        self.op(Op::StoreMemory { address: A, value: B, width: Width::Double });
+        self.memory_access(1, true, exit, |l, region| {
+            let width = Width::Double;
+            l.get(B, rt);
+            l.op(Op::StoreMemory { address: A, value: B, width, region });
+            l.op(Op::Const(C, 8));
+            l.op(Op::Add(A, C));
+            l.op(if rt == 0 { Op::Const(B, 0) } else { Op::Load(B, 2 * rt + 1) });
+            l.op(Op::StoreMemory { address: A, value: B, width, region });
+        });
     }
 
     /// Lowers branch `i` (instruction `k`, at `pc`) and its delay slot,

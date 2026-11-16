@@ -309,18 +309,19 @@ fn blocks_run_and_side_exits_resume_in_the_interpreter() {
     let program = [
         i(0x09, 0, 1, 5),      // addiu at, zero, 5
         i(0x2b, 20, 1, 0),     // sw    at, 0(s4)       (RAM)
-        i(0x2b, 21, 1, 0),     // sw    at, 0(s5)       (scratchpad: side exit)
+        i(0x2b, 23, 1, 0),     // sw    at, 0(s7)       (kernel window: side exit)
         i(0x23, 20, 2, 0),     // lw    v0, 0(s4)
         i(0x05, 2, 0, 0xffff), // bnez  v0, -1 (to itself)
         i(0x09, 2, 2, 0xffff), // addiu v0, v0, -1      (delay slot)
     ];
     let mut rng = Rng(1);
     let (mut ee, mut bus) = machine(&program, &mut rng);
+    ee.set_gpr(23, 0xffff_8000);
     ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
-    assert_eq!((ee.pc(), ee.cycles()), (CODE + 8, 2), "left before the scratchpad store");
+    assert_eq!((ee.pc(), ee.cycles()), (CODE + 8, 2), "left before the kernel window store");
     ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
     assert_eq!(ee.cycles(), 3, "the store was interpreted");
-    assert_eq!(ee.scratchpad()[..4], 5u32.to_le_bytes());
+    assert_eq!(bus.read32(0x7_8000), 5, "through the kernel window to RAM");
     ee.step_compiled(&mut bus, &mut recompiler, 5).unwrap();
     assert_eq!(ee.cycles(), 4, "the block does not fit before cycle 5: one step");
     ee.step_compiled(&mut bus, &mut recompiler, 6).unwrap();
@@ -330,6 +331,39 @@ fn blocks_run_and_side_exits_resume_in_the_interpreter() {
     assert_eq!((ee.pc(), ee.cycles()), (CODE + 16, 10), "blocks back to back up to the deadline");
     assert_eq!(ee.gpr(2) as u64, 2);
     assert!(recompiler.blocks() >= 2);
+}
+
+#[test]
+fn scratchpad_accesses_run_in_blocks() {
+    let mut recompiler = Recompiler::new();
+    if !recompiler.is_enabled() {
+        return;
+    }
+    // Stores and loads of every width through the scratchpad (s5), one
+    // through a mirror of it, then a misaligned one, which leaves.
+    let program = [
+        i(0x09, 0, 1, 0x1234),  // addiu at, zero, 0x1234
+        i(0x2b, 21, 1, 8),      // sw    at, 8(s5)
+        i(0x29, 21, 1, 0x3ffe), // sh   at, 0x3ffe(s5)
+        i(0x28, 21, 1, 3),      // sb    at, 3(s5)
+        i(0x3f, 21, 1, 16),     // sd    at, 16(s5)
+        i(0x1f, 21, 1, 32),     // sq    at, 32(s5)
+        i(0x23, 24, 2, 8),      // lw    v0, 8(t8)       (t8 = a mirror)
+        i(0x25, 21, 3, 0x3ffe), // lhu  v1, 0x3ffe(s5)
+        i(0x1e, 21, 4, 32),     // lq    a0, 32(s5)
+        i(0x2b, 21, 1, 2),      // sw    at, 2(s5)       (misaligned: side exit)
+    ];
+    let mut rng = Rng(3);
+    let (mut ee, mut bus) = machine(&program, &mut rng);
+    ee.set_gpr(24, 0x7123_4000);
+    ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
+    assert_eq!((ee.pc(), ee.cycles()), (CODE + 36, 9), "all but the misaligned store ran");
+    assert_eq!(ee.scratchpad()[8..12], 0x1234u32.to_le_bytes());
+    assert_eq!(ee.scratchpad()[0x3ffe..], 0x1234u16.to_le_bytes());
+    assert_eq!(ee.scratchpad()[3], 0x34);
+    assert_eq!(ee.scratchpad()[16..24], 0x1234u64.to_le_bytes());
+    assert_eq!((ee.gpr(2) as u64, ee.gpr(3) as u64), (0x1234, 0x1234));
+    assert_eq!(ee.gpr(4), ee.gpr(1), "the quadword came back");
 }
 
 #[test]
