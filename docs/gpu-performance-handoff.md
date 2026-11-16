@@ -120,6 +120,22 @@ so no renderer can beat ~20 s there.
   division and one remainder check when the quotient is below 2^20
   (exact, see the comment), keeping the general path otherwise. GPU time
   2.58–2.66 s → 2.15–2.31 s.
+- **Task 5, what is left after that** (same method, each experiment a
+  deliberately wrong shader to size a part): generating texture
+  coordinates (S/T/Q planes and divisions) ~0.45 s, the divisions alone
+  ~0.1 s, clamping and `whole()` under 0.2 s each. None dominates: the
+  shader is bound by instruction count, ~158 M thread-by-primitive steps
+  per trace, each covered pixel running many emulated i64 operations.
+  Tried and slower or no better: plain (non-atomic) texel reads; loading
+  each primitive record into workgroup memory (3.1 s vs 2.3 s: the
+  barriers cost more than the reads); sending batches early every
+  128–2048 primitives so the GPU overlaps the CPU (level within noise).
+  Load imbalance is not it either: the longest tile list averages 31
+  entries per batch. Bigger wins need a structural change: attributes
+  carried in 32 bits with a per-attribute exactness argument (Z and STQ
+  are the ones that do not fit today), or packing covered pixels of small
+  primitives so SIMD lanes are not idle (45% of primitives have bounds of
+  64 pixels or fewer).
 
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630
