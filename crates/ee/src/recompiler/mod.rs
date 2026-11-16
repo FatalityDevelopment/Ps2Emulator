@@ -19,10 +19,11 @@
 //!
 //! Three rules keep that true:
 //!
-//! - **Memory.** Blocks access main RAM directly. An access anywhere else
-//!   (scratchpad, I/O, the kernel window), a misaligned one, or a store to
-//!   a page compiled code was built from leaves the block *before* the
-//!   instruction (a side exit), and the interpreter performs it.
+//! - **Memory.** Blocks access main RAM and the scratchpad directly. An
+//!   access anywhere else (I/O, the kernel window), a misaligned one, or a
+//!   store to a line compiled code was built from leaves the block
+//!   *before* the instruction (a side exit), and the interpreter performs
+//!   it.
 //! - **Time.** Blocks run while each fits the cycle budget: the cycles
 //!   left before the next scheduler deadline and COP0 event (see
 //!   [`Ee::step_compiled`]), which each block checks on entry. Nothing a
@@ -233,7 +234,7 @@ impl Recompiler {
             }
             let before = ee.state[BUDGET];
             self.entries += 1;
-            let result = arena.run(block.id, &mut ee.state[..], ram);
+            let result = arena.run(block.id, &mut ee.state[..], ram, &mut ee.scratchpad[..]);
             if result & DELAY_SLOT != 0 {
                 ee.pc = result as u32;
                 ee.next_pc = ee.state[BRANCH_TARGET] as u32;
@@ -339,7 +340,7 @@ impl Recompiler {
         let words: Vec<u32> =
             (0..left.min(MAX_BLOCK) as u32).map(|n| bus.read32(addr + 4 * n)).collect();
         let Some(lowered) = lower::block(&words, pc, ram) else { return INTERPRET };
-        let layout = Layout { slots: STATE_SLOTS, memory: ram };
+        let layout = Layout { slots: STATE_SLOTS, memory: ram, second: crate::SCRATCHPAD_SIZE };
         let Some(arena) = &mut self.arena else { return INTERPRET };
         let id = match arena.add(&lowered.ops, layout) {
             Ok(id) => id,
