@@ -34,7 +34,7 @@ const FMAC_LATENCY: u64 = 4;
 const FMAC_SLOTS: usize = FMAC_LATENCY as usize;
 /// Instructions a VI write stays invisible to branches, counting the
 /// writer itself.
-const VI_BACKUP_CYCLES: u8 = 2;
+pub(super) const VI_BACKUP_CYCLES: u8 = 2;
 
 /// Which pipeline an operation goes through.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,12 +61,12 @@ pub(super) struct OpInfo {
     /// The operation sets the clip flags (`CLIP`, `FCSET`).
     pub(super) writes_clip: bool,
     /// The operation sets the sticky status flags (`FSSET`).
-    writes_status: bool,
+    pub(super) writes_status: bool,
     /// FDIV/EFU latency, or the delay before a loaded VI register can be
     /// branched on.
     cycles: u8,
     /// FDIV/EFU: starts an operation (`WAITQ`/`WAITP` only wait).
-    starts: bool,
+    pub(super) starts: bool,
     /// VI registers written (IALU) or tested (branches), as a bit mask.
     vi: u16,
 }
@@ -282,13 +282,13 @@ const MAX_LOADS: usize = 4;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct PairTiming {
     /// Cycles the pair takes, stalls included.
-    elapsed: u32,
+    pub(super) elapsed: u32,
     /// The pair waits for the EFU (whose result is written a cycle early).
     shortens_efu: bool,
     /// Results written back before the pair executes.
-    fmac_retired: u8,
-    fdiv_retired: bool,
-    efu_retired: bool,
+    pub(super) fmac_retired: u8,
+    pub(super) fdiv_retired: bool,
+    pub(super) efu_retired: bool,
     loads_retired: u8,
 }
 
@@ -548,6 +548,113 @@ impl Pipeline {
     /// the current one.
     pub(super) fn branch_vi(&self, register: usize) -> Option<u16> {
         self.vi_backup.filter(|b| b.cycles > 0 && b.register == register).map(|b| b.value)
+    }
+}
+
+/// The pipeline as native code keeps it (see `native`): the values in
+/// flight live in state slots, and the shape (what is in flight and when
+/// it is due) is the one the code was compiled for.
+impl Pipeline {
+    /// Pairs in the FMAC pipeline.
+    pub(super) fn fmac_len(&self) -> usize {
+        self.fmac_len
+    }
+
+    /// Writes the cycle and the values in flight to `state`, the FMAC
+    /// pipeline oldest first from its slot 0.
+    pub(super) fn to_slots(&self, state: &mut [u64]) {
+        use super::native::slot;
+        state[slot::CYCLE] = self.cycle;
+        let pending = &self.pending;
+        state[slot::PENDING_MAC] = u64::from(pending.mac);
+        state[slot::PENDING_STATUS] = u64::from(pending.status);
+        state[slot::PENDING_CLIP] = u64::from(pending.clip);
+        state[slot::PENDING_Q] = u64::from(pending.q);
+        state[slot::PENDING_P] = u64::from(pending.p);
+        for n in 0..self.fmac_len {
+            let entry = &self.fmac[(self.fmac_head + n) % FMAC_SLOTS];
+            let at = slot::ring(n);
+            state[at + slot::RING_MAC] = u64::from(entry.flags.mac);
+            state[at + slot::RING_STATUS] = u64::from(entry.flags.status);
+            state[at + slot::RING_CLIP] = u64::from(entry.flags.clip);
+            state[at + slot::RING_WRITES_CLIP] = u64::from(entry.writes_clip);
+            state[at + slot::RING_WRITES_STATUS] = u64::from(entry.writes_status);
+        }
+        if let Some(fdiv) = self.fdiv {
+            state[slot::FDIV_VALUE] = u64::from(fdiv.value);
+            state[slot::FDIV_STATUS] = u64::from(fdiv.status);
+        }
+        if let Some(efu) = self.efu {
+            state[slot::EFU_VALUE] = u64::from(efu.value);
+        }
+        let backup = self.vi_backup.filter(|backup| backup.cycles > 0);
+        state[slot::BACKUP_REGISTER] = backup.map_or(slot::NO_REGISTER, |b| b.register as u64);
+        state[slot::BACKUP_VALUE] = backup.map_or(0, |b| u64::from(b.value));
+        state[slot::BACKUP_CYCLES] = backup.map_or(0, |b| u64::from(b.cycles));
+    }
+
+    /// The pipeline native code leaves in `state`: `shape` (the pipeline
+    /// the code was compiled to leave, from [`Pipeline::schedule`]) moved
+    /// to the cycle in `state`, with the values in flight from `state`
+    /// (the FMAC pipeline oldest first from its slot 0).
+    pub(super) fn from_slots(shape: &Self, state: &[u64]) -> Self {
+        use super::native::slot;
+        let cycle = state[slot::CYCLE];
+        // Every start moves with the cycle, so what is due when is kept.
+        let delta = cycle.wrapping_sub(shape.cycle);
+        let moved = |start: u64| start.wrapping_add(delta);
+        let mut fmac = [Fmac::default(); FMAC_SLOTS];
+        for (n, entry) in fmac.iter_mut().enumerate().take(shape.fmac_len) {
+            let from = &shape.fmac[(shape.fmac_head + n) % FMAC_SLOTS];
+            let at = slot::ring(n);
+            let flags = Pending {
+                mac: state[at + slot::RING_MAC] as u16,
+                status: state[at + slot::RING_STATUS] as u16,
+                clip: state[at + slot::RING_CLIP] as u32,
+                ..Pending::default()
+            };
+            *entry = Fmac {
+                start: moved(from.start),
+                writes: from.writes,
+                writes_clip: state[at + slot::RING_WRITES_CLIP] != 0,
+                writes_status: state[at + slot::RING_WRITES_STATUS] != 0,
+                flags,
+            };
+        }
+        let timed = |from: Option<Timed>, value: usize, status: Option<usize>| {
+            from.map(|t| Timed {
+                start: moved(t.start),
+                value: state[value] as u32,
+                status: status.map_or(t.status, |status| state[status] as u16),
+                ..t
+            })
+        };
+        let backup_cycles = state[slot::BACKUP_CYCLES] as u8;
+        Self {
+            cycle,
+            pending: Pending {
+                mac: state[slot::PENDING_MAC] as u16,
+                status: state[slot::PENDING_STATUS] as u16,
+                clip: state[slot::PENDING_CLIP] as u32,
+                q: state[slot::PENDING_Q] as u32,
+                p: state[slot::PENDING_P] as u32,
+            },
+            fmac,
+            fmac_head: 0,
+            fmac_len: shape.fmac_len,
+            fdiv: timed(shape.fdiv, slot::FDIV_VALUE, Some(slot::FDIV_STATUS)),
+            efu: timed(shape.efu, slot::EFU_VALUE, None),
+            loads: shape
+                .loads
+                .iter()
+                .map(|&(start, cycles, vi)| (moved(start), cycles, vi))
+                .collect(),
+            vi_backup: (backup_cycles > 0).then(|| ViBackup {
+                register: state[slot::BACKUP_REGISTER] as usize,
+                value: state[slot::BACKUP_VALUE] as u16,
+                cycles: backup_cycles,
+            }),
+        }
     }
 }
 
