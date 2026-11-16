@@ -110,6 +110,33 @@ so no renderer can beat ~20 s there.
   ~46% of it is still waiting on fences, now mostly the game's downloads);
   BIOS boot to 1 G cycles 14.0–14.4 s → 12.1–13.2 s.
 
+- **Task 5, where the shader's time goes** (GPU time per trace, measured
+  by waiting after each batch, quiet machine): 2.6–2.8 s in all; fixed
+  overhead (copies, dispatches, empty workgroups) 0.34 s; list walking and
+  coverage 0.19 s; the rest is per-pixel work, of which texturing is
+  ~1.6 s (texel fetches only ~0.45 s of it, bilinear vs nearest ~0,
+  i64 planes ~0.2 s). Reading texels without atomics made no difference.
+  The STQ divisions were the largest piece: `floor_div` now takes one f32
+  division and one remainder check when the quotient is below 2^20
+  (exact, see the comment), keeping the general path otherwise. GPU time
+  2.58–2.66 s → 2.15–2.31 s.
+- **Task 5, what is left after that** (same method, each experiment a
+  deliberately wrong shader to size a part): generating texture
+  coordinates (S/T/Q planes and divisions) ~0.45 s, the divisions alone
+  ~0.1 s, clamping and `whole()` under 0.2 s each. None dominates: the
+  shader is bound by instruction count, ~158 M thread-by-primitive steps
+  per trace, each covered pixel running many emulated i64 operations.
+  Tried and slower or no better: plain (non-atomic) texel reads; loading
+  each primitive record into workgroup memory (3.1 s vs 2.3 s: the
+  barriers cost more than the reads); sending batches early every
+  128–2048 primitives so the GPU overlaps the CPU (level within noise).
+  Load imbalance is not it either: the longest tile list averages 31
+  entries per batch. Bigger wins need a structural change: attributes
+  carried in 32 bits with a per-attribute exactness argument (Z and STQ
+  are the ones that do not fit today), or packing covered pixels of small
+  primitives so SIMD lanes are not idle (45% of primitives have bounds of
+  64 pixels or fewer).
+
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630
 (barriers per chunk of 64 entries outweighed the saved i64 multiplies).

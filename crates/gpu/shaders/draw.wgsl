@@ -287,7 +287,22 @@ fn floor_div(a: i64, b: i64) -> i64 {
         d = -d;
     }
     let divisor = f32(d);
-    var q = i64(f32(n) / divisor);
+    let estimate = f32(n) / divisor;
+    // Usual case (texture coordinates): a quotient below 2^20. Rounding n,
+    // d and the division each to f32 is off by under 3·2^-24 relative,
+    // under 0.2 here, so the floor is the answer or one off: one
+    // remainder settles it.
+    if (abs(estimate) < 1048576.0) {
+        var q = i64(floor(estimate));
+        let r = n - q * d;
+        if (r < i64(0)) {
+            q -= i64(1);
+        } else if (r >= d) {
+            q += i64(1);
+        }
+        return q;
+    }
+    var q = i64(estimate);
     for (var i = 0; i < 3; i++) {
         q += i64(f32(n - q * d) / divisor);
     }
