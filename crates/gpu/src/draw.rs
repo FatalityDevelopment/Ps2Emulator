@@ -27,6 +27,29 @@ fn narrow(start: i64, step_x: i64, step_y: i64, width: i32, height: i32) -> bool
     reach <= i128::from(i32::MAX)
 }
 
+/// The words of `plane` in split form, if the shader can read it that way
+/// over pixels `0..=width` × `0..=height` from the bounds' corner: each of
+/// origin, dx and dy as `high · 2^16 + low` with `low` in `0..2^16`, then
+/// `value >> 16` at (x, y) is `(oh + dxh·x + dyh·y) + ((ol + dxl·x +
+/// dyl·y) >> 16)` exactly (the low sum is non-negative and below 2^29 for
+/// x, y < 2048, so it is a u32). The high sum must stay in i32 with room
+/// for the carry, and for `fraction` 12 (`value >> 12`, the high sum times
+/// 16 plus the low sum's top 17 bits) with room for that too.
+fn split(plane: PlaneSetup, fraction: u32, width: i32, height: i32) -> Option<[u32; 6]> {
+    let parts = |value: i64| (value >> 16, (value & 0xffff) as u32);
+    let ((oh, ol), (xh, xl), (yh, yl)) = (parts(plane.origin), parts(plane.dx), parts(plane.dy));
+    let reach = i128::from(oh).abs()
+        + i128::from(xh).abs() * i128::from(width.max(0))
+        + i128::from(yh).abs() * i128::from(height.max(0));
+    let limit = if fraction == 12 {
+        (i128::from(i32::MAX) - (1 << 17)) / 16
+    } else {
+        i128::from(i32::MAX) - (1 << 13)
+    };
+    (width < 2048 && height < 2048 && reach <= limit)
+        .then_some([oh as u32, ol, xh as u32, xl, yh as u32, yl])
+}
+
 /// Palettes (256 colours) the shader can address per batch.
 pub(crate) const PALETTES: usize = 1024;
 /// Where a batch's tile lists and palettes start in its staging slot (the
@@ -230,8 +253,31 @@ impl Gpu {
             bits |= 1 << 19;
         }
         if primitive.line.is_none() {
-            for (n, plane) in planes.iter().enumerate() {
-                bits |= u32::from(fits(plane.origin, plane.dx, plane.dy)) << (20 + n);
+            let (width, height) = (right - left, bottom - top);
+            let fst = primitive.texture.is_some_and(|texture| texture.fst);
+            let mut put = |n: usize, words: [u32; 6]| {
+                record[55 + n * 6..61 + n * 6].copy_from_slice(&words);
+                bits |= 1 << (20 + n);
+            };
+            // Colour, depth and fog one by one: the shader reads each on
+            // its own.
+            for (n, &plane) in planes[..6].iter().enumerate() {
+                if let Some(words) = split(plane, 16, width, height) {
+                    put(n, words);
+                }
+            }
+            // The texture coordinates all or none: the shader reads them
+            // together. UV is read with 12 fraction bits, STQ as integers.
+            let texture = if fst { 6..8 } else { 6..9 };
+            let fraction = if fst { 12 } else { 16 };
+            let words: Option<Vec<[u32; 6]>> = planes[texture.clone()]
+                .iter()
+                .map(|&p| split(p, fraction, width, height))
+                .collect();
+            if let Some(words) = words {
+                for (n, words) in texture.zip(words) {
+                    put(n, words);
+                }
             }
         }
         record[27] = bits;
@@ -392,7 +438,16 @@ impl Gpu {
         }
         // Bands of tile rows, as many as a dispatch can hold.
         let rows_per_dispatch = (self.vulkan.max_groups() / tiles_x).max(1);
-        let buffers = [&self.memory, &self.tables, &self.primitives, &self.palettes, &self.bins];
+        // Memory twice: atomically for the frame and depth buffers, plainly
+        // for textures (see `texels` in the shader).
+        let buffers = [
+            &self.memory,
+            &self.tables,
+            &self.primitives,
+            &self.palettes,
+            &self.bins,
+            &self.memory,
+        ];
         let bands: Vec<u32> = (0..tiles_y).step_by(rows_per_dispatch as usize).collect();
         let immediates: Vec<[u8; 20]> = bands
             .iter()
@@ -417,5 +472,77 @@ impl Gpu {
         // The shaders run while the CPU goes on; the next use of the GPU
         // waits for them.
         self.vulkan.submit_async(&steps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the shader computes from split words (`split_value` in
+    /// draw.wgsl), in the same 32-bit arithmetic.
+    fn split_value(words: [u32; 6], x: i32, y: i32, shift: u32) -> i32 {
+        let high = (words[0] as i32)
+            .wrapping_add((words[2] as i32).wrapping_mul(x))
+            .wrapping_add((words[4] as i32).wrapping_mul(y));
+        let low = words[1]
+            .wrapping_add(words[3].wrapping_mul(x as u32))
+            .wrapping_add(words[5].wrapping_mul(y as u32));
+        (high << (16 - shift)).wrapping_add((low >> shift) as i32)
+    }
+
+    #[test]
+    fn split_planes_give_the_i64_value_at_every_corner() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut split_count, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            // Values of every size: colours, depths, texture coordinates
+            // and ones too large to split.
+            let bits = 8 + next() % 40;
+            let value = |r: u64| (r % (1 << bits)) as i64 - (1 << (bits - 1));
+            let plane = PlaneSetup {
+                origin: value(next()),
+                dx: value(next()) >> (next() % 12),
+                dy: value(next()) >> (next() % 12),
+            };
+            let (width, height) = ((next() % 2048) as i32, (next() % 2048) as i32);
+            for fraction in [16, 12] {
+                let Some(words) = split(plane, fraction, width, height) else {
+                    refused += 1;
+                    continue;
+                };
+                split_count += 1;
+                for (x, y) in
+                    [(0, 0), (width, 0), (0, height), (width, height), (width / 3, height / 2)]
+                {
+                    let exact = plane.origin + plane.dx * i64::from(x) + plane.dy * i64::from(y);
+                    assert_eq!(
+                        i64::from(split_value(words, x, y, fraction)),
+                        exact >> fraction,
+                        "{plane:?} at ({x}, {y}) >> {fraction}"
+                    );
+                }
+            }
+        }
+        assert!(split_count > 1000 && refused > 1000, "{split_count} split, {refused} refused");
+    }
+
+    #[test]
+    fn planes_too_wide_for_32_bits_are_not_split() {
+        let plane = PlaneSetup { origin: 1 << 47, dx: 0, dy: 0 };
+        assert!(split(plane, 16, 0, 0).is_none());
+        let plane = PlaneSetup { origin: 0, dx: 1 << 40, dy: 0 };
+        assert!(split(plane, 16, 1000, 0).is_none());
+        // 2^27 in the high part fits for integers but not for 12 fraction
+        // bits (times 16).
+        let plane = PlaneSetup { origin: 1 << 43, dx: 0, dy: 0 };
+        assert!(split(plane, 16, 0, 0).is_some());
+        assert!(split(plane, 12, 0, 0).is_none());
     }
 }
