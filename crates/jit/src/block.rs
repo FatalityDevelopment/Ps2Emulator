@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use crate::x64::{Alu, AsmError, AsmLabel, Assembler, Condition, Indexed, Reg, Shift, Size};
+use crate::x64::{
+    Alu, AsmError, AsmLabel, Assembler, Condition, Indexed, LaneShift, Packed, Reg, Shift, Size,
+    Xmm,
+};
 
 /// Number of temporaries a block can use.
 pub const TEMPS: usize = 6;
@@ -20,6 +23,8 @@ const SECOND: Reg = Reg::Rbx;
 /// Scratch register for shift counts, flags and addresses (caller-saved,
 /// never a temporary).
 const SCRATCH: Reg = Reg::Rcx;
+/// Scratch vector register (caller-saved, never a vector temporary).
+const SCRATCH_VECTOR: Xmm = Xmm(0);
 /// Largest memory a block can address: masks must fit a signed 32-bit
 /// immediate.
 const MAX_MEMORY: usize = 1 << 30;
@@ -28,6 +33,93 @@ const MAX_MEMORY: usize = 1 << 30;
 /// with unspecified values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Temp(pub u8);
+
+/// Number of vector temporaries a block can use.
+pub const VECTORS: usize = 14;
+
+/// The first host register of the vector temporaries (`xmm2` to `xmm15`;
+/// `xmm0` and `xmm1` are scratch). All are caller-saved in the System V
+/// convention blocks are called with.
+const FIRST_VECTOR_REGISTER: u8 = 2;
+
+/// A 128-bit temporary of four 32-bit lanes (lane 0 lowest), `Vector(0)` to
+/// `Vector(VECTORS - 1)`. Vectors start with unspecified values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vector(pub u8);
+
+/// Lane-wise operations on vectors ([`Op::Lanes`]): `destination =
+/// destination op source`, or `op source` for the one-operand ones. Float
+/// operations are IEEE 754 single precision rounded to nearest, as Rust's
+/// on `f32` (both use the thread's default SSE rounding, which keeps
+/// denormals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lanes {
+    /// `f32` addition.
+    FloatAdd,
+    /// `f32` subtraction.
+    FloatSub,
+    /// `f32` multiplication.
+    FloatMul,
+    /// `f32` division.
+    FloatDiv,
+    /// `f32` square root of the source (one operand).
+    FloatSqrt,
+    /// Bitwise and.
+    And,
+    /// `!destination & source`.
+    AndNot,
+    /// Bitwise or.
+    Or,
+    /// Bitwise exclusive or.
+    Xor,
+    /// Wrapping 32-bit addition.
+    Add,
+    /// Wrapping 32-bit subtraction.
+    Sub,
+    /// All ones where the lanes are equal, else zero.
+    Equal,
+    /// All ones where `destination > source` as `i32`, else zero.
+    Greater,
+    /// The source's `f32` lanes truncated to `i32` (one operand); out of
+    /// range and NaN give `0x8000_0000`.
+    FloatToInt,
+    /// The source's `i32` lanes converted to `f32`, rounded to nearest (one
+    /// operand).
+    IntToFloat,
+}
+
+impl Lanes {
+    const fn packed(self) -> Packed {
+        match self {
+            Self::FloatAdd => Packed::FloatAdd,
+            Self::FloatSub => Packed::FloatSub,
+            Self::FloatMul => Packed::FloatMul,
+            Self::FloatDiv => Packed::FloatDiv,
+            Self::FloatSqrt => Packed::FloatSqrt,
+            Self::And => Packed::And,
+            Self::AndNot => Packed::AndNot,
+            Self::Or => Packed::Or,
+            Self::Xor => Packed::Xor,
+            Self::Add => Packed::Add,
+            Self::Sub => Packed::Sub,
+            Self::Equal => Packed::Equal,
+            Self::Greater => Packed::Greater,
+            Self::FloatToInt => Packed::FloatToInt,
+            Self::IntToFloat => Packed::IntToFloat,
+        }
+    }
+}
+
+/// Shifts of each 32-bit lane ([`Op::LaneShift`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneShiftKind {
+    /// Towards the top, filling with zeros.
+    Left,
+    /// Towards the bottom, filling with zeros.
+    Right,
+    /// Towards the bottom, filling with the sign bit.
+    RightArithmetic,
+}
 
 /// A jump target inside a block, numbered by the block's author.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,6 +270,50 @@ pub enum Op {
         /// The memory written.
         region: Region,
     },
+    /// `vector = state[slot], state[slot + 1]` (lanes 0 and 1 are the low
+    /// and high halves of the first slot).
+    LoadVector(Vector, usize),
+    /// `state[slot], state[slot + 1] = vector`.
+    StoreVector(usize, Vector),
+    /// Reads 16 bytes of memory `region` into `vector`. The offset is
+    /// `address` wrapped to the region's size and rounded down to a
+    /// multiple of 16.
+    LoadVectorMemory {
+        /// Destination.
+        vector: Vector,
+        /// Byte offset.
+        address: Temp,
+        /// The memory read.
+        region: Region,
+    },
+    /// Writes `vector` to memory `region`, at an offset formed as for
+    /// [`Op::LoadVectorMemory`].
+    StoreVectorMemory {
+        /// Byte offset.
+        address: Temp,
+        /// Value written.
+        vector: Vector,
+        /// The memory written.
+        region: Region,
+    },
+    /// `destination = source`.
+    MoveVector(Vector, Vector),
+    /// A lane-wise operation, `destination = destination op source`.
+    Lanes(Lanes, Vector, Vector),
+    /// Shifts each lane of `vector` by `count` (< 32).
+    LaneShift(LaneShiftKind, Vector, u8),
+    /// Lane `k` of `destination` becomes lane `(order >> 2k) & 3` of
+    /// `source`.
+    Shuffle(Vector, Vector, u8),
+    /// Lane `k` of `destination` becomes that of `source` where bit `k` of
+    /// `lanes` is set.
+    Blend(Vector, Vector, u8),
+    /// Every lane of `vector` becomes the low 32 bits of `temp`.
+    Splat(Vector, Temp),
+    /// `temp` gets the top bit of lane `k` of `vector` as bit `k`.
+    SignMask(Temp, Vector),
+    /// `temp = vector` lane `lane` (< 4), zero-extended.
+    Extract(Temp, Vector, u8),
     /// Marks the position jumps to this label go to.
     Label(Label),
     /// Continues at the label.
@@ -223,8 +359,13 @@ pub enum Error {
     Full,
     /// The system refused to provide executable memory.
     Memory(std::io::ErrorKind),
-    /// There is no backend for this processor.
+    /// There is no backend for this processor (or, for a block using
+    /// [`Op::Blend`], the processor lacks SSE4.1).
     UnsupportedHost,
+    /// An operation names a vector that does not exist.
+    NoSuchVector(u8),
+    /// A lane shift of 32 or more, or a lane past 3.
+    BadLane(u8),
 }
 
 impl fmt::Display for Error {
@@ -242,6 +383,10 @@ impl fmt::Display for Error {
             Self::Full => f.write_str("no room left for the block"),
             Self::Memory(kind) => write!(f, "no executable memory: {kind}"),
             Self::UnsupportedHost => f.write_str("no native code backend for this processor"),
+            Self::NoSuchVector(vector) => {
+                write!(f, "vector {vector} does not exist ({VECTORS} do)")
+            }
+            Self::BadLane(lane) => write!(f, "lane shift or lane {lane} out of range"),
         }
     }
 }
@@ -540,12 +685,24 @@ struct Emitted {
     stubs: Vec<usize>,
 }
 
+/// Whether the host has SSE4.1 (for [`Op::Blend`]).
+fn has_sse41() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("sse4.1")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Checks `ops` and translates them to x86-64 code: a System V function of
 /// the state and memory pointers (with the second memory's pointer in
 /// [`SECOND`], see `memory.rs`) that reads and writes only slots below
 /// `layout.slots`, bytes below `layout.memory` of the memory and bytes
 /// below `layout.second` of the second memory, writes only
-/// [`TEMP_REGISTERS`], [`SCRATCH`] and `xmm0`/`xmm1` (all caller-saved),
+/// [`TEMP_REGISTERS`], [`SCRATCH`] and the SSE registers (all caller-saved),
 /// uses no stack, jumps only inside
 /// itself or through its slots of the link table `links` (whose targets
 /// [`Arena`] keeps to its own stubs and blocks of the same layout), and
@@ -568,6 +725,28 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
         offset.filter(|_| in_range).ok_or(Error::SlotOutOfRange { slot, slots })
     };
     let count = |count: u8| if count < 64 { Ok(count) } else { Err(Error::ShiftTooLong(count)) };
+    let vector = |vector: Vector| {
+        let in_range = usize::from(vector.0) < VECTORS;
+        let register = Xmm(FIRST_VECTOR_REGISTER + vector.0);
+        in_range.then_some(register).ok_or(Error::NoSuchVector(vector.0))
+    };
+    // A vector spans two slots: the second must exist too.
+    let vector_offset = |slot: usize| {
+        offset(slot.checked_add(1).ok_or(Error::SlotOutOfRange { slot, slots })?)?;
+        offset(slot)
+    };
+    // As `memory_access`, for 16 bytes.
+    let vector_access = |region: Region| {
+        let (size, base) = match region {
+            Region::Main => (memory, MEMORY),
+            Region::Second => (second, SECOND),
+        };
+        if size < 16 {
+            return Err(Error::BadMemorySize(size));
+        }
+        let mask = i32::try_from((size - 1) & !15).expect("memory is at most 1 GiB");
+        Ok((mask, Indexed { base, index: SCRATCH, scale: 1, displacement: 0 }))
+    };
     // Mask keeping a `width` access inside its memory: wrapped to the
     // size, rounded down to the width. Both are powers of two, so the
     // access ends at or before the memory's end. And the address form.
@@ -686,6 +865,65 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
                 assembler.mov(SCRATCH, register(address)?);
                 assembler.and_immediate(SCRATCH, mask);
                 assembler.store_indexed(width.size(), at, register(value)?);
+            }
+            Op::LoadVector(destination, slot) => {
+                assembler.load_vector(vector(destination)?, STATE, vector_offset(slot)?);
+            }
+            Op::StoreVector(slot, source) => {
+                assembler.store_vector(STATE, vector_offset(slot)?, vector(source)?);
+            }
+            Op::LoadVectorMemory { vector: destination, address, region } => {
+                let (mask, at) = vector_access(region)?;
+                assembler.mov(SCRATCH, register(address)?);
+                assembler.and_immediate(SCRATCH, mask);
+                assembler.load_vector_indexed(vector(destination)?, at);
+            }
+            Op::StoreVectorMemory { address, vector: source, region } => {
+                let (mask, at) = vector_access(region)?;
+                assembler.mov(SCRATCH, register(address)?);
+                assembler.and_immediate(SCRATCH, mask);
+                assembler.store_vector_indexed(at, vector(source)?);
+            }
+            // The vector operations below write only vector registers,
+            // xmm0 and the temporaries named.
+            Op::MoveVector(destination, source) => {
+                assembler.move_vector(vector(destination)?, vector(source)?);
+            }
+            Op::Lanes(operation, destination, source) => {
+                assembler.packed(operation.packed(), vector(destination)?, vector(source)?);
+            }
+            Op::LaneShift(kind, target, bits) => {
+                if bits >= 32 {
+                    return Err(Error::BadLane(bits));
+                }
+                let shift = match kind {
+                    LaneShiftKind::Left => LaneShift::Left,
+                    LaneShiftKind::Right => LaneShift::Right,
+                    LaneShiftKind::RightArithmetic => LaneShift::RightArithmetic,
+                };
+                assembler.lane_shift(shift, vector(target)?, bits);
+            }
+            Op::Shuffle(destination, source, order) => {
+                assembler.shuffle(vector(destination)?, vector(source)?, order);
+            }
+            Op::Blend(destination, source, lanes) => {
+                if !has_sse41() {
+                    return Err(Error::UnsupportedHost);
+                }
+                assembler.blend(vector(destination)?, vector(source)?, lanes);
+            }
+            Op::Splat(destination, temp) => {
+                let destination = vector(destination)?;
+                assembler.vector_from(destination, register(temp)?);
+                assembler.shuffle(destination, destination, 0);
+            }
+            Op::SignMask(temp, source) => assembler.sign_mask(register(temp)?, vector(source)?),
+            Op::Extract(temp, source, lane) => {
+                if lane >= 4 {
+                    return Err(Error::BadLane(lane));
+                }
+                assembler.shuffle(SCRATCH_VECTOR, vector(source)?, lane);
+                assembler.lane_zero(register(temp)?, SCRATCH_VECTOR);
             }
             Op::Label(label) => {
                 let label = target(&mut assembler, label);
@@ -1117,6 +1355,174 @@ mod tests {
                     assert_eq!(run(&mul).to_bits(), (x * y).to_bits(), "{x} * {y}");
                 }
             }
+        }
+
+        /// Four lanes from two slots, lane 0 lowest.
+        fn lanes(slots: &[u64]) -> [u32; 4] {
+            [slots[0] as u32, (slots[0] >> 32) as u32, slots[1] as u32, (slots[1] >> 32) as u32]
+        }
+
+        fn slots_of(lanes: [u32; 4]) -> [u64; 2] {
+            [
+                u64::from(lanes[0]) | u64::from(lanes[1]) << 32,
+                u64::from(lanes[2]) | u64::from(lanes[3]) << 32,
+            ]
+        }
+
+        /// Bit patterns that reach every class of `f32` and both signs.
+        fn patterns() -> Vec<u32> {
+            let mut values = vec![
+                0,
+                1,
+                0x007f_ffff,
+                0x0080_0000,
+                0x3f80_0000,
+                0x4b00_0000,
+                0x4f00_0000,
+                0x7f7f_ffff,
+                0x7f80_0000,
+                0x7fc0_0000,
+            ];
+            let mut state = 0x9e37_79b9_u32;
+            for _ in 0..120 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                values.push(state);
+            }
+            values.iter().flat_map(|&v| [v & 0x7fff_ffff, v | 0x8000_0000]).collect()
+        }
+
+        #[test]
+        fn lane_operations_match_rust() {
+            const V: Vector = Vector(0);
+            const W: Vector = Vector(13);
+            let two = |operation: Lanes| {
+                let ops = [
+                    Op::LoadVector(V, 0),
+                    Op::LoadVector(W, 2),
+                    Op::Lanes(operation, W, V),
+                    Op::StoreVector(4, W),
+                ];
+                Block::compile(&ops, slots(6)).unwrap()
+            };
+            fn float(a: u32, b: u32, f: fn(f32, f32) -> f32) -> u32 {
+                f(f32::from_bits(a), f32::from_bits(b)).to_bits()
+            }
+            type Reference = fn(u32, u32) -> u32;
+            let cases: [(Lanes, Reference); 15] = [
+                (Lanes::FloatAdd, |w, v| float(w, v, |a, b| a + b)),
+                (Lanes::FloatSub, |w, v| float(w, v, |a, b| a - b)),
+                (Lanes::FloatMul, |w, v| float(w, v, |a, b| a * b)),
+                (Lanes::FloatDiv, |w, v| float(w, v, |a, b| a / b)),
+                (Lanes::FloatSqrt, |_, v| f32::from_bits(v).sqrt().to_bits()),
+                (Lanes::And, |w, v| w & v),
+                (Lanes::AndNot, |w, v| !w & v),
+                (Lanes::Or, |w, v| w | v),
+                (Lanes::Xor, |w, v| w ^ v),
+                (Lanes::Add, u32::wrapping_add),
+                (Lanes::Sub, u32::wrapping_sub),
+                (Lanes::Equal, |w, v| if w == v { u32::MAX } else { 0 }),
+                (Lanes::Greater, |w, v| if (w as i32) > (v as i32) { u32::MAX } else { 0 }),
+                (Lanes::FloatToInt, |_, v| {
+                    let x = f32::from_bits(v);
+                    let fits = x > -2_147_483_904.0 && x < 2_147_483_648.0;
+                    if fits { x as i32 as u32 } else { 0x8000_0000 }
+                }),
+                (Lanes::IntToFloat, |_, v| (v as i32 as f32).to_bits()),
+            ];
+            let values = patterns();
+            for (operation, reference) in cases {
+                let block = two(operation);
+                for chunk in values.chunks_exact(4) {
+                    let v: [u32; 4] = chunk.try_into().unwrap();
+                    let w = [v[3], v[0], v[2] ^ 0x8000_0000, v[1].rotate_left(7)];
+                    let mut state = [0; 6];
+                    state[..2].copy_from_slice(&slots_of(v));
+                    state[2..4].copy_from_slice(&slots_of(w));
+                    block.run(&mut state, &mut [], &mut []);
+                    let got = lanes(&state[4..]);
+                    for k in 0..4 {
+                        let want = reference(w[k], v[k]);
+                        let nan = |x: u32| f32::from_bits(x).is_nan();
+                        // NaN results: only their being NaN is specified.
+                        if nan(want) {
+                            assert!(nan(got[k]), "{operation:?} {:#x} {:#x}", w[k], v[k]);
+                        } else {
+                            assert_eq!(got[k], want, "{operation:?} {:#x} {:#x}", w[k], v[k]);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn shifts_shuffles_blends_and_lanes_to_temporaries() {
+            const V: Vector = Vector(2);
+            const W: Vector = Vector(9);
+            let v = [0x8000_0001, 0x1234_5678, 0xffff_0000, 0x7fff_ffff];
+            let mut ops = vec![Op::LoadVector(V, 0)];
+            // Slots 2..: each a vector result of two slots.
+            let shifts = [
+                (LaneShiftKind::Left, 4),
+                (LaneShiftKind::Right, 31),
+                (LaneShiftKind::RightArithmetic, 31),
+            ];
+            for (n, &(kind, count)) in shifts.iter().enumerate() {
+                ops.extend([Op::MoveVector(W, V), Op::LaneShift(kind, W, count)]);
+                ops.push(Op::StoreVector(2 + 2 * n, W));
+            }
+            // Reversed lanes; lanes 1 and 3 of the reversed vector into v.
+            ops.extend([Op::Shuffle(W, V, 0x1b), Op::StoreVector(8, W)]);
+            ops.extend([Op::MoveVector(Vector(3), V), Op::Blend(Vector(3), W, 0b1010)]);
+            ops.push(Op::StoreVector(10, Vector(3)));
+            // Splat of a temporary, the sign mask and every lane.
+            ops.extend([Op::Const(A, 0xdead_beef_0000_0007), Op::Splat(W, A)]);
+            ops.extend([Op::StoreVector(12, W), Op::SignMask(B, V), Op::Store(14, B)]);
+            for lane in 0..4u8 {
+                ops.extend([Op::Extract(C, V, lane), Op::Store(15 + usize::from(lane), C)]);
+            }
+            let block = Block::compile(&ops, slots(19)).unwrap();
+            let mut state = [0; 19];
+            state[..2].copy_from_slice(&slots_of(v));
+            block.run(&mut state, &mut [], &mut []);
+            assert_eq!(lanes(&state[2..]), v.map(|x| x << 4));
+            assert_eq!(lanes(&state[4..]), v.map(|x| x >> 31));
+            assert_eq!(lanes(&state[6..]), v.map(|x| ((x as i32) >> 31) as u32));
+            assert_eq!(lanes(&state[8..]), [v[3], v[2], v[1], v[0]]);
+            assert_eq!(lanes(&state[10..]), [v[0], v[2], v[2], v[0]]);
+            assert_eq!(lanes(&state[12..]), [7; 4]);
+            assert_eq!(state[14], 0b0101, "lanes 0 and 2 are negative");
+            assert_eq!(state[15..19], v.map(u64::from));
+            let bad = |op: Op| Block::compile(&[op], slots(2)).unwrap_err();
+            assert_eq!(bad(Op::LoadVector(Vector(14), 0)), Error::NoSuchVector(14));
+            assert_eq!(bad(Op::LoadVector(V, 1)), Error::SlotOutOfRange { slot: 2, slots: 2 });
+            assert_eq!(bad(Op::LaneShift(LaneShiftKind::Left, V, 32)), Error::BadLane(32));
+            assert_eq!(bad(Op::Extract(A, V, 4)), Error::BadLane(4));
+        }
+
+        #[test]
+        fn vector_memory_accesses_wrap_and_align() {
+            const V: Vector = Vector(5);
+            let layout = Layout { slots: 2, memory: 64, second: 32 };
+            let ops = [
+                // memory[16..32] = second[0..16] (from 0x2c: aligned, wrapped).
+                Op::Const(A, 0x2c),
+                Op::LoadVectorMemory { vector: V, address: A, region: Region::Second },
+                Op::Const(A, 0x5f),
+                Op::StoreVectorMemory { address: A, vector: V, region: Region::Main },
+                Op::LoadVectorMemory { vector: V, address: A, region: Region::Main },
+                Op::StoreVector(0, V),
+            ];
+            let block = Block::compile(&ops, layout).unwrap();
+            let mut memory = [0u8; 64];
+            let mut second: [u8; 32] = std::array::from_fn(|n| n as u8);
+            let mut state = [0; 2];
+            block.run(&mut state, &mut memory, &mut second);
+            assert_eq!(memory[16..32], second[..16], "0x5f rounded down to 0x50, wrapped to 16");
+            assert_eq!(state, slots_of([0x0302_0100, 0x0706_0504, 0x0b0a_0908, 0x0f0e_0d0c]));
+            let small = Layout { slots: 2, memory: 8, second: 0 };
+            assert_eq!(Block::compile(&ops[2..], small).unwrap_err(), Error::BadMemorySize(8));
         }
 
         #[test]
