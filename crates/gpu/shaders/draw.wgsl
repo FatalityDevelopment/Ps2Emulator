@@ -179,13 +179,16 @@ fn locate_in(b: u32, at: vec2<u32>) -> vec2<u32> {
 }
 
 fn read_pixel(b: u32, at: vec2<u32>) -> u32 {
-    let place = locate_in(b, at);
+    return read_at(b, locate_in(b, at));
+}
+
+// The pixel of the buffer at prims[b..] at `place` (from `locate_in`).
+fn read_at(b: u32, place: vec2<u32>) -> u32 {
     return (atomicLoad(&memory[place.x]) >> place.y) & prims[b + 9u];
 }
 
-// Writes `value` to the bits of the pixel not set in `keep`.
-fn write_pixel(b: u32, at: vec2<u32>, value: u32, keep: u32) {
-    let place = locate_in(b, at);
+// Writes `value` to the bits not set in `keep` of the pixel at `place`.
+fn write_at(b: u32, place: vec2<u32>, value: u32, keep: u32) {
     let field = prims[b + 9u] & ~keep;
     if (field == 0u) {
         return;
@@ -678,9 +681,11 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     }
 
     let blending = (flags & FLAG_BLEND) != 0u && !((flags & FLAG_PABE) != 0u && alpha < 128u);
+    // Each buffer's address once, for its read and its write.
+    let frame_place = locate_in(frame, pixel);
     var stored = 0u;
     if ((flags & FLAG_DATE) != 0u || (write_frame && blending)) {
-        stored = read_pixel(frame, pixel);
+        stored = read_at(frame, frame_place);
     }
     if ((flags & FLAG_DATE) != 0u) {
         var bit = (stored & 0x80000000u) != 0u;
@@ -693,11 +698,12 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     }
     if ((flags & FLAG_DEPTH_TEST) != 0u) {
         let method = prims[p + 29u];
-        if (method != 1u && !depth_test(method, z, read_pixel(depth, pixel))) {
+        let depth_place = locate_in(depth, pixel);
+        if (method != 1u && !depth_test(method, z, read_at(depth, depth_place))) {
             return;
         }
         if (write_depth && (flags & FLAG_DEPTH_WRITE) != 0u) {
-            write_pixel(depth, pixel, z, 0u);
+            write_at(depth, depth_place, z, 0u);
         }
     }
     if (!write_frame) {
@@ -714,7 +720,7 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
         colour = to_16(colour);
         keep = to_16(keep);
     }
-    write_pixel(frame, pixel, colour, keep);
+    write_at(frame, frame_place, colour, keep);
 }
 
 @compute @workgroup_size(8, 8)
