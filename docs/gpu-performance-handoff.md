@@ -161,6 +161,12 @@ so no renderer can beat ~20 s there.
   write: GPU time 2.04–2.25 s → 1.88–2.02 s. Next: cheaper texel
   addressing (per-primitive precomputed layout values, sharing work
   between the four bilinear texels).
+- **Task 5, texel fetches:** the address computation, the page-table
+  lookup and the palette lookup each cost nothing measurable; the read of
+  the texel's word is the cost (~0.4 s). Reading it through a plain
+  (non-atomic) binding of the same memory: GPU time 1.97–2.09 s →
+  1.67–1.84 s (an earlier "no difference" for this was measured on a busy
+  machine). Frame and depth reads stay atomic.
 
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630

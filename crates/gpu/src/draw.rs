@@ -438,7 +438,16 @@ impl Gpu {
         }
         // Bands of tile rows, as many as a dispatch can hold.
         let rows_per_dispatch = (self.vulkan.max_groups() / tiles_x).max(1);
-        let buffers = [&self.memory, &self.tables, &self.primitives, &self.palettes, &self.bins];
+        // Memory twice: atomically for the frame and depth buffers, plainly
+        // for textures (see `texels` in the shader).
+        let buffers = [
+            &self.memory,
+            &self.tables,
+            &self.primitives,
+            &self.palettes,
+            &self.bins,
+            &self.memory,
+        ];
         let bands: Vec<u32> = (0..tiles_y).step_by(rows_per_dispatch as usize).collect();
         let immediates: Vec<[u8; 20]> = bands
             .iter()
