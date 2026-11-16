@@ -50,6 +50,14 @@ var<immediate> params: Params;
 // the lists that follow the offsets, then the lists: primitive numbers in
 // drawing order.
 @group(0) @binding(4) var<storage, read> bins: array<u32>;
+// The same local memory as `memory`, read plainly for texels (atomic
+// loads are slower: on the UHD 630 about a tenth of the shader's time).
+// That is safe because a batch never writes pages it samples
+// (`GpuRenderer::queue` draws the batch first), and writes of earlier
+// batches and uploads are behind barriers. Frame and depth reads stay
+// atomic: an invocation reads words it and its neighbours write in the
+// same dispatch.
+@group(0) @binding(5) var<storage, read> texels: array<u32>;
 
 const STRIDE: u32 = 136u;
 const WORDS_IN_MEMORY: u32 = 1048576u;
@@ -75,8 +83,8 @@ const FLAG_MINIFY: u32 = 32768u;
 const FLAG_STILL_COLOUR: u32 = 65536u;
 const FLAG_STILL_Z: u32 = 131072u;
 const FLAG_STILL_FOG: u32 = 262144u;
-// The edge values fit in 32 bits over the bounds; bits 20..29 say the same
-// of each plane (see `plane`).
+// The edge values fit in 32 bits over the bounds; bits 20..28 say that
+// plane 0..8 is in split form (see `split_value`).
 const FLAG_NARROW_EDGES: u32 = 524288u;
 
 fn signed(word: u32) -> i32 {
@@ -97,15 +105,40 @@ var<private> line_step: i64;
 var<private> line_steps: i64;
 var<private> on_line: bool;
 
-// Bit n set: plane n of the primitive being shaded fits in 32 bits over its
-// bounds (FLAG_NARROW_PLANES).
+// Bit n set: plane n of the primitive being shaded is in split form
+// (`split` in draw.rs): origin, dx and dy as high and low 16-bit parts.
 var<private> narrow_planes: u32;
 
-// Attribute n (planes start at `a`) at pixel (x, y) of the primitive
-// (origin + dx·x + dy·y, wrapping) or at the step of the line. A narrow
-// plane's sums never leave the i32 range, so i32 arithmetic on the low
-// words gives the same value as i64 at a fraction of the cost (i64 is
-// emulated on the GPUs this runs on).
+fn split_plane(n: u32) -> bool {
+    return ((narrow_planes >> n) & 1u) != 0u;
+}
+
+// `value >> shift` (16 or 12) of the split plane at `at`, at pixel (x, y):
+// the high parts' sum, which the encoder keeps in i32, plus the carry out
+// of the low parts' sum, a u32 below 2^29. Exact, and no i64 (emulated on
+// the GPUs this runs on).
+fn split_value(at: u32, x: i32, y: i32, shift: u32) -> i32 {
+    let high = signed(prims[at]) + signed(prims[at + 2u]) * x + signed(prims[at + 4u]) * y;
+    let low = prims[at + 1u] + prims[at + 3u] * u32(x) + prims[at + 5u] * u32(y);
+    return (high << (16u - shift)) + i32(low >> shift);
+}
+
+// Attribute n (planes start at `a`) at pixel (x, y), its integer part
+// clamped to 0..=limit.
+fn attribute_at(a: u32, n: u32, x: i32, y: i32, limit: u32) -> u32 {
+    if (split_plane(n)) {
+        let value = split_value(a + n * 6u, x, y, 16u);
+        if (value < 0) {
+            return 0u;
+        }
+        return min(u32(value), limit);
+    }
+    return whole(plane(a, n, x, y), limit);
+}
+
+// Attribute n (planes start at `a`) of a plane not in split form at pixel
+// (x, y) of the primitive (origin + dx·x + dy·y, wrapping) or at the step
+// of the line.
 fn plane(a: u32, n: u32, x: i32, y: i32) -> i64 {
     let at = a + n * 6u;
     if (on_line) {
@@ -113,9 +146,6 @@ fn plane(a: u32, n: u32, x: i32, y: i32) -> i64 {
             return read_i64(at);
         }
         return read_i64(at) + floor_div(read_i64(at + 2u) * line_step, line_steps);
-    }
-    if (((narrow_planes >> n) & 1u) != 0u) {
-        return i64(signed(prims[at]) + signed(prims[at + 2u]) * x + signed(prims[at + 4u]) * y);
     }
     return read_i64(at) + read_i64(at + 2u) * i64(x) + read_i64(at + 4u) * i64(y);
 }
@@ -157,13 +187,16 @@ fn locate_in(b: u32, at: vec2<u32>) -> vec2<u32> {
 }
 
 fn read_pixel(b: u32, at: vec2<u32>) -> u32 {
-    let place = locate_in(b, at);
+    return read_at(b, locate_in(b, at));
+}
+
+// The pixel of the buffer at prims[b..] at `place` (from `locate_in`).
+fn read_at(b: u32, place: vec2<u32>) -> u32 {
     return (atomicLoad(&memory[place.x]) >> place.y) & prims[b + 9u];
 }
 
-// Writes `value` to the bits of the pixel not set in `keep`.
-fn write_pixel(b: u32, at: vec2<u32>, value: u32, keep: u32) {
-    let place = locate_in(b, at);
+// Writes `value` to the bits not set in `keep` of the pixel at `place`.
+fn write_at(b: u32, place: vec2<u32>, value: u32, keep: u32) {
     let field = prims[b + 9u] & ~keep;
     if (field == 0u) {
         return;
@@ -287,7 +320,22 @@ fn floor_div(a: i64, b: i64) -> i64 {
         d = -d;
     }
     let divisor = f32(d);
-    var q = i64(f32(n) / divisor);
+    let estimate = f32(n) / divisor;
+    // Usual case (texture coordinates): a quotient below 2^20. Rounding n,
+    // d and the division each to f32 is off by under 3·2^-24 relative,
+    // under 0.2 here, so the floor is the answer or one off: one
+    // remainder settles it.
+    if (abs(estimate) < 1048576.0) {
+        var q = i64(floor(estimate));
+        let r = n - q * d;
+        if (r < i64(0)) {
+            q -= i64(1);
+        } else if (r >= d) {
+            q += i64(1);
+        }
+        return q;
+    }
+    var q = i64(estimate);
     for (var i = 0; i < 3; i++) {
         q += i64(f32(n - q * d) / divisor);
     }
@@ -302,6 +350,35 @@ fn floor_div(a: i64, b: i64) -> i64 {
         }
     }
     return q;
+}
+
+// floor(s·size·256 / q) for a texture `size` (a power of two), as
+// `floor_div` gives it, without i64 in the usual case: the scale is a power
+// of two, so f32(s)·scale rounds only as f32(s·scale) would, and the
+// estimate is within one (see `floor_div`). The remainder s·scale − e·q of
+// an estimate e within one lies in [−q, 2q), inside the i32 range for
+// q < 2^30, so it is exact in wrapping 32-bit arithmetic.
+fn texel_quotient(s: i32, size: u32, q: i32) -> i64 {
+    let scale = size * 256u;
+    var n = s;
+    var d = q;
+    if (d < 0) {
+        n = -n;
+        d = -d;
+    }
+    let estimate = f32(n) * f32(scale) / f32(d);
+    if (d > 0 && d < 1073741824 && abs(estimate) < 1048576.0) {
+        var e = i32(floor(estimate));
+        let shift = countTrailingZeros(scale);
+        let r = bitcast<i32>((bitcast<u32>(n) << shift) - bitcast<u32>(e) * bitcast<u32>(d));
+        if (r < 0) {
+            e -= 1;
+        } else if (r >= d) {
+            e += 1;
+        }
+        return i64(e);
+    }
+    return floor_div(i64(s) * i64(scale), i64(q));
 }
 
 // `value` clamped to the i32 range.
@@ -376,7 +453,9 @@ fn expand_texel(raw: u32, source: u32, texa_low: u32, texa_high: u32) -> u32 {
 }
 
 fn fetch_texel(p: u32, u: u32, v: u32) -> u32 {
-    let raw = read_pixel(p + 109u, vec2<u32>(u, v));
+    let texture = p + 109u;
+    let place = locate_in(texture, vec2<u32>(u, v));
+    let raw = (texels[place.x] >> place.y) & prims[texture + 9u];
     let source = prims[p + 119u] & 255u;
     switch (source) {
         case 0u: { return raw; }
@@ -436,19 +515,26 @@ fn apply_texture(texel: u32, vertex: u32, tfx: u32, tcc: bool) -> u32 {
 
 // The vertex colour combined with the texture at this pixel.
 fn textured(p: u32, flags: u32, a: u32, dx: i32, dy: i32, vertex: u32) -> u32 {
-    let s = plane(a, 6u, dx, dy);
-    let t = plane(a, 7u, dx, dy);
     var u: i64;
     var v: i64;
     var q = i64(0);
-    if ((flags & FLAG_FST) != 0u) {
+    let fst = (flags & FLAG_FST) != 0u;
+    if (fst && split_plane(6u) && split_plane(7u)) {
         // 12.4 texels to 8 fraction bits.
-        u = s >> 12u;
-        v = t >> 12u;
+        u = i64(split_value(a + 36u, dx, dy, 12u));
+        v = i64(split_value(a + 42u, dx, dy, 12u));
+    } else if (fst) {
+        u = plane(a, 6u, dx, dy) >> 12u;
+        v = plane(a, 7u, dx, dy) >> 12u;
+    } else if (split_plane(6u) && split_plane(7u) && split_plane(8u)) {
+        let q32 = split_value(a + 48u, dx, dy, 16u);
+        q = i64(q32);
+        u = texel_quotient(split_value(a + 36u, dx, dy, 16u), prims[p + 122u], q32);
+        v = texel_quotient(split_value(a + 42u, dx, dy, 16u), prims[p + 123u], q32);
     } else {
         q = plane(a, 8u, dx, dy) >> 16u;
-        u = floor_div((s >> 16u) * i64(prims[p + 122u]) * i64(256), q);
-        v = floor_div((t >> 16u) * i64(prims[p + 123u]) * i64(256), q);
+        u = floor_div((plane(a, 6u, dx, dy) >> 16u) * i64(prims[p + 122u]) * i64(256), q);
+        v = floor_div((plane(a, 7u, dx, dy) >> 16u) * i64(prims[p + 123u]) * i64(256), q);
     }
     var linear = (flags & FLAG_MAGNIFY) != 0u;
     if ((flags & FLAG_BY_Q) != 0u) {
@@ -558,16 +644,16 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     let a = p + 55u;
     var colour = prims[p + 133u];
     if ((flags & FLAG_STILL_COLOUR) == 0u) {
-        colour = whole(plane(a, 0u, dx, dy), 255u)
-            | (whole(plane(a, 1u, dx, dy), 255u) << 8u)
-            | (whole(plane(a, 2u, dx, dy), 255u) << 16u)
-            | (whole(plane(a, 3u, dx, dy), 255u) << 24u);
+        colour = attribute_at(a, 0u, dx, dy, 255u)
+            | (attribute_at(a, 1u, dx, dy, 255u) << 8u)
+            | (attribute_at(a, 2u, dx, dy, 255u) << 16u)
+            | (attribute_at(a, 3u, dx, dy, 255u) << 24u);
     }
     var z = 0u;
     if ((flags & FLAG_DEPTH_TEST) != 0u) {
         z = prims[p + 134u];
         if ((flags & FLAG_STILL_Z) == 0u) {
-            z = whole(plane(a, 4u, dx, dy), prims[p + 30u]);
+            z = attribute_at(a, 4u, dx, dy, prims[p + 30u]);
         }
     }
     if ((flags & FLAG_TEXTURE) != 0u) {
@@ -576,7 +662,7 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     if ((flags & FLAG_FOG) != 0u) {
         var coefficient = prims[p + 135u];
         if ((flags & FLAG_STILL_FOG) == 0u) {
-            coefficient = whole(plane(a, 5u, dx, dy), 255u);
+            coefficient = attribute_at(a, 5u, dx, dy, 255u);
         }
         colour = fogged(colour, coefficient, prims[p + 33u]);
     }
@@ -605,9 +691,11 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     }
 
     let blending = (flags & FLAG_BLEND) != 0u && !((flags & FLAG_PABE) != 0u && alpha < 128u);
+    // Each buffer's address once, for its read and its write.
+    let frame_place = locate_in(frame, pixel);
     var stored = 0u;
     if ((flags & FLAG_DATE) != 0u || (write_frame && blending)) {
-        stored = read_pixel(frame, pixel);
+        stored = read_at(frame, frame_place);
     }
     if ((flags & FLAG_DATE) != 0u) {
         var bit = (stored & 0x80000000u) != 0u;
@@ -620,11 +708,12 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
     }
     if ((flags & FLAG_DEPTH_TEST) != 0u) {
         let method = prims[p + 29u];
-        if (method != 1u && !depth_test(method, z, read_pixel(depth, pixel))) {
+        let depth_place = locate_in(depth, pixel);
+        if (method != 1u && !depth_test(method, z, read_at(depth, depth_place))) {
             return;
         }
         if (write_depth && (flags & FLAG_DEPTH_WRITE) != 0u) {
-            write_pixel(depth, pixel, z, 0u);
+            write_at(depth, depth_place, z, 0u);
         }
     }
     if (!write_frame) {
@@ -641,7 +730,7 @@ fn emit(p: u32, at: vec2<i32>, dx: i32, dy: i32) {
         colour = to_16(colour);
         keep = to_16(keep);
     }
-    write_pixel(frame, pixel, colour, keep);
+    write_at(frame, frame_place, colour, keep);
 }
 
 @compute @workgroup_size(8, 8)

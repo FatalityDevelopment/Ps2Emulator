@@ -148,7 +148,7 @@ impl Gpu {
             3,
             PIXELS_BYTES,
         )?;
-        let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 5, 20)?;
+        let draw = vulkan.pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 6, 20)?;
         let primitives = vulkan.buffer(bytes, Memory::Device)?;
         let bins = vulkan.buffer(bytes, Memory::Device)?;
         let slot_bytes = draw::SLOT_BYTES as u64;

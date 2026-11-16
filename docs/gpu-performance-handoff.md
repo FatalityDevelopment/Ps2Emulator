@@ -110,6 +110,64 @@ so no renderer can beat ~20 s there.
   ~46% of it is still waiting on fences, now mostly the game's downloads);
   BIOS boot to 1 G cycles 14.0–14.4 s → 12.1–13.2 s.
 
+- **Task 5, where the shader's time goes** (GPU time per trace, measured
+  by waiting after each batch, quiet machine): 2.6–2.8 s in all; fixed
+  overhead (copies, dispatches, empty workgroups) 0.34 s; list walking and
+  coverage 0.19 s; the rest is per-pixel work, of which texturing is
+  ~1.6 s (texel fetches only ~0.45 s of it, bilinear vs nearest ~0,
+  i64 planes ~0.2 s). Reading texels without atomics made no difference.
+  The STQ divisions were the largest piece: `floor_div` now takes one f32
+  division and one remainder check when the quotient is below 2^20
+  (exact, see the comment), keeping the general path otherwise. GPU time
+  2.58–2.66 s → 2.15–2.31 s.
+- **Task 5, what is left after that** (same method, each experiment a
+  deliberately wrong shader to size a part): generating texture
+  coordinates (S/T/Q planes and divisions) ~0.45 s, the divisions alone
+  ~0.1 s, clamping and `whole()` under 0.2 s each. None dominates: the
+  shader is bound by instruction count, ~158 M thread-by-primitive steps
+  per trace, each covered pixel running many emulated i64 operations.
+  Tried and slower or no better: plain (non-atomic) texel reads; loading
+  each primitive record into workgroup memory (3.1 s vs 2.3 s: the
+  barriers cost more than the reads); sending batches early every
+  128–2048 primitives so the GPU overlaps the CPU (level within noise).
+  Load imbalance is not it either: the longest tile list averages 31
+  entries per batch. Bigger wins need a structural change: attributes
+  carried in 32 bits with a per-attribute exactness argument (Z and STQ
+  are the ones that do not fit today), or packing covered pixels of small
+  primitives so SIMD lanes are not idle (45% of primitives have bounds of
+  64 pixels or fewer).
+- **Task 5, attributes in 32 bits:** every attribute is used only as
+  `value >> 16` (or `>> 12` for UV), so planes are encoded in split form
+  when they fit (`split` in `crates/gpu/src/draw.rs`): origin, dx and dy
+  each as `high · 2^16 + low`, and the shader sums the high parts in i32
+  and adds the carry of the low parts' u32 sum, exactly. Texture planes
+  are split all together or not at all. STQ division then runs in 32 bits
+  too (`texel_quotient`: power-of-two scale, f32 estimate, remainder in
+  wrapping 32-bit arithmetic for q < 2^30). On the trace colour, depth and
+  fog planes are split for ~100% of primitives and STQ for ~93%. GPU time
+  2.08–2.37 s → 1.85–1.98 s; replay 4.38–4.63 s → 4.21–4.46 s; BIOS boot
+  median ~11.1 s → ~10.7 s. A unit test checks the split arithmetic against
+  i64 on 20 000 random planes.
+- **Task 5, small vs large primitives:** idle SIMD lanes on small
+  primitives are not the cost. Skipping every primitive with bounds of 64
+  pixels or fewer changes nothing; skipping the 3.7% over 4096 pixels
+  (full-screen post-processing sprites, big triangles) halves GPU time.
+  So the work is per covered pixel of large textured primitives, and of
+  that: texel fetches ~0.4 s (address and page-table lookup per texel; 1
+  or 4 per pixel), the rest of texturing ~0.5 s, blending little.
+  Z-order invocations (compact SIMD blocks) made no difference; a 32-bit
+  `tap` and LOD test made no difference either (reverted). Computing the
+  frame and depth addresses once per pixel instead of once per read and
+  write: GPU time 2.04–2.25 s → 1.88–2.02 s. Next: cheaper texel
+  addressing (per-primitive precomputed layout values, sharing work
+  between the four bilinear texels).
+- **Task 5, texel fetches:** the address computation, the page-table
+  lookup and the palette lookup each cost nothing measurable; the read of
+  the texel's word is the cost (~0.4 s). Reading it through a plain
+  (non-atomic) binding of the same memory: GPU time 1.97–2.09 s →
+  1.67–1.84 s (an earlier "no difference" for this was measured on a busy
+  machine). Frame and depth reads stay atomic.
+
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630
 (barriers per chunk of 64 entries outweighed the saved i64 multiplies).
