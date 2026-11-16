@@ -117,6 +117,14 @@ pub enum Op {
     Sub(Temp, Temp),
     /// `destination *= source` (the low 64 bits of the product).
     Mul(Temp, Temp),
+    /// `destination = f64(destination) + f64(source)`, the temporaries
+    /// holding `f64` bit patterns: IEEE 754 addition rounded to nearest,
+    /// as Rust's `+` on `f64` (both use the thread's default SSE rounding).
+    FloatAdd(Temp, Temp),
+    /// As [`Op::FloatAdd`], subtracting.
+    FloatSub(Temp, Temp),
+    /// As [`Op::FloatAdd`], multiplying.
+    FloatMul(Temp, Temp),
     /// `destination &= source`.
     And(Temp, Temp),
     /// `destination |= source`.
@@ -537,7 +545,8 @@ struct Emitted {
 /// [`SECOND`], see `memory.rs`) that reads and writes only slots below
 /// `layout.slots`, bytes below `layout.memory` of the memory and bytes
 /// below `layout.second` of the second memory, writes only
-/// [`TEMP_REGISTERS`] and [`SCRATCH`], uses no stack, jumps only inside
+/// [`TEMP_REGISTERS`], [`SCRATCH`] and `xmm0`/`xmm1` (all caller-saved),
+/// uses no stack, jumps only inside
 /// itself or through its slots of the link table `links` (whose targets
 /// [`Arena`] keeps to its own stubs and blocks of the same layout), and
 /// always returns unless the program loops forever. `Arena::run` is sound
@@ -611,6 +620,16 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
             }
             Op::Mul(destination, source) => {
                 assembler.imul(register(destination)?, register(source)?);
+            }
+            // Registers only, through xmm0 and xmm1, which are caller-saved.
+            Op::FloatAdd(destination, source) => {
+                assembler.scalar_double(0x58, register(destination)?, register(source)?);
+            }
+            Op::FloatSub(destination, source) => {
+                assembler.scalar_double(0x5c, register(destination)?, register(source)?);
+            }
+            Op::FloatMul(destination, source) => {
+                assembler.scalar_double(0x59, register(destination)?, register(source)?);
             }
             Op::And(destination, source) => {
                 assembler.alu(Alu::And, register(destination)?, register(source)?);
@@ -1060,6 +1079,44 @@ mod tests {
                 ids.iter().map(|&id| arena.run(id, &mut [], &mut [], &mut [])).collect::<Vec<_>>()
             });
             assert_eq!(results.join().unwrap(), (0..50).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn float_operations_round_as_rust_does() {
+            let ops = |op: fn(Temp, Temp) -> Op| {
+                Block::compile(&[Op::Load(A, 0), Op::Load(B, 1), op(A, B), Op::Return(A)], slots(2))
+                    .unwrap()
+            };
+            let (add, sub, mul) = (ops(Op::FloatAdd), ops(Op::FloatSub), ops(Op::FloatMul));
+            let mut values = vec![
+                0.0,
+                -0.0,
+                1.0,
+                f64::from(f32::MAX),
+                f64::from(f32::MIN_POSITIVE),
+                1.0 + f64::EPSILON,
+                3.0f64.powi(-30),
+                1e300,
+                f64::MAX,
+            ];
+            let mut state = 0x2545_f491_4f6c_dd1d_u64;
+            for _ in 0..200 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                // Products and sums of f32s, as the EE makes them.
+                values.push(f64::from(f32::from_bits(state as u32 & 0xbfff_ffff)));
+            }
+            for &x in &values {
+                for &y in &values {
+                    let run = |block: &Block| {
+                        f64::from_bits(block.run(&mut [x.to_bits(), y.to_bits()], &mut [], &mut []))
+                    };
+                    assert_eq!(run(&add).to_bits(), (x + y).to_bits(), "{x} + {y}");
+                    assert_eq!(run(&sub).to_bits(), (x - y).to_bits(), "{x} - {y}");
+                    assert_eq!(run(&mul).to_bits(), (x * y).to_bits(), "{x} * {y}");
+                }
+            }
         }
 
         #[test]
