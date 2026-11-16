@@ -299,7 +299,7 @@ impl Gpu {
         let slot = self.slot;
         self.slot ^= 1;
         if self.batch_staging[slot].is_busy() {
-            self.vulkan.wait()?;
+            self.vulkan.wait_free(&self.batch_staging[slot])?;
         }
 
         // Records.
