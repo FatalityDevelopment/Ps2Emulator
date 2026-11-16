@@ -100,6 +100,16 @@ so no renderer can beat ~20 s there.
   best of 3 5.10 → 5.02 s, median 5.45 → 5.20 s, CPU renderer 5.2–5.3 s.
   A small gain: the arithmetic is not the main cost; the waits are.
 
+- **Task 2 (waits), uploads and pushes:** `vk.rs` runs up to four
+  submissions at once (`IN_FLIGHT`; each starts with a barrier on earlier
+  work, busy counts instead of flags, `Vulkan::wait_free`). Pushes are
+  asynchronous, and an upload onto pages the GPU drew goes to the upload
+  shader asynchronously (`GpuRenderer::gpu_upload`, a ring of upload
+  buffers) instead of reading the pages back. Trace waits: uploads 1.2 s →
+  0.02 s, pushes 0.5 s → 0.15 s. The trace itself stays level (GPU-bound:
+  ~46% of it is still waiting on fences, now mostly the game's downloads);
+  BIOS boot to 1 G cycles 14.0–14.4 s → 12.1–13.2 s.
+
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630
 (barriers per chunk of 64 entries outweighed the saved i64 multiplies).

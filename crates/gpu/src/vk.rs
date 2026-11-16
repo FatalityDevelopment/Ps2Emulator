@@ -7,12 +7,16 @@
 //! - [`Vulkan::submit`] records the commands, submits them and waits for
 //!   them to finish before returning: the GPU never runs while Rust code
 //!   can touch a buffer, so host access to mapped memory never races it.
-//! - [`Vulkan::submit_async`] returns without waiting. It marks the
-//!   host-visible buffers it uses busy until it is waited for, and host
-//!   reads and writes of a busy buffer panic instead of racing the GPU;
-//!   device-local buffers Rust code cannot touch at all. Every later
-//!   submission (and [`Vulkan::wait`]) first waits for it, and buffers and
-//!   pipelines wait for the device to be idle before they are destroyed.
+//! - [`Vulkan::submit_async`] returns without waiting; up to [`IN_FLIGHT`]
+//!   submissions run at once, each with its own command buffer,
+//!   descriptor pool and fence, reused only after its fence is waited for.
+//!   It counts the host-visible buffers it uses as busy until it is waited
+//!   for, and host reads and writes of a busy buffer panic instead of
+//!   racing the GPU; device-local buffers Rust code cannot touch at all.
+//!   Each submission starts with a barrier on all earlier work in the
+//!   queue, so the GPU runs submissions one after another as if each had
+//!   been waited for. Buffers and pipelines wait for the device to be idle
+//!   before they are destroyed.
 //! - Copies and dispatches are checked against the buffers' sizes and the
 //!   pipelines' layouts before they are recorded, and the device runs with
 //!   `robustBufferAccess`, so a shader indexing out of bounds reads zero or
@@ -23,7 +27,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -82,8 +86,9 @@ pub(crate) struct Buffer {
     size: u64,
     /// The mapping of a [`Memory::Host`] buffer.
     mapped: Option<NonNull<u8>>,
-    /// An asynchronous submission that uses the buffer is running.
-    busy: Arc<AtomicBool>,
+    /// How many uses of the buffer by running asynchronous submissions
+    /// there are.
+    busy: Arc<AtomicUsize>,
 }
 
 // SAFETY: the mapping is only reached through `&mut self` (writes) or
@@ -104,7 +109,7 @@ impl Buffer {
 
     /// Whether an asynchronous submission using the buffer is running.
     pub(crate) fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire)
+        self.busy.load(Ordering::Acquire) > 0
     }
 
     /// Copies `bytes` to `offset` of a host buffer.
@@ -199,6 +204,20 @@ pub(crate) enum Step<'a> {
     },
 }
 
+/// Submissions that can run at once.
+pub(crate) const IN_FLIGHT: usize = 4;
+
+/// What one submission needs: reused once its fence was waited for.
+struct Slot {
+    commands: vk::CommandBuffer,
+    descriptors: vk::DescriptorPool,
+    fence: vk::Fence,
+    /// A submission is running in this slot.
+    in_flight: bool,
+    /// The busy counts of the host buffers it uses, one entry per use.
+    busy: Vec<Arc<AtomicUsize>>,
+}
+
 /// A Vulkan device with one compute queue.
 pub(crate) struct Vulkan {
     shared: Arc<Shared>,
@@ -206,13 +225,10 @@ pub(crate) struct Vulkan {
     queue: vk::Queue,
     memory_types: vk::PhysicalDeviceMemoryProperties,
     pool: vk::CommandPool,
-    commands: vk::CommandBuffer,
-    descriptors: vk::DescriptorPool,
-    fence: vk::Fence,
-    /// A submission is running (see [`Vulkan::submit_async`]).
-    in_flight: bool,
-    /// The busy flags of the host buffers it uses.
-    busy: Vec<Arc<AtomicBool>>,
+    slots: Vec<Slot>,
+    /// The slot the next submission uses: also the oldest running one, if
+    /// any (slots are used in turn).
+    next: usize,
     /// Largest workgroup count of a dispatch.
     max_groups: u32,
 }
@@ -308,7 +324,7 @@ impl Vulkan {
         Ok(Self::finish(shared, name, family, memory_types, max_groups))
     }
 
-    /// The queue, command buffer, descriptor pool and fence of a new
+    /// The queue, command buffers, descriptor pools and fences of a new
     /// device. Their creation only fails when out of memory.
     fn finish(
         shared: Arc<Shared>,
@@ -331,33 +347,32 @@ impl Vulkan {
         // SAFETY: valid create infos for this device; each object is
         // destroyed in `Vulkan::drop`. Creation failures here are only out
         // of memory, which `expect` reports.
-        let (pool, descriptors, fence) = unsafe {
-            (
-                device.create_command_pool(&pool_info, None).expect("a command pool"),
-                device.create_descriptor_pool(&descriptor_info, None).expect("a descriptor pool"),
-                device.create_fence(&vk::FenceCreateInfo::default(), None).expect("a fence"),
-            )
-        };
+        let pool = unsafe { device.create_command_pool(&pool_info, None) }.expect("a command pool");
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
+            .command_buffer_count(IN_FLIGHT as u32);
         // SAFETY: a pool of this device.
         let commands =
-            unsafe { device.allocate_command_buffers(&allocate) }.expect("a command buffer")[0];
-        Self {
-            shared,
-            name,
-            queue,
-            memory_types,
-            pool,
-            commands,
-            descriptors,
-            fence,
-            in_flight: false,
-            busy: Vec::new(),
-            max_groups,
-        }
+            unsafe { device.allocate_command_buffers(&allocate) }.expect("command buffers");
+        let slots = commands
+            .into_iter()
+            .map(|commands| {
+                // SAFETY: as above.
+                let (descriptors, fence) = unsafe {
+                    (
+                        device
+                            .create_descriptor_pool(&descriptor_info, None)
+                            .expect("a descriptor pool"),
+                        device
+                            .create_fence(&vk::FenceCreateInfo::default(), None)
+                            .expect("a fence"),
+                    )
+                };
+                Slot { commands, descriptors, fence, in_flight: false, busy: Vec::new() }
+            })
+            .collect();
+        Self { shared, name, queue, memory_types, pool, slots, next: 0, max_groups }
     }
 
     /// Largest workgroup count of a dispatch.
@@ -433,7 +448,7 @@ impl Vulkan {
             memory: allocation,
             size,
             mapped,
-            busy: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -506,60 +521,84 @@ impl Vulkan {
     /// If a step does not fit its buffers or pipeline, or there are more
     /// dispatches than a submission allows.
     pub(crate) fn submit(&mut self, steps: &[Step]) -> Result<(), Error> {
-        self.wait()?;
-        self.start(steps)?;
+        self.submit_async(steps)?;
         self.wait()
     }
 
-    /// Starts `steps` and returns without waiting for them; the next
-    /// submission or [`Vulkan::wait`] does. Host-visible buffers the steps
-    /// use are busy until then (host access to them panics).
+    /// Starts `steps` and returns without waiting for them (unless all
+    /// [`IN_FLIGHT`] slots are running: then for the oldest). Host-visible
+    /// buffers the steps use are busy until the submission is waited for
+    /// (host access to them panics); see [`Vulkan::wait_free`].
     ///
     /// # Panics
     ///
     /// As [`Vulkan::submit`].
     pub(crate) fn submit_async(&mut self, steps: &[Step]) -> Result<(), Error> {
-        self.wait()?;
-        self.start(steps)?;
+        let n = self.next;
+        self.wait_slot(n)?;
+        self.start(n, steps)?;
+        self.next = (n + 1) % IN_FLIGHT;
         for step in steps {
             let buffers: &[&Buffer] = match step {
                 Step::Copy { from, to, .. } => &[from, to],
                 Step::Dispatch { buffers, .. } => buffers,
             };
             for buffer in buffers.iter().filter(|b| b.is_host()) {
-                buffer.busy.store(true, Ordering::Release);
-                self.busy.push(buffer.busy.clone());
+                buffer.busy.fetch_add(1, Ordering::AcqRel);
+                self.slots[n].busy.push(buffer.busy.clone());
             }
         }
         Ok(())
     }
 
-    /// Waits for the asynchronous submission, if one is running.
+    /// Waits for every running submission.
     pub(crate) fn wait(&mut self) -> Result<(), Error> {
-        if !self.in_flight {
-            return Ok(());
-        }
-        self.in_flight = false;
-        let device = &self.shared.device;
-        // SAFETY: the fence and command buffer belong to the submission
-        // `start` made, which is the only one running.
-        unsafe {
-            let waited = device.wait_for_fences(&[self.fence], true, u64::MAX);
-            device.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
-            waited.map_err(failed("vkWaitForFences"))?;
-            device
-                .reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty())
-                .map_err(failed("vkResetCommandBuffer"))?;
-        }
-        for busy in self.busy.drain(..) {
-            busy.store(false, Ordering::Release);
+        for k in 0..IN_FLIGHT {
+            self.wait_slot((self.next + k) % IN_FLIGHT)?;
         }
         Ok(())
     }
 
-    /// Records and submits `steps` (idle: nothing is in flight).
-    fn start(&mut self, steps: &[Step]) -> Result<(), Error> {
+    /// Waits for running submissions, oldest first, until none uses
+    /// `buffer`.
+    pub(crate) fn wait_free(&mut self, buffer: &Buffer) -> Result<(), Error> {
+        for k in 0..IN_FLIGHT {
+            if !buffer.is_busy() {
+                break;
+            }
+            self.wait_slot((self.next + k) % IN_FLIGHT)?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the submission in slot `n`, if one is running.
+    fn wait_slot(&mut self, n: usize) -> Result<(), Error> {
+        let slot = &mut self.slots[n];
+        if !slot.in_flight {
+            return Ok(());
+        }
+        slot.in_flight = false;
         let device = &self.shared.device;
+        // SAFETY: the fence and command buffer belong to the submission
+        // `start` made in this slot.
+        unsafe {
+            let waited = device.wait_for_fences(&[slot.fence], true, u64::MAX);
+            device.reset_fences(&[slot.fence]).map_err(failed("vkResetFences"))?;
+            waited.map_err(failed("vkWaitForFences"))?;
+            device
+                .reset_command_buffer(slot.commands, vk::CommandBufferResetFlags::empty())
+                .map_err(failed("vkResetCommandBuffer"))?;
+        }
+        for busy in slot.busy.drain(..) {
+            busy.fetch_sub(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Records and submits `steps` in slot `n` (idle: waited for).
+    fn start(&mut self, n: usize, steps: &[Step]) -> Result<(), Error> {
+        let device = &self.shared.device;
+        let Slot { commands, descriptors, fence, .. } = self.slots[n];
         let dispatches = steps.iter().filter(|s| matches!(s, Step::Dispatch { .. })).count();
         assert!(dispatches as u32 <= SETS_PER_SUBMIT, "{dispatches} dispatches in one submission");
         for step in steps {
@@ -595,22 +634,23 @@ impl Vulkan {
             .src_access_mask(all_writes)
             .dst_access_mask(vk::AccessFlags::HOST_READ)];
         // SAFETY: every step was checked above against its buffers and
-        // pipeline, all of this device; the command buffer, descriptor pool
-        // and fence are idle (the previous submission was waited for).
+        // pipeline, all of this device; the slot's command buffer,
+        // descriptor pool and fence are idle (its last submission was
+        // waited for).
         unsafe {
             device
-                .reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty())
+                .reset_descriptor_pool(descriptors, vk::DescriptorPoolResetFlags::empty())
                 .map_err(failed("vkResetDescriptorPool"))?;
             device
                 .begin_command_buffer(
-                    self.commands,
+                    commands,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(failed("vkBeginCommandBuffer"))?;
             let barrier = |memory: &[vk::MemoryBarrier], from, to| {
                 device.cmd_pipeline_barrier(
-                    self.commands,
+                    commands,
                     from,
                     to,
                     vk::DependencyFlags::empty(),
@@ -619,7 +659,9 @@ impl Vulkan {
                     &[],
                 );
             };
-            // Host writes to staging buffers are visible to the first step.
+            // Earlier submissions still running finish first and their
+            // writes are visible, and so are host writes to staging buffers.
+            barrier(&between, stages, stages);
             barrier(&host_reads, vk::PipelineStageFlags::HOST, stages);
             for (n, step) in steps.iter().enumerate() {
                 if n > 0 {
@@ -629,12 +671,12 @@ impl Vulkan {
                     Step::Copy { from, from_offset, to, to_offset, size } => {
                         let region =
                             vk::BufferCopy { src_offset: from_offset, dst_offset: to_offset, size };
-                        device.cmd_copy_buffer(self.commands, from.buffer, to.buffer, &[region]);
+                        device.cmd_copy_buffer(commands, from.buffer, to.buffer, &[region]);
                     }
                     Step::Dispatch { pipeline, buffers, immediates, groups } => {
                         let layouts = [pipeline.set_layout];
                         let allocate = vk::DescriptorSetAllocateInfo::default()
-                            .descriptor_pool(self.descriptors)
+                            .descriptor_pool(descriptors)
                             .set_layouts(&layouts);
                         let set = device
                             .allocate_descriptor_sets(&allocate)
@@ -660,9 +702,9 @@ impl Vulkan {
                             .collect();
                         device.update_descriptor_sets(&writes, &[]);
                         let point = vk::PipelineBindPoint::COMPUTE;
-                        device.cmd_bind_pipeline(self.commands, point, pipeline.pipeline);
+                        device.cmd_bind_pipeline(commands, point, pipeline.pipeline);
                         device.cmd_bind_descriptor_sets(
-                            self.commands,
+                            commands,
                             point,
                             pipeline.layout,
                             0,
@@ -671,26 +713,24 @@ impl Vulkan {
                         );
                         if !immediates.is_empty() {
                             device.cmd_push_constants(
-                                self.commands,
+                                commands,
                                 pipeline.layout,
                                 vk::ShaderStageFlags::COMPUTE,
                                 0,
                                 immediates,
                             );
                         }
-                        device.cmd_dispatch(self.commands, groups, 1, 1);
+                        device.cmd_dispatch(commands, groups, 1, 1);
                     }
                 }
             }
             // Results are visible to host reads of staging buffers.
             barrier(&to_host, stages, vk::PipelineStageFlags::HOST);
-            device.end_command_buffer(self.commands).map_err(failed("vkEndCommandBuffer"))?;
-            let commands = [self.commands];
-            let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            device
-                .queue_submit(self.queue, &[submit], self.fence)
-                .map_err(failed("vkQueueSubmit"))?;
-            self.in_flight = true;
+            device.end_command_buffer(commands).map_err(failed("vkEndCommandBuffer"))?;
+            let buffers = [commands];
+            let submit = vk::SubmitInfo::default().command_buffers(&buffers);
+            device.queue_submit(self.queue, &[submit], fence).map_err(failed("vkQueueSubmit"))?;
+            self.slots[n].in_flight = true;
         }
         Ok(())
     }
@@ -702,8 +742,10 @@ impl Drop for Vulkan {
         // SAFETY: idle (every submission was waited for); created here.
         unsafe {
             let _ = device.device_wait_idle();
-            device.destroy_fence(self.fence, None);
-            device.destroy_descriptor_pool(self.descriptors, None);
+            for slot in &self.slots {
+                device.destroy_fence(slot.fence, None);
+                device.destroy_descriptor_pool(slot.descriptors, None);
+            }
             device.destroy_command_pool(self.pool, None);
         }
     }
