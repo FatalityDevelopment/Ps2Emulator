@@ -164,6 +164,20 @@ Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 | Blocks back to back in one `Recompiler::run`, through a lookup by virtual address (dispatch 25% → 18% of SOCOM samples) | 146 → 166 | 43.7 s → 42.5 s (median of 3, interleaved) |
 | Block linking: exits jump into the next block through the arena's link table; cycle budget in a state slot; writes to code reported per 128-byte line | 180 → 210 | 40.4 s → 37.8 s (median of 3, interleaved); 8 G cycles 63 s → 56 s |
 
+**Measure in gameplay, not just the boot.** Live play of SOCOM II's
+first mission (Nov 2026, GPU renderer) spent ~30% of host time compiling:
+after a deadline cut a block short, every instruction the interpreter
+stepped became the start of a new block, so hot code gained a block at
+nearly every instruction, the 32 MB arena filled every few G cycles and
+everything was compiled again (`NtProtectVirtualMemory` 19% of samples,
+`Arena::add` 5%, heap 7%). Nothing is compiled in such a tail now
+(`Recompiler::tail`): 10 G cycles of gameplay 499 s → 325 s. The boot
+never showed it. Compiled prefixes up to the deadline (branch
+`jit-tails`) bring `bench` from 89% back to 90% native code but measured
+no faster, so they are not in. Route and profiling recipe: see
+`docs/remaining-work.md` (the REPL route as a command file piped into
+`--interactive`; shot paths must be Windows paths).
+
 ### Gameplay: VU1 and GS
 
 In SOCOM II's first mission (Nov 2026, timers around each component)
