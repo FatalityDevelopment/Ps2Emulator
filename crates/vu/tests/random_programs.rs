@@ -147,8 +147,88 @@ fn run_seed(seed: u64) -> u64 {
 #[test]
 fn random_programs_leave_the_pinned_state() {
     let mut total = 0xcbf2_9ce4_8422_2325;
-    for seed in 1..=200 {
+    for seed in 1..=200u64 {
         mix(&mut total, run_seed(seed));
     }
     assert_eq!(total, 0x31cf_7044_b443_8511, "VU results changed: see the module documentation");
+}
+
+/// The interpreter's registers and outputs, to compare two units.
+fn snapshot(vu: &Vu) -> String {
+    format!(
+        "vf {:x?}
+acc {:x?} vi {:x?}
+q {:x} p {:x} i {:x} r {:x} mac {:x} status {:x} clip {:x} pc {:x} running {}",
+        vu.vf,
+        vu.acc,
+        vu.vi,
+        vu.q,
+        vu.p,
+        vu.i,
+        vu.r,
+        vu.mac,
+        vu.status,
+        vu.clip,
+        vu.pc,
+        vu.running()
+    )
+}
+
+#[test]
+fn native_code_matches_the_interpreter() {
+    for seed in 1..=200u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let (mut vu, mut memory) = (Vu::default(), VuMemory::vu1());
+        for register in &mut vu.vf[1..] {
+            *register = std::array::from_fn(|_| {
+                if rng.below(4) == 0 {
+                    rng.next()
+                } else {
+                    (rng.below(200) as f32 - 100.0).to_bits()
+                }
+            });
+        }
+        for register in &mut vu.vi[1..] {
+            *register = rng.below(64) as u16;
+        }
+        for quadword in 0..64 {
+            memory.write_qword(quadword, std::array::from_fn(|_| rng.below(1000)));
+        }
+        let write_pair = |memory: &mut VuMemory, rng: &mut Rng, n: usize| {
+            memory.write_micro_word(n * 8, lower(rng));
+            memory.write_micro_word(n * 8 + 4, upper(rng));
+        };
+        for n in 0..PAIRS {
+            write_pair(&mut memory, &mut rng, n);
+        }
+        let (mut reference, mut reference_memory) = (vu.clone(), memory.clone());
+        reference.set_native(false);
+        for program in 0..4 {
+            let start = rng.below(PAIRS as u32 / 2);
+            vu.start(Some(start));
+            reference.start(Some(start));
+            for step in 0..400 {
+                if !vu.running() {
+                    break;
+                }
+                let budget = u64::from(1 + rng.below(40));
+                let pc = vu.pc;
+                let (mut out, mut reference_out) = (Vec::new(), Vec::new());
+                let executed = vu.run(&mut memory, budget, &mut out);
+                let expected = reference.run(&mut reference_memory, budget, &mut reference_out);
+                let what = format!("seed {seed} program {program} step {step} from pc {pc:#x}");
+                assert_eq!((executed, &out), (expected, &reference_out), "{what}");
+                assert_eq!(snapshot(&vu), snapshot(&reference), "{what}");
+                assert!(memory.data == reference_memory.data, "{what}: data memory");
+                if rng.below(8) == 0 {
+                    let pair = rng.below(PAIRS as u32) as usize;
+                    let (lower, upper) = (lower(&mut rng), upper(&mut rng));
+                    for m in [&mut memory, &mut reference_memory] {
+                        m.write_micro_word(pair * 8, lower);
+                        m.write_micro_word(pair * 8 + 4, upper);
+                    }
+                }
+            }
+        }
+    }
 }

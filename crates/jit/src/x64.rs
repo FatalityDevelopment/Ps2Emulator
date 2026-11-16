@@ -23,6 +23,102 @@ pub(crate) enum Reg {
     R15 = 15,
 }
 
+/// The general-purpose registers by number.
+const GPR: [Reg; 16] = [
+    Reg::Rax,
+    Reg::Rcx,
+    Reg::Rdx,
+    Reg::Rbx,
+    Reg::Rsp,
+    Reg::Rbp,
+    Reg::Rsi,
+    Reg::Rdi,
+    Reg::R8,
+    Reg::R9,
+    Reg::R10,
+    Reg::R11,
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+];
+
+/// An SSE register, `xmm0` to `xmm15`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Xmm(pub(crate) u8);
+
+/// Two-operand SSE operations on four 32-bit lanes, `destination =
+/// destination op source` (or `op source` for the one-operand ones): the
+/// mandatory prefix and the opcode byte after `0x0f`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Packed {
+    /// `addps`.
+    FloatAdd,
+    /// `subps`.
+    FloatSub,
+    /// `mulps`.
+    FloatMul,
+    /// `divps`.
+    FloatDiv,
+    /// `sqrtps` (one operand).
+    FloatSqrt,
+    /// `pand`.
+    And,
+    /// `pandn`: `!destination & source`.
+    AndNot,
+    /// `por`.
+    Or,
+    /// `pxor`.
+    Xor,
+    /// `paddd`.
+    Add,
+    /// `psubd`.
+    Sub,
+    /// `pcmpeqd`.
+    Equal,
+    /// `pcmpgtd` (signed).
+    Greater,
+    /// `cvttps2dq` (one operand).
+    FloatToInt,
+    /// `cvtdq2ps` (one operand).
+    IntToFloat,
+}
+
+impl Packed {
+    /// The mandatory prefix (if any) and the opcode byte after `0x0f`.
+    const fn encoding(self) -> (Option<u8>, u8) {
+        match self {
+            Self::FloatAdd => (None, 0x58),
+            Self::FloatSub => (None, 0x5c),
+            Self::FloatMul => (None, 0x59),
+            Self::FloatDiv => (None, 0x5e),
+            Self::FloatSqrt => (None, 0x51),
+            Self::And => (Some(0x66), 0xdb),
+            Self::AndNot => (Some(0x66), 0xdf),
+            Self::Or => (Some(0x66), 0xeb),
+            Self::Xor => (Some(0x66), 0xef),
+            Self::Add => (Some(0x66), 0xfe),
+            Self::Sub => (Some(0x66), 0xfa),
+            Self::Equal => (Some(0x66), 0x76),
+            Self::Greater => (Some(0x66), 0x66),
+            Self::FloatToInt => (Some(0xf3), 0x5b),
+            Self::IntToFloat => (None, 0x5b),
+        }
+    }
+}
+
+/// Shifts of each 32-bit lane by a constant; the value is the opcode
+/// extension of `66 0f 72 /n ib`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneShift {
+    /// `psrld`.
+    Right = 2,
+    /// `psrad`.
+    RightArithmetic = 4,
+    /// `pslld`.
+    Left = 6,
+}
+
 /// Two-operand integer operations `destination = destination op source`
 /// (`Cmp` and `Test` only set the flags); the value is the opcode of the
 /// `r/m64, r64` form.
@@ -310,6 +406,73 @@ impl Assembler {
         }
     }
 
+    /// `movdqu destination, [base + displacement]`.
+    pub(crate) fn load_vector(&mut self, destination: Xmm, base: Reg, displacement: i32) {
+        self.sse_memory(Some(0xf3), &[0x6f], destination.0, base, displacement);
+    }
+
+    /// `movdqu [base + displacement], source`.
+    pub(crate) fn store_vector(&mut self, base: Reg, displacement: i32, source: Xmm) {
+        self.sse_memory(Some(0xf3), &[0x7f], source.0, base, displacement);
+    }
+
+    /// `movdqu destination, [address]`.
+    pub(crate) fn load_vector_indexed(&mut self, destination: Xmm, address: Indexed) {
+        self.sse_indexed(Some(0xf3), &[0x6f], destination.0, address);
+    }
+
+    /// `movdqu [address], source`.
+    pub(crate) fn store_vector_indexed(&mut self, address: Indexed, source: Xmm) {
+        self.sse_indexed(Some(0xf3), &[0x7f], source.0, address);
+    }
+
+    /// `movaps destination, source`.
+    pub(crate) fn move_vector(&mut self, destination: Xmm, source: Xmm) {
+        self.sse_registers(None, &[0x28], destination.0, source.0);
+    }
+
+    /// The packed `operation` on `destination` and `source`.
+    pub(crate) fn packed(&mut self, operation: Packed, destination: Xmm, source: Xmm) {
+        let (prefix, opcode) = operation.encoding();
+        self.sse_registers(prefix, &[opcode], destination.0, source.0);
+    }
+
+    /// Shifts each lane of `register` by `count` (< 32).
+    pub(crate) fn lane_shift(&mut self, shift: LaneShift, register: Xmm, count: u8) {
+        self.sse_registers(Some(0x66), &[0x72], shift as u8, register.0);
+        self.code.push(count);
+    }
+
+    /// `pshufd destination, source, order`: lane `k` of `destination` is
+    /// lane `(order >> 2k) & 3` of `source`.
+    pub(crate) fn shuffle(&mut self, destination: Xmm, source: Xmm, order: u8) {
+        self.sse_registers(Some(0x66), &[0x70], destination.0, source.0);
+        self.code.push(order);
+    }
+
+    /// `blendps destination, source, lanes` (SSE4.1): lane `k` of
+    /// `destination` becomes that of `source` where bit `k` is set.
+    pub(crate) fn blend(&mut self, destination: Xmm, source: Xmm, lanes: u8) {
+        self.sse_registers(Some(0x66), &[0x3a, 0x0c], destination.0, source.0);
+        self.code.push(lanes & 0xf);
+    }
+
+    /// `movd destination, source32`: lane 0 is the low word of `source`,
+    /// the others zero.
+    pub(crate) fn vector_from(&mut self, destination: Xmm, source: Reg) {
+        self.sse_registers(Some(0x66), &[0x6e], destination.0, source as u8);
+    }
+
+    /// `movd destination32, source`: lane 0, zero-extended.
+    pub(crate) fn lane_zero(&mut self, destination: Reg, source: Xmm) {
+        self.sse_registers(Some(0x66), &[0x7e], source.0, destination as u8);
+    }
+
+    /// `movmskps destination, source`: bit `k` is the top bit of lane `k`.
+    pub(crate) fn sign_mask(&mut self, destination: Reg, source: Xmm) {
+        self.sse_registers(None, &[0x50], destination as u8, source.0);
+    }
+
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, AsmError> {
         if self.duplicate {
             return Err(AsmError::DuplicateLabel);
@@ -360,6 +523,54 @@ impl Assembler {
         self.code.push(0x84 | ((reg & 7) << 3));
         self.code.push((scale << 6) | ((index & 7) << 3) | (base & 7));
         self.code.extend(address.displacement.to_le_bytes());
+    }
+
+    /// `[prefix] [REX] 0f opcode /r` with registers (numbers 0-15, SSE or
+    /// general-purpose as the instruction takes them) in `reg` and `r/m`.
+    fn sse_registers(&mut self, prefix: Option<u8>, opcode: &[u8], reg: u8, rm: u8) {
+        self.code.extend(prefix);
+        let rex = 0x40 | ((reg >> 3) << 2) | (rm >> 3);
+        if rex != 0x40 {
+            self.code.push(rex);
+        }
+        self.code.push(0x0f);
+        self.code.extend(opcode);
+        self.code.push(0xc0 | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    /// `[prefix] [REX] 0f opcode /r` with `[base + disp32]` as `r/m`.
+    fn sse_memory(
+        &mut self,
+        prefix: Option<u8>,
+        opcode: &[u8],
+        reg: u8,
+        base: Reg,
+        displacement: i32,
+    ) {
+        let base = base as u8;
+        self.code.extend(prefix);
+        let rex = 0x40 | ((reg >> 3) << 2) | (base >> 3);
+        if rex != 0x40 {
+            self.code.push(rex);
+        }
+        self.code.push(0x0f);
+        self.code.extend(opcode);
+        self.code.push(0x80 | ((reg & 7) << 3) | (base & 7));
+        // RSP and R12 as a base are spelled with a SIB byte.
+        if base & 7 == 4 {
+            self.code.push(0x24);
+        }
+        self.code.extend(displacement.to_le_bytes());
+    }
+
+    /// `[prefix] [REX] 0f opcode /r` with an indexed memory operand.
+    fn sse_indexed(&mut self, prefix: Option<u8>, opcode: &[u8], reg: u8, address: Indexed) {
+        let mut full = vec![0x0f];
+        full.extend(opcode);
+        // `indexed_form` takes the register as a `Reg`; SSE registers share
+        // the numbering.
+        let reg = GPR[usize::from(reg & 15)];
+        self.indexed_form(prefix, false, false, &full, reg, address);
     }
 
     fn register_form(&mut self, opcode: u8, reg: Reg, rm: Reg) {
@@ -478,6 +689,60 @@ mod tests {
             assemble(|a| a.store_indexed(Size::Half, memory, Reg::R9)),
             [0x66, 0x44, 0x89, 0x8c, 0x0e, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn vector_encodings() {
+        let (x2, x3, x9, x10, x11, x12) = (Xmm(2), Xmm(3), Xmm(9), Xmm(10), Xmm(11), Xmm(12));
+        // movdqu xmm2, [rdi + 0x10] / movdqu [rdi + 8], xmm10
+        assert_eq!(
+            assemble(|a| a.load_vector(x2, Reg::Rdi, 0x10)),
+            [0xf3, 0x0f, 0x6f, 0x97, 0x10, 0, 0, 0]
+        );
+        assert_eq!(
+            assemble(|a| a.store_vector(Reg::Rdi, 8, x10)),
+            [0xf3, 0x44, 0x0f, 0x7f, 0x97, 8, 0, 0, 0]
+        );
+        // movdqu xmm3, [rsi + rcx + 0] / movdqu [rbx + rcx + 0], xmm9
+        let memory = Indexed { base: Reg::Rsi, index: Reg::Rcx, scale: 1, displacement: 0 };
+        assert_eq!(
+            assemble(|a| a.load_vector_indexed(x3, memory)),
+            [0xf3, 0x0f, 0x6f, 0x9c, 0x0e, 0, 0, 0, 0]
+        );
+        let second = Indexed { base: Reg::Rbx, ..memory };
+        assert_eq!(
+            assemble(|a| a.store_vector_indexed(second, x9)),
+            [0xf3, 0x44, 0x0f, 0x7f, 0x8c, 0x0b, 0, 0, 0, 0]
+        );
+        // movaps xmm9, xmm2 / addps xmm2, xmm3 / pand xmm9, xmm2
+        assert_eq!(assemble(|a| a.move_vector(x9, x2)), [0x44, 0x0f, 0x28, 0xca]);
+        assert_eq!(assemble(|a| a.packed(Packed::FloatAdd, x2, x3)), [0x0f, 0x58, 0xd3]);
+        assert_eq!(assemble(|a| a.packed(Packed::And, x9, x2)), [0x66, 0x44, 0x0f, 0xdb, 0xca]);
+        // cvttps2dq xmm2, xmm11 / pcmpgtd xmm12, xmm10
+        assert_eq!(
+            assemble(|a| a.packed(Packed::FloatToInt, x2, x11)),
+            [0xf3, 0x41, 0x0f, 0x5b, 0xd3]
+        );
+        assert_eq!(
+            assemble(|a| a.packed(Packed::Greater, x12, x10)),
+            [0x66, 0x45, 0x0f, 0x66, 0xe2]
+        );
+        // psrad xmm3, 31 / pslld xmm10, 1
+        assert_eq!(
+            assemble(|a| a.lane_shift(LaneShift::RightArithmetic, x3, 31)),
+            [0x66, 0x0f, 0x72, 0xe3, 31]
+        );
+        assert_eq!(
+            assemble(|a| a.lane_shift(LaneShift::Left, x10, 1)),
+            [0x66, 0x41, 0x0f, 0x72, 0xf2, 1]
+        );
+        // pshufd xmm2, xmm11, 0x1b / blendps xmm2, xmm3, 5
+        assert_eq!(assemble(|a| a.shuffle(x2, x11, 0x1b)), [0x66, 0x41, 0x0f, 0x70, 0xd3, 0x1b]);
+        assert_eq!(assemble(|a| a.blend(x2, x3, 5)), [0x66, 0x0f, 0x3a, 0x0c, 0xd3, 5]);
+        // movd xmm2, r8d / movd eax, xmm0 / movmskps r9d, xmm12
+        assert_eq!(assemble(|a| a.vector_from(x2, Reg::R8)), [0x66, 0x41, 0x0f, 0x6e, 0xd0]);
+        assert_eq!(assemble(|a| a.lane_zero(Reg::Rax, Xmm(0))), [0x66, 0x0f, 0x7e, 0xc0]);
+        assert_eq!(assemble(|a| a.sign_mask(Reg::R9, x12)), [0x45, 0x0f, 0x50, 0xcc]);
     }
 
     #[test]
