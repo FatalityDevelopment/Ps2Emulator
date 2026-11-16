@@ -61,10 +61,12 @@ Per `gpu-renderer.md`:
    can plot it by estimate rather than walking every step.
 5. Run the GS on the GPU while the CPU emulates the next field.
 
-### 3. VU1 native code — large, second biggest cost
-VU1 microprograms are ~33% of gameplay. Next is recompiler stage 3
-(native code); `crates/jit` needs float/SSE operations first. See the
-VU sections of the performance skill.
+### 3. VU1 native code — done (Nov 2026)
+`micro::native` compiles blocks to native code (gameplay 325 s → 242 s
+per 10 G cycles). Left: blocks with EFU transcendentals or random-number
+operations (interpreted whole; native segments around them would cover
+them), linking native blocks to each other, and the Rust work per block
+(lookup, `Arc` of the exit's pipeline shape).
 
 ### 4. Smaller items
 - Workspace `rust-version` says 1.85 but the code needs 1.88 (`if let`

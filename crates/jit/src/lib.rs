@@ -32,9 +32,11 @@
 //!
 //! The backend emits x86-64 ([`Arena::new`] reports
 //! [`Error::UnsupportedHost`] elsewhere, where the interpreters remain in
-//! use). Operations for the things blocks still need — floating point and
-//! vectors — are added here, each with the argument for why it keeps the
-//! above true.
+//! use). Besides 64-bit temporaries, blocks have [`Vector`]s of four
+//! 32-bit lanes in the SSE registers (all caller-saved in the System V
+//! convention blocks are called with), with lane-wise integer and `f32`
+//! operations ([`Lanes`]). Operations blocks still need are added here,
+//! each with the argument for why it keeps the above true.
 
 mod block;
 #[cfg(target_arch = "x86_64")]
@@ -42,5 +44,6 @@ mod memory;
 mod x64;
 
 pub use block::{
-    Arena, Block, BlockId, Error, Label, Layout, LinkId, Op, Region, TEMPS, Temp, Width,
+    Arena, Block, BlockId, Error, Label, LaneShiftKind, Lanes, Layout, LinkId, Op, Region, TEMPS,
+    Temp, VECTORS, Vector, Width,
 };

@@ -17,10 +17,16 @@
 //! same); [`Vu::run`] returns there so the caller can read the packet
 //! before the program reuses its buffer. Arithmetic rounds like the host
 //! rather than the VU's round-toward-zero.
+//!
+//! Microprograms run in blocks whose timing is decided at compile time
+//! (`block`), as native code where every pair of the block is supported
+//! (`native`); the handlers here stay the reference both are tested
+//! against.
 
 mod block;
 mod lower;
 mod macro_mode;
+mod native;
 mod pipeline;
 mod upper;
 
@@ -100,6 +106,8 @@ pub struct Vu {
     decoded: DecodeCache,
     /// Compiled blocks (see `block`).
     blocks: block::Blocks,
+    /// Their native code (see `native`); lent to [`Vu::run`] while it runs.
+    native: Option<Box<native::Native>>,
 }
 
 /// What the interpreter derives from each micro memory instruction pair:
@@ -248,6 +256,7 @@ impl Default for Vu {
             pipeline: pipeline::Pipeline::default(),
             decoded: DecodeCache::default(),
             blocks: block::Blocks::default(),
+            native: Some(Box::default()),
         }
     }
 }
@@ -266,6 +275,18 @@ struct UpperResult {
 }
 
 impl Vu {
+    /// Turns native code for blocks on (the default) or off: off, every
+    /// pair runs through the interpreter's handlers (the reference).
+    pub fn set_native(&mut self, enabled: bool) {
+        if !enabled {
+            if let Some(mut native) = self.native.take() {
+                native.leave(self);
+            }
+        } else if self.native.is_none() {
+            self.native = Some(Box::default());
+        }
+    }
+
     /// Whether a microprogram is running.
     pub fn running(&self) -> bool {
         self.running
@@ -287,22 +308,56 @@ impl Vu {
     /// [`Vu::running`] is true. Returns the number of pairs executed.
     ///
     /// Pairs run in compiled blocks (see `block`), each exactly as
-    /// [`Vu::step`] would run it.
+    /// [`Vu::step`] would run it, as native code where the block has it
+    /// (see `native`).
     pub fn run(&mut self, memory: &mut VuMemory, budget: u64, out: &mut Vec<VuOutput>) -> u64 {
         // The caches are lent to the loop so a decoded pair can be used in
         // place while the rest of the unit is modified.
         let mut cache = std::mem::take(&mut self.decoded);
         let mut blocks = std::mem::take(&mut self.blocks);
+        let mut native = self.native.take();
         let mask = memory.micro().len() as u32 - 1;
         let mut executed = 0;
         // The block just run to its end: the next one follows it.
         let mut after: Option<usize> = None;
         while self.running && executed < budget && out.is_empty() {
             let pc = self.pc & mask;
-            let index = match after.take() {
-                Some(from) => blocks.successor(from, pc, &self.pipeline, memory, &mut cache),
-                None => blocks.find(pc, &self.pipeline, memory, &mut cache),
+            let pipeline = match &native {
+                Some(native) => native.pipeline(&self.pipeline),
+                None => &self.pipeline,
             };
+            let index = match after.take() {
+                Some(from) => blocks.successor(from, pc, pipeline, memory, &mut cache),
+                None => blocks.find(pc, pipeline, memory, &mut cache),
+            };
+            if let (Some(index), Some(code)) = (index, native.as_deref_mut()) {
+                let block = blocks.get_mut(index);
+                let fits = budget - executed >= block.pairs.len() as u64;
+                if fits && native::Native::can_enter(self) {
+                    let ran = code.run(&mut block.native, &block.pairs, block.pc, self, memory);
+                    if let Some((exits, exit)) = ran {
+                        let exit = &exits[exit];
+                        executed += exit.pairs as u64;
+                        (self.pc, self.delayed_branch) = code.next_pc(exit);
+                        self.ending = exit.ending;
+                        let (now, pending) = code.take_kicks();
+                        out.extend(now.map(VuOutput::Kick));
+                        self.kick = pending;
+                        if exit.ends_program {
+                            code.leave(self);
+                            self.write_back(true);
+                            self.running = false;
+                            out.extend(self.kick.take().map(VuOutput::Kick));
+                        }
+                        after = (exit.pairs == block.pairs.len()).then_some(index);
+                        continue;
+                    }
+                }
+            }
+            // The interpreter's handlers work on the unit itself.
+            if let Some(code) = native.as_deref_mut() {
+                code.leave(self);
+            }
             let Some(index) = index else {
                 self.step(memory, &mut cache, out);
                 executed += 1;
@@ -343,8 +398,12 @@ impl Vu {
                 }
             }
         }
+        if let Some(code) = native.as_deref_mut() {
+            code.leave(self);
+        }
         self.decoded = cache;
         self.blocks = blocks;
+        self.native = native;
         self.cycles += executed;
         executed
     }
