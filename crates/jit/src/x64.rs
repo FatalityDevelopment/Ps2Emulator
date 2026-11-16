@@ -165,6 +165,21 @@ impl Assembler {
         ]);
     }
 
+    /// The scalar double operation `opcode` (`addsd` 0x58, `mulsd` 0x59,
+    /// `subsd` 0x5c) on `destination` and `source` as `f64` bit patterns,
+    /// through `xmm0` and `xmm1`: `movq xmm0, destination; movq xmm1,
+    /// source; op xmm0, xmm1; movq destination, xmm0`.
+    pub(crate) fn scalar_double(&mut self, opcode: u8, destination: Reg, source: Reg) {
+        let (d, s) = (destination as u8, source as u8);
+        // movq xmm0, destination / movq xmm1, source
+        self.code.extend([0x66, 0x48 | (d >> 3), 0x0f, 0x6e, 0xc0 | (d & 7)]);
+        self.code.extend([0x66, 0x48 | (s >> 3), 0x0f, 0x6e, 0xc8 | (s & 7)]);
+        // op xmm0, xmm1
+        self.code.extend([0xf2, 0x0f, opcode, 0xc1]);
+        // movq destination, xmm0
+        self.code.extend([0x66, 0x48 | (d >> 3), 0x0f, 0x7e, 0xc0 | (d & 7)]);
+    }
+
     /// `mov destination, source`.
     pub(crate) fn mov(&mut self, destination: Reg, source: Reg) {
         self.register_form(0x89, source, destination);
@@ -478,6 +493,22 @@ mod tests {
         assert_eq!(assemble(|a| a.jump_through(Reg::Rcx)), [0xff, 0x21]);
         assert_eq!(assemble(|a| a.imul(Reg::Rax, Reg::Rdx)), [0x48, 0x0f, 0xaf, 0xc2]);
         assert_eq!(assemble(|a| a.imul(Reg::R9, Reg::R11)), [0x4d, 0x0f, 0xaf, 0xcb]);
+        // movq xmm0, rax; movq xmm1, rdx; addsd xmm0, xmm1; movq rax, xmm0
+        assert_eq!(
+            assemble(|a| a.scalar_double(0x58, Reg::Rax, Reg::Rdx)),
+            [
+                0x66, 0x48, 0x0f, 0x6e, 0xc0, 0x66, 0x48, 0x0f, 0x6e, 0xca, 0xf2, 0x0f, 0x58, 0xc1,
+                0x66, 0x48, 0x0f, 0x7e, 0xc0
+            ]
+        );
+        // movq xmm0, r9; movq xmm1, r11; mulsd xmm0, xmm1; movq r9, xmm0
+        assert_eq!(
+            assemble(|a| a.scalar_double(0x59, Reg::R9, Reg::R11)),
+            [
+                0x66, 0x49, 0x0f, 0x6e, 0xc1, 0x66, 0x49, 0x0f, 0x6e, 0xcb, 0xf2, 0x0f, 0x59, 0xc1,
+                0x66, 0x49, 0x0f, 0x7e, 0xc1
+            ]
+        );
         assert_eq!(assemble(|a| a.jump_through(Reg::R11)), [0x41, 0xff, 0x23]);
         let mut assembler = Assembler::default();
         assembler.ret();
