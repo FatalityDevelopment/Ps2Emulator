@@ -6,13 +6,15 @@
 //! sound because of what a [`Block`] can express:
 //!
 //! - A block is compiled from [`Op`]s, a small register-machine program.
-//!   Its only windows on the world are a state slice of `u64` slots and a
-//!   memory slice of bytes (its [`Layout`]). Every slot an operation names
-//!   is checked against the slot count the block was compiled for, every
-//!   memory address is masked to the memory size, and [`Arena::run`]
-//!   refuses a shorter state or a memory of another size.
-//! - The code it becomes uses caller-saved registers only, no stack and
-//!   no calls, so it cannot disturb its caller.
+//!   Its only windows on the world are a state slice of `u64` slots and
+//!   two memory slices of bytes (its [`Layout`]). Every slot an operation
+//!   names is checked against the slot count the block was compiled for,
+//!   every memory address is masked to its memory's size, and
+//!   [`Arena::run`] refuses a shorter state or memories of other sizes.
+//! - The code it becomes writes caller-saved registers only, uses no
+//!   stack and makes no calls, so it cannot disturb its caller. (It is
+//!   entered through a trampoline that keeps the second memory's pointer
+//!   in a callee-saved register and restores that register after.)
 //! - Jumps go to labels inside the block, all bound exactly once, or
 //!   through the block's slots of its arena's link table, which only ever
 //!   hold the block's own return stubs or entries of blocks compiled for
@@ -39,4 +41,6 @@ mod block;
 mod memory;
 mod x64;
 
-pub use block::{Arena, Block, BlockId, Error, Label, Layout, LinkId, Op, TEMPS, Temp, Width};
+pub use block::{
+    Arena, Block, BlockId, Error, Label, Layout, LinkId, Op, Region, TEMPS, Temp, Width,
+};
