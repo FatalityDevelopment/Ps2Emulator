@@ -48,6 +48,8 @@ pub(super) struct Block {
     exit: Option<TimingKey>,
     /// Blocks entered after this one, by their address.
     links: Vec<(u32, usize)>,
+    /// Its native code (see `native`).
+    pub(super) native: super::native::Code,
 }
 
 /// The compiled blocks of one VU.
@@ -115,6 +117,11 @@ impl Blocks {
     /// Block `index`.
     pub(super) fn get(&self, index: usize) -> &Block {
         &self.list[index]
+    }
+
+    /// Block `index`, to compile its native code.
+    pub(super) fn get_mut(&mut self, index: usize) -> &mut Block {
+        &mut self.list[index]
     }
 
     /// Makes block `index` match micro memory: once per memory generation
@@ -192,6 +199,7 @@ fn compile(
         #[cfg(debug_assertions)]
         exit: timing.key(),
         links: Vec::new(),
+        native: super::native::Code::default(),
     }
 }
 

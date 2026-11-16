@@ -236,6 +236,17 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 | Lower ops decoded once into handlers (`lower::handler`, non-capturing closures per opcode, fields pre-split); the pair-conflict check and I/E bits decided at decode; decode cache validated by micro memory generation (`VuMemory::micro_generation`), so the run loop never reads micro memory | 62.1 → 49.5 (best of 15; median 70.2 → 56.8) |
 | Recompiler stage 2: blocks (`micro::block`) run to a branch's delay slot, compiled per entry address and pipeline shape (`TimingKey`); each pair's timing decisions (`PairTiming`: stall, results retired) made at compile time by running `Pipeline::schedule` on a copy of the entry state and replayed at run time; blocks chained by successor links, validated once per micro memory generation | 38.8 → 31.3 (best of 15; median 43.4 → 36.1) |
 | FMAC results and MAC flags of the four fields computed together without branches (`float::results`) | 33.6 → 31.6 (best of 11; median 38.2 → 36.0) |
+| Recompiler stage 3: blocks as native code (`micro::native`, through `ps2_jit` vectors), registers and values in flight in state slots for a whole `Vu::run`, pipeline shape taken from the compile-time simulation | 35.6 → 15.4 (best of 5; median 41.8 → 17.2) |
+
+What gameplay runs (SOCOM II's first mission, Nov 2026, pairs executed):
+59% of upper operations and ~33% of lower ones are NOPs (latency
+padding), so per-pair overhead was most of VU1's cost; then `LQ` 14%,
+`SQ` 9%, `IADDIU` 8%, FMAC arithmetic. Native VU code took 10 G cycles
+of gameplay from 325 s to 242 s (`Vu::run` 23% → 8% of samples); blocks
+with EFU transcendentals (`EEXP` ~1.7% of pairs) or random-number
+operations stay interpreted. Native code must match the interpreter:
+`crates/vu/tests/random_programs.rs` runs 200 random program sets both
+ways and compares the whole unit after every `Vu::run`.
 
 Where a pair's time went before stage 1 (sampling profiler, callees
 un-inlined): timing model 38% (`begin` 16, `write_back` 12, `enter` 10),

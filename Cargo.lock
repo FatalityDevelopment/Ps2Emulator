@@ -561,6 +561,9 @@ dependencies = [
 [[package]]
 name = "ps2-vu"
 version = "0.1.0"
+dependencies = [
+ "ps2-jit",
+]
 
 [[package]]
 name = "quick-xml"
