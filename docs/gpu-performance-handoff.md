@@ -136,6 +136,18 @@ so no renderer can beat ~20 s there.
   are the ones that do not fit today), or packing covered pixels of small
   primitives so SIMD lanes are not idle (45% of primitives have bounds of
   64 pixels or fewer).
+- **Task 5, attributes in 32 bits:** every attribute is used only as
+  `value >> 16` (or `>> 12` for UV), so planes are encoded in split form
+  when they fit (`split` in `crates/gpu/src/draw.rs`): origin, dx and dy
+  each as `high · 2^16 + low`, and the shader sums the high parts in i32
+  and adds the carry of the low parts' u32 sum, exactly. Texture planes
+  are split all together or not at all. STQ division then runs in 32 bits
+  too (`texel_quotient`: power-of-two scale, f32 estimate, remainder in
+  wrapping 32-bit arithmetic for q < 2^30). On the trace colour, depth and
+  fog planes are split for ~100% of primitives and STQ for ~93%. GPU time
+  2.08–2.37 s → 1.85–1.98 s; replay 4.38–4.63 s → 4.21–4.46 s; BIOS boot
+  median ~11.1 s → ~10.7 s. A unit test checks the split arithmetic against
+  i64 on 20 000 random planes.
 
 Tried and reverted: moving the edge test to per-tile 32-bit values computed
 cooperatively in workgroup memory made the shader slower on the UHD 630
