@@ -44,6 +44,6 @@ mod memory;
 mod x64;
 
 pub use block::{
-    Arena, Block, BlockId, Error, Label, LaneShiftKind, Lanes, Layout, LinkId, Op, Region, TEMPS,
-    Temp, VECTORS, Vector, Width,
+    Arena, Block, BlockId, DISPATCH_ENTRIES, Error, Label, LaneShiftKind, Lanes, Layout, LinkId,
+    Op, Region, TEMPS, Temp, VECTORS, Vector, Width,
 };
