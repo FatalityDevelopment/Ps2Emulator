@@ -90,6 +90,14 @@ impl CpuRenderer {
     pub fn palette(&mut self, tex0: Tex0, texa: u64) -> (u64, &[u32; 256]) {
         self.clut.palette(tex0, texa)
     }
+
+    /// Takes data of the active host→local transfer as
+    /// [`Renderer::write_transfer`] does, without writing the pixels: for a
+    /// renderer that writes them elsewhere (and treats this copy of those
+    /// pages as stale) but needs the transfer's position.
+    pub fn skip_transfer(&mut self, bytes: &[u8]) {
+        self.transfers.skip(bytes);
+    }
 }
 
 impl Renderer for CpuRenderer {
