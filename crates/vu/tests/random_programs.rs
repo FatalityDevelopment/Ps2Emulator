@@ -176,7 +176,30 @@ q {:x} p {:x} i {:x} r {:x} mac {:x} status {:x} clip {:x} pc {:x} running {}",
 
 #[test]
 fn native_code_matches_the_interpreter() {
-    for seed in 1..=200u64 {
+    compare_native(200, lower);
+}
+
+/// A random lower word without the operations native code leaves to the
+/// interpreter (EFU, random numbers), so most blocks run natively and
+/// link to each other.
+fn native_lower(rng: &mut Rng) -> u32 {
+    loop {
+        let word = lower(rng);
+        let function = ((word >> 4) & 0x7c) | (word & 3);
+        let special = word >> 25 == 0x40 && word & 0x3c == 0x3c;
+        if !(special && matches!(function, 0x40..=0x43 | 0x70..=0x7a | 0x7c..=0x7e)) {
+            return word;
+        }
+    }
+}
+
+#[test]
+fn native_blocks_linked_together_match_the_interpreter() {
+    compare_native(200, native_lower);
+}
+
+fn compare_native(seeds: u64, lower: fn(&mut Rng) -> u32) {
+    for seed in 1..=seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let (mut vu, mut memory) = (Vu::default(), VuMemory::vu1());
         for register in &mut vu.vf[1..] {

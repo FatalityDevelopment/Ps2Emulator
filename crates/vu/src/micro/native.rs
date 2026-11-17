@@ -27,7 +27,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ps2_jit::{Arena, BlockId, LaneShiftKind, Lanes, Layout, Op, Region, Temp, Vector};
+use ps2_jit::{Arena, BlockId, LaneShiftKind, Lanes, Layout, LinkId, Op, Region, Temp, Vector};
 
 use super::pipeline::{OpInfo, PairTiming, Pipe, Pipeline};
 use super::{Decoded, Vu, field_mask};
@@ -88,7 +88,14 @@ pub(super) mod slot {
     pub(super) const TARGET: usize = FDIV_VALUE + 12;
     /// Room to put the FMAC entries back in order.
     pub(super) const SPARE_RING: usize = FDIV_VALUE + 13;
-    pub(crate) const COUNT: usize = SPARE_RING + 4 * RING_ENTRY;
+    /// Pairs blocks may still run: each takes its length on entry (or
+    /// returns at once if it does not fit) and gives back what an early
+    /// exit leaves unrun.
+    pub(crate) const BUDGET: usize = SPARE_RING + 4 * RING_ENTRY;
+    /// The exit native code last left a block through: `(block << 8 |
+    /// exit) + 1`, zero before any.
+    pub(crate) const LAST_EXIT: usize = BUDGET + 1;
+    pub(crate) const COUNT: usize = LAST_EXIT + 1;
 
     /// First slot of FMAC entry `n`.
     pub(crate) const fn ring(n: usize) -> usize {
@@ -115,6 +122,21 @@ pub(super) struct Native {
     /// The pipeline shape native code left, while its state is in the
     /// slots rather than the unit.
     live: Option<Arc<Pipeline>>,
+    /// Exits linked to other blocks, and the micro memory generation they
+    /// were linked in: a successor reached through a link is not checked
+    /// against micro memory, so every link goes when it changes.
+    linked: Vec<LinkId>,
+    linked_generation: u64,
+}
+
+/// What [`Native::run`] did.
+pub(super) struct Ran {
+    /// Pairs executed, by the block entered and those it linked to.
+    pub(super) pairs: u64,
+    /// The block (index in `Blocks`) and exit native code left through.
+    pub(super) last: (usize, usize),
+    /// The unlinked exit it left through, to link to the block run next.
+    pub(super) link: Option<LinkId>,
 }
 
 impl Default for Native {
@@ -126,6 +148,8 @@ impl Default for Native {
             generation: ARENAS.fetch_add(1, Ordering::Relaxed),
             state: Box::new([0; slot::COUNT]),
             live: None,
+            linked: Vec::new(),
+            linked_generation: 0,
         }
     }
 }
@@ -156,6 +180,16 @@ pub(super) enum Code {
     /// A pair is not supported, or the block ends in a way blocks do not.
     Unsupported,
     Compiled(Compiled),
+}
+
+impl Code {
+    /// The block's exits, if it is compiled.
+    pub(super) fn exits(&self) -> Option<&Arc<[Exit]>> {
+        match self {
+            Self::Compiled(compiled) => Some(&compiled.exits),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,18 +276,36 @@ impl Native {
         vu.pipeline = Pipeline::from_slots(&shape, &state[..]);
     }
 
-    /// Runs block `code` (compiling it first if needed) if it is compiled:
-    /// the unit's registers move into the slots if they are not there.
-    /// Returns the block's exits and the one taken, or `None` if the block
+    /// Drops every link if micro memory changed since they were made.
+    pub(super) fn check_links(&mut self, generation: u64) {
+        if generation != self.linked_generation {
+            if let Some(arena) = &mut self.arena {
+                for link in self.linked.drain(..) {
+                    arena.unlink(link);
+                }
+            }
+            self.linked_generation = generation;
+        }
+    }
+
+    /// Runs block `code` (block `index` of `Blocks`, compiling it first if
+    /// needed) and the blocks it links to, with up to `budget` pairs (at
+    /// least the block's length): the unit's registers move into the slots
+    /// if they are not there. `link`, the exit the previous native run left
+    /// through unlinked, is linked to it first. Returns `None` if the block
     /// has no native code (the unit is then as it was).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
         code: &mut Code,
         pairs: &[(Decoded, PairTiming)],
         pc: u32,
+        index: usize,
         vu: &Vu,
         memory: &mut VuMemory,
-    ) -> Option<(Arc<[Exit]>, usize)> {
+        budget: u64,
+        link: Option<LinkId>,
+    ) -> Option<Ran> {
         let fresh = matches!(code, Code::Compiled(c) if c.generation == self.generation);
         if !fresh {
             if matches!(code, Code::Unsupported) {
@@ -262,17 +314,33 @@ impl Native {
             // The block was compiled for the key of the pipeline the unit
             // has now: the simulation starts from it.
             let pipeline = self.pipeline(&vu.pipeline).clone();
-            *code = self.compile(pairs, pc, &pipeline, memory.data.len());
+            *code = self.compile(pairs, pc, index, &pipeline, memory.data.len());
         }
         let Code::Compiled(compiled) = code else { return None };
         if self.live.is_none() {
             self.enter(vu);
         }
-        let arena = self.arena.as_ref()?;
-        let exit = arena.run(compiled.id, &mut self.state[..], &mut memory.data, &mut []) as usize;
-        let exits = Arc::clone(&compiled.exits);
-        self.live = Some(Arc::clone(&exits[exit].shape));
-        Some((exits, exit))
+        let arena = self.arena.as_mut()?;
+        // (A link from before the arena was emptied is stale.)
+        if let Some(link) = link.filter(|_| compiled.generation == self.generation) {
+            arena.link(link, compiled.id);
+            self.linked.push(link);
+        }
+        self.state[slot::BUDGET] = budget;
+        self.state[slot::LAST_EXIT] = 0;
+        let result = arena.run(compiled.id, &mut self.state[..], &mut memory.data, &mut []);
+        let last = self.state[slot::LAST_EXIT].checked_sub(1).expect("the block fits its budget");
+        Some(Ran {
+            pairs: budget - self.state[slot::BUDGET],
+            last: ((last >> 8) as usize, (last & 0xff) as usize),
+            link: arena.returned_link(result),
+        })
+    }
+
+    /// Ends a native run that left through `exit`: the pipeline's shape
+    /// is the one the exit leaves.
+    pub(super) fn left_through(&mut self, exit: &Exit) {
+        self.live = Some(Arc::clone(&exit.shape));
     }
 
     /// The pairs a block can run natively need these flags clear: no kick
@@ -302,10 +370,13 @@ impl Native {
         &mut self,
         pairs: &[(Decoded, PairTiming)],
         pc: u32,
+        index: usize,
         pipeline: &Pipeline,
         data: usize,
     ) -> Code {
-        let Some((ops, exits)) = lower(pairs, pc, pipeline) else { return Code::Unsupported };
+        let Some((ops, exits)) = lower(pairs, pc, index, pipeline) else {
+            return Code::Unsupported;
+        };
         if self.arena.is_none() && !self.no_backend {
             self.arena = Arena::new(ARENA_SIZE).ok();
             self.no_backend = self.arena.is_none();
@@ -316,6 +387,8 @@ impl Native {
             Ok(id) => id,
             Err(ps2_jit::Error::Full) => {
                 arena.clear();
+                // Their ids are void with the arena's contents.
+                self.linked.clear();
                 self.generation = ARENAS.fetch_add(1, Ordering::Relaxed);
                 match arena.add(&ops, layout) {
                     Ok(id) => id,
@@ -411,10 +484,19 @@ struct Builder {
     backup_due: u64,
 }
 
-/// Lowers a block entered with `pipeline` to native code and its exits.
+/// Lowers block `index` (of `Blocks`), entered with `pipeline`, to native
+/// code and its exits.
+///
+/// An exit after which the next block can run at once (the block ended
+/// normally: no kick pending or handed over, no branch pending, no E bit)
+/// is a link exit ([`Op::Link`], one per possible successor), which
+/// [`Native::run`] links to the block run after it. The successor checks
+/// the budget on entry, so a chain stops where the interpreter's loop
+/// would.
 fn lower(
     pairs: &[(Decoded, PairTiming)],
     pc: u32,
+    index: usize,
     pipeline: &Pipeline,
 ) -> Option<(Vec<Op>, Vec<Exit>)> {
     let last = pairs.last()?;
@@ -435,6 +517,21 @@ fn lower(
     b.len = pipeline.fmac_len();
     let mut simulation = pipeline.clone();
     let mut exits = Vec::new();
+    // Taking the budget: return at once if the block does not fit.
+    let fits = b.label();
+    let length = pairs.len() as u64;
+    b.ops.extend([
+        Op::Load(A, slot::BUDGET),
+        Op::Const(B, length),
+        Op::Move(C, A),
+        Op::SetLessUnsigned(C, B),
+        Op::JumpIfZero(C, fits),
+        Op::Const(A, 0),
+        Op::Return(A),
+        Op::Label(fits),
+        Op::Sub(A, B),
+        Op::Store(slot::BUDGET, A),
+    ]);
     // Constants.
     b.splat(EXPONENT, 0x7f80_0000);
     b.splat(SIGN, 0x8000_0000);
@@ -442,6 +539,8 @@ fn lower(
     let mut kicked = false;
     let mut ending = false;
     let mut branch = false;
+    // The static target of the last pair's branch, if it has one.
+    let mut target = None;
     for (n, (decoded, timing)) in pairs.iter().enumerate() {
         let at = pc + 8 * n as u32;
         let last = ending;
@@ -459,7 +558,9 @@ fn lower(
             && decoded.lower_word >> 25 == 0x40
             && special(decoded) == Some(0x6c);
         let delay_slot = branch;
+        let branch_target = target;
         branch = decoded.runs_lower && decoded.branches();
+        target = branch.then(|| static_target(decoded.lower_word, at)).flatten();
         ending = decoded.ends;
         let end = n + 1 == pairs.len();
         if delivers || last || end {
@@ -469,6 +570,12 @@ fn lower(
             b.settle_cycles();
             b.settle_backup();
             b.normalize_ring();
+            if n + 1 < pairs.len() {
+                // Pairs taken from the budget that did not run.
+                let unrun = (pairs.len() - n - 1) as u64;
+                b.ops.extend([Op::Load(A, slot::BUDGET), Op::Const(B, unrun), Op::Add(A, B)]);
+                b.ops.push(Op::Store(slot::BUDGET, A));
+            }
             exits.push(Exit {
                 pairs: n + 1,
                 next_pc,
@@ -477,14 +584,48 @@ fn lower(
                 ends_program: last,
                 shape: Arc::new(simulation.clone()),
             });
-            b.ops.push(Op::Const(A, exits.len() as u64 - 1));
-            b.ops.push(Op::Return(A));
+            let id = (((index as u64) << 8) | (exits.len() as u64 - 1)) + 1;
+            b.constant_to(slot::LAST_EXIT, id);
+            if !(delivers || last || branch || ending) {
+                // On to the next block, unless a kick is pending.
+                let leave = b.label();
+                b.ops.extend([Op::Load(A, slot::KICK_PENDING), Op::JumpIfNotZero(A, leave)]);
+                match (next_pc, branch_target) {
+                    (Some(next), _) => b.ops.push(Op::Link(next)),
+                    (None, Some(taken)) => {
+                        // After a branch's delay slot: taken or not.
+                        let other = b.label();
+                        b.ops.extend([
+                            Op::Load(A, slot::NEXT_PC),
+                            Op::Const(B, u64::from(taken)),
+                            Op::Xor(A, B),
+                            Op::JumpIfNotZero(A, other),
+                            Op::Link(taken),
+                            Op::Label(other),
+                            Op::Link(at + 8),
+                        ]);
+                    }
+                    // A jump to a register.
+                    (None, None) => {}
+                }
+                b.ops.push(Op::Label(leave));
+            }
+            b.ops.extend([Op::Const(A, 0), Op::Return(A)]);
             if last || delivers {
                 break;
             }
         }
     }
     Some((b.ops, exits))
+}
+
+/// The target of branch `op` at `pc`, unless it jumps to a register.
+fn static_target(op: u32, pc: u32) -> Option<u32> {
+    let imm11 = i64::from(((op & 0x7ff) as i32) << 21 >> 21);
+    match op >> 25 {
+        0x24 | 0x25 => None,
+        _ => Some((i64::from(pc) + 8 + imm11 * 8) as u32),
+    }
 }
 
 /// Whether lower operation `op` reads or writes the VI backup: the
