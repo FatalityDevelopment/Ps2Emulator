@@ -350,9 +350,10 @@ impl GpuRenderer {
         })
     }
 
-    /// Sends the upload's data so far to the GPU. The CPU renderer did the
-    /// same transfer on its copy (to keep its transfer state), which is
-    /// stale on those pages now. If the transfer is not complete (something
+    /// Sends the upload's data so far to the GPU. The CPU renderer took
+    /// the same data only to keep its transfer state
+    /// ([`CpuRenderer::skip_transfer`]); its copy of those pages is stale
+    /// now. If the transfer is not complete (something
     /// needs memory first), the CPU renderer does the rest on pages read
     /// back, as for any other upload.
     fn finish_upload(&mut self) {
@@ -571,7 +572,9 @@ impl Renderer for GpuRenderer {
             let room = upload.wanted - upload.data.len();
             upload.data.extend_from_slice(&bytes[..bytes.len().min(room)]);
             let complete = upload.data.len() == upload.wanted;
-            self.cpu.write_transfer(bytes);
+            // The pixels go to the GPU; the CPU copy of these pages is stale
+            // from `finish_upload` on, so only the transfer's state moves.
+            self.cpu.skip_transfer(bytes);
             if complete {
                 self.finish_upload();
             }

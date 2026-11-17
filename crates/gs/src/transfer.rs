@@ -147,11 +147,38 @@ impl Transfers {
 
     /// Host data for the active upload (`HWREG` or a GIF IMAGE quadword).
     pub(crate) fn write(&mut self, bytes: &[u8], memory: &mut LocalMemory) {
+        self.feed(bytes, Some(memory));
+    }
+
+    /// Takes host data for the active upload as [`Transfers::write`] does,
+    /// position and partial pixel included, without writing memory: for a
+    /// renderer that writes the pixels elsewhere and only needs the
+    /// transfer's state.
+    pub(crate) fn skip(&mut self, bytes: &[u8]) {
+        self.feed(bytes, None);
+    }
+
+    fn feed(&mut self, bytes: &[u8], mut memory: Option<&mut LocalMemory>) {
         let Some(upload) = self.upload.as_mut() else { return };
         let bits = psm::bits_per_pixel(upload.buffer.psm);
         let mask = (1u64 << bits) - 1;
         let end_y = ((self.trxpos >> 48) & 0x7ff) as u32 + upload.height_px;
-        if upload.buffer.psm == psm::T8 && upload.pending_bits == 0 && upload.width_px != 0 {
+        if memory.is_none() && upload.pending_bits == 0 && upload.width_px != 0 && bits == 8 {
+            // Whole bytes are whole pixels: only the position moves.
+            let row = u64::from(upload.width_px);
+            let done = u64::from(upload.x - upload.x0) + bytes.len() as u64;
+            let rows_left = u64::from(end_y.saturating_sub(upload.y));
+            if done / row >= rows_left {
+                self.upload = None;
+                return;
+            }
+            upload.y += (done / row) as u32;
+            upload.x = upload.x0 + (done % row) as u32;
+            return;
+        }
+        if let Some(memory) = memory.as_deref_mut().filter(|_| {
+            upload.buffer.psm == psm::T8 && upload.pending_bits == 0 && upload.width_px != 0
+        }) {
             // Most uploads are T8: one pixel per byte, written a line at a
             // time.
             let words = memory.words_mut();
@@ -185,7 +212,9 @@ impl Transfers {
                 let value = (upload.pending & mask) as u32;
                 upload.pending >>= bits;
                 upload.pending_bits -= bits;
-                memory.write(upload.buffer, upload.x, upload.y, value, 0);
+                if let Some(memory) = memory.as_deref_mut() {
+                    memory.write(upload.buffer, upload.x, upload.y, value, 0);
+                }
                 upload.x += 1;
                 if upload.x >= upload.x0 + upload.width_px {
                     upload.x = upload.x0;
@@ -272,6 +301,35 @@ impl Transfers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipping_data_moves_the_transfer_as_writing_it_does() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for psm in [psm::CT32, psm::CT24, psm::CT16, psm::T8, psm::T4, psm::T8H, psm::T4HL] {
+            for _ in 0..40 {
+                let (width, height) = ((next() % 70) as u32, 1 + (next() % 9) as u32);
+                let (mut written, mut memory) = upload(psm, width, height);
+                let mut skipped = written.clone();
+                // Chunks of any length, some running past the end.
+                while written.upload.is_some() {
+                    let bytes: Vec<u8> = (0..next() % 40).map(|_| next() as u8).collect();
+                    written.write(&bytes, &mut memory);
+                    skipped.skip(&bytes);
+                    assert_eq!(
+                        format!("{:?}", skipped.upload),
+                        format!("{:?}", written.upload),
+                        "format {psm:#x}, {width}×{height}"
+                    );
+                }
+            }
+        }
+    }
 
     fn upload(psm: u8, width: u32, height: u32) -> (Transfers, LocalMemory) {
         let mut transfers = Transfers::default();
