@@ -20,6 +20,14 @@
 //! on entry and exit; inside a block the compiler tracks where each entry
 //! is.
 //!
+//! Inside a block some slots may lag behind, as long as the compiler knows
+//! how to bring them up to date before anything reads them, and every exit
+//! does: operands the block computed itself are not clamped again
+//! (`Builder::clean`); an FMAC result's status bits are not computed, as
+//! they follow from its MAC flags; and the status register takes retiring
+//! results' flags as an OR of their MAC flags, its Z/S/U/O and sticky bits
+//! worked out once when read (`Builder::status_lazy`).
+//!
 //! Not supported (their blocks keep running through the interpreter's
 //! handlers): the EFU's operations, whose transcendental functions come
 //! from the host's maths library, and the random number operations.
@@ -80,9 +88,10 @@ pub(super) mod slot {
     /// and issued by the last pair, to be delivered after the next one.
     pub(crate) const KICK_OUT: usize = FDIV_VALUE + 7;
     pub(crate) const KICK_PENDING: usize = FDIV_VALUE + 8;
-    /// An upper result's flags, committed after the lower operation.
+    /// An upper result's MAC flags, committed after the lower operation.
     pub(super) const UPPER_MAC: usize = FDIV_VALUE + 9;
-    pub(super) const UPPER_STATUS: usize = FDIV_VALUE + 10;
+    // (FDIV_VALUE + 10 is free: an upper result's status follows from its
+    // MAC flags.)
     pub(super) const UPPER_CLIP: usize = FDIV_VALUE + 11;
     /// A branch's target, kept across its delay slot.
     pub(super) const TARGET: usize = FDIV_VALUE + 12;
@@ -95,7 +104,10 @@ pub(super) mod slot {
     /// The exit native code last left a block through: `(block << 8 |
     /// exit) + 1`, zero before any.
     pub(crate) const LAST_EXIT: usize = BUDGET + 1;
-    pub(crate) const COUNT: usize = LAST_EXIT + 1;
+    /// The MAC flags of the FMAC results retired since the status went
+    /// lazy (`Builder::status_lazy`), ORed together.
+    pub(super) const STICKY_MAC: usize = LAST_EXIT + 1;
+    pub(crate) const COUNT: usize = STICKY_MAC + 1;
 
     /// First slot of FMAC entry `n`.
     pub(crate) const fn ring(n: usize) -> usize {
@@ -464,8 +476,17 @@ fn field_slot(register: usize, field: usize) -> (usize, bool) {
 enum Entry {
     /// Entered before the block: its clip/status bits are in its slots.
     Before,
-    /// Entered by a pair of the block: `writes_clip`, `writes_status`.
-    Known(bool, bool),
+    /// Entered by a pair of the block.
+    Known {
+        writes_clip: bool,
+        writes_status: bool,
+        /// Its status's Z/S/U/O bits are those of its MAC flags
+        /// (`Builder::pending_consistent` when it entered).
+        consistent: bool,
+        /// Its status slot is not written: the status is its MAC flags'
+        /// Z/S/U/O bits (`Builder::pending_lazy` when it entered).
+        lazy: bool,
+    },
 }
 
 struct Builder {
@@ -489,6 +510,19 @@ struct Builder {
     /// on entry; results the block computes are, so operands it computed
     /// itself need no clamp.
     clean: [u8; 33],
+    /// The status slot is behind: the status is the slot with its Z/S/U/O
+    /// bits those of the MAC slot, and the sticky ones also those of
+    /// [`slot::STICKY_MAC`] ([`Builder::settle_status`]). FMAC results
+    /// retire into it cheaply while nothing reads the status.
+    status_lazy: bool,
+    /// The pending status slot is behind: the pending status is the
+    /// Z/S/U/O bits of the pending MAC flags, nothing else
+    /// ([`Builder::settle_pending`]).
+    pending_lazy: bool,
+    /// The pending status's Z/S/U/O bits are those of the pending MAC
+    /// flags: an upper operation set both in this block. (On entry they
+    /// come from wherever the unit's did.)
+    pending_consistent: bool,
 }
 
 /// The accumulator's entry in [`Builder::clean`].
@@ -526,6 +560,9 @@ fn lower(
         cycles_due: 0,
         backup_due: 0,
         clean: [0; 33],
+        status_lazy: false,
+        pending_lazy: false,
+        pending_consistent: false,
     };
     b.len = pipeline.fmac_len();
     let mut simulation = pipeline.clone();
@@ -582,6 +619,7 @@ fn lower(
             let next_pc = if delay_slot { None } else { Some(at + 8) };
             b.settle_cycles();
             b.settle_backup();
+            b.settle_flags();
             b.normalize_ring();
             if n + 1 < pairs.len() {
                 // Pairs taken from the budget that did not run.
@@ -816,6 +854,60 @@ impl Builder {
         self.and(D, 0xf, C);
     }
 
+    /// `D` = the Z/S/U/O bits of the MAC flags in slot `from`. Uses `A`..`C`.
+    fn status_of_slot(&mut self, from: usize) {
+        self.ops.push(Op::Load(A, from));
+        self.status_of_mac();
+    }
+
+    /// Writes the status slot out ([`Builder::status_lazy`]). Uses `A`..`F`.
+    fn settle_status(&mut self) {
+        if !std::mem::take(&mut self.status_lazy) {
+            return;
+        }
+        self.status_of_slot(slot::MAC);
+        self.ops.push(Op::Move(E, D));
+        self.status_of_slot(slot::STICKY_MAC);
+        self.ops.extend([Op::ShiftLeft(D, 6), Op::Or(D, E), Op::Load(F, slot::STATUS)]);
+        self.and(F, 0x0ff0, A);
+        self.ops.extend([Op::Or(F, D), Op::Store(slot::STATUS, F)]);
+    }
+
+    /// Writes the pending status slot out ([`Builder::pending_lazy`]).
+    /// Uses `A`..`D`.
+    fn settle_pending(&mut self) {
+        if std::mem::take(&mut self.pending_lazy) {
+            self.status_of_slot(slot::PENDING_MAC);
+            self.ops.push(Op::Store(slot::PENDING_STATUS, D));
+        }
+    }
+
+    /// Writes the status slot of ring entry `at` out if it is lazy.
+    fn settle_entry(&mut self, at: usize) {
+        if let Entry::Known { lazy: lazy @ true, .. } = &mut self.ring[at] {
+            *lazy = false;
+            let base = slot::ring(at);
+            self.status_of_slot(base + slot::RING_MAC);
+            self.ops.push(Op::Store(base + slot::RING_STATUS, D));
+        }
+    }
+
+    /// Brings every flag slot up to date, for an exit, including the
+    /// slots saying which flags the FMAC entries the block made write.
+    fn settle_flags(&mut self) {
+        self.settle_status();
+        self.settle_pending();
+        for n in 0..self.len {
+            let at = (self.head + n) % 4;
+            self.settle_entry(at);
+            if let Entry::Known { writes_clip, writes_status, .. } = self.ring[at] {
+                let base = slot::ring(at);
+                self.constant_to(base + slot::RING_WRITES_CLIP, u64::from(writes_clip));
+                self.constant_to(base + slot::RING_WRITES_STATUS, u64::from(writes_status));
+            }
+        }
+    }
+
     /// One instruction pair.
     fn pair(&mut self, decoded: &Decoded, timing: &PairTiming, pc: u32) {
         self.replay(timing);
@@ -902,8 +994,10 @@ impl Builder {
         let entry = self.ring[at];
         // Clip.
         match entry {
-            Entry::Known(true, _) => self.copy(base + slot::RING_CLIP, slot::CLIP),
-            Entry::Known(false, _) => {}
+            Entry::Known { writes_clip: true, .. } => {
+                self.copy(base + slot::RING_CLIP, slot::CLIP);
+            }
+            Entry::Known { writes_clip: false, .. } => {}
             Entry::Before => {
                 let skip = self.label();
                 self.ops
@@ -912,6 +1006,22 @@ impl Builder {
                 self.ops.push(Op::Label(skip));
             }
         }
+        if let Entry::Known { writes_status: false, consistent: true, .. } = entry {
+            // The status's Z/S/U/O bits follow the MAC flags: only those
+            // need writing (see `status_lazy`).
+            self.ops.push(Op::Load(A, base + slot::RING_MAC));
+            if self.status_lazy {
+                self.ops.extend([Op::Load(B, slot::STICKY_MAC), Op::Or(B, A)]);
+                self.ops.push(Op::Store(slot::STICKY_MAC, B));
+            } else {
+                self.ops.push(Op::Store(slot::STICKY_MAC, A));
+                self.status_lazy = true;
+            }
+            self.ops.push(Op::Store(slot::MAC, A));
+            return;
+        }
+        self.settle_status();
+        self.settle_entry(at);
         // Status: fmac = flags.status & 0xf.
         self.ops.push(Op::Load(D, base + slot::RING_STATUS));
         self.ops.push(Op::Move(E, D));
@@ -929,8 +1039,8 @@ impl Builder {
             b.ops.extend([Op::Or(F, E), Op::Move(A, E), Op::ShiftLeft(A, 6), Op::Or(F, A)]);
         };
         match entry {
-            Entry::Known(_, true) => sticky(self),
-            Entry::Known(_, false) => plain(self),
+            Entry::Known { writes_status: true, .. } => sticky(self),
+            Entry::Known { writes_status: false, .. } => plain(self),
             Entry::Before => {
                 let other = self.label();
                 let done = self.label();
@@ -955,18 +1065,26 @@ impl Builder {
             let at = (self.head + self.len) % 4;
             let base = slot::ring(at);
             self.copy(slot::PENDING_MAC, base + slot::RING_MAC);
-            self.copy(slot::PENDING_STATUS, base + slot::RING_STATUS);
+            if !self.pending_lazy {
+                self.copy(slot::PENDING_STATUS, base + slot::RING_STATUS);
+            }
             self.copy(slot::PENDING_CLIP, base + slot::RING_CLIP);
             let writes_clip = upper.writes_clip || lower.writes_clip;
             let writes_status = lower.writes_status;
-            self.constant_to(base + slot::RING_WRITES_CLIP, u64::from(writes_clip));
-            self.constant_to(base + slot::RING_WRITES_STATUS, u64::from(writes_status));
-            self.ring[at] = Entry::Known(writes_clip, writes_status);
+            // (Which flags it writes goes into its slots only at an exit:
+            // the block itself knows.)
+            self.ring[at] = Entry::Known {
+                writes_clip,
+                writes_status,
+                consistent: self.pending_consistent,
+                lazy: self.pending_lazy,
+            };
             self.len += 1;
         }
         if lower.starts {
             match lower.pipe {
                 Pipe::Fdiv => {
+                    self.settle_pending();
                     self.copy(slot::PENDING_Q, slot::FDIV_VALUE);
                     self.copy(slot::PENDING_STATUS, slot::FDIV_STATUS);
                 }
@@ -1171,12 +1289,11 @@ impl Builder {
         Upper::Vector { to, mask, flags: true, clean: ALL_LANES }
     }
 
-    /// Rounds `RESULT` and keeps its flags (masked by `mask`) for the
-    /// commit.
+    /// Rounds `RESULT` and keeps its MAC flags (masked by `mask`) for the
+    /// commit; its status bits follow from them ([`Builder::pending_lazy`]).
     fn upper_flags(&mut self, mask: u16) {
         self.round(RESULT, mask);
-        self.status_of_mac();
-        self.ops.extend([Op::Store(slot::UPPER_MAC, A), Op::Store(slot::UPPER_STATUS, D)]);
+        self.ops.push(Op::Store(slot::UPPER_MAC, A));
     }
 
     /// `OPMULA` (`to_acc`) and `OPMSUB`.
@@ -1293,8 +1410,11 @@ impl Builder {
                 let at = to.map_or(slot::ACC, |register| slot::VF + 2 * register);
                 self.store_masked(at, RESULT, mask, clean);
                 if flags {
+                    // Whatever the lower operation did to the pending
+                    // status, it becomes the result's.
                     self.copy(slot::UPPER_MAC, slot::PENDING_MAC);
-                    self.copy(slot::UPPER_STATUS, slot::PENDING_STATUS);
+                    self.pending_lazy = true;
+                    self.pending_consistent = true;
                 }
             }
             Upper::Clip => self.copy(slot::UPPER_CLIP, slot::PENDING_CLIP),
@@ -1476,23 +1596,27 @@ impl Builder {
                 self.set_vi(1, A);
             }
             0x14 => {
+                self.settle_status();
                 self.ops.push(Op::Load(A, slot::STATUS));
                 self.and(A, 0xfff, B);
                 self.equals(A, imm12);
                 self.set_vi(t, A);
             }
             0x15 => {
+                self.settle_pending();
                 self.ops.push(Op::Load(A, slot::PENDING_STATUS));
                 self.and(A, 0x3f, B);
                 self.ops.extend([Op::Const(B, imm12 & 0xfc0), Op::Or(A, B)]);
                 self.ops.push(Op::Store(slot::PENDING_STATUS, A));
             }
             0x16 => {
+                self.settle_status();
                 self.ops.push(Op::Load(A, slot::STATUS));
                 self.and(A, imm12, B);
                 self.set_vi(t, A);
             }
             0x17 => {
+                self.settle_status();
                 self.ops.extend([Op::Load(A, slot::STATUS), Op::Const(B, imm12), Op::Or(A, B)]);
                 self.and(A, 0xfff, B);
                 self.set_vi(t, A);
@@ -1658,9 +1782,19 @@ impl Builder {
                     self.set_vi_late(it, A);
                 }
             }
-            0x38 => self.divide(s, fsf, t, ftf, false),
-            0x39 => self.square_root(t, ftf),
-            0x3a => self.divide(s, fsf, t, ftf, true),
+            // (Their flags go into the pending status.)
+            0x38 => {
+                self.settle_pending();
+                self.divide(s, fsf, t, ftf, false);
+            }
+            0x39 => {
+                self.settle_pending();
+                self.square_root(t, ftf);
+            }
+            0x3a => {
+                self.settle_pending();
+                self.divide(s, fsf, t, ftf, true);
+            }
             0x3c => {
                 self.load_field(A, s, fsf);
                 self.set_vi_late(t & 0xf, A);
@@ -1707,6 +1841,7 @@ impl Builder {
     /// Sets the pending FDIV status bits to `bits` (a temporary).
     fn fdiv_flags(&mut self, bits: Temp) {
         self.ops.push(Op::Load(A, slot::PENDING_STATUS));
+        debug_assert!(!self.pending_lazy, "settled before the operation");
         self.and(A, !0x30 & 0xffff, F);
         self.ops.extend([Op::Or(A, bits), Op::Store(slot::PENDING_STATUS, A)]);
     }
