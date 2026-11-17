@@ -247,15 +247,54 @@ impl Vif {
 
     fn process(&mut self, vu: &mut VuMemory, out: &mut Vec<VifOutput>, from_dma: bool) {
         while !self.stall {
-            let Some(word) = self.held.pop_front() else { break };
             match self.pending {
                 None => {
+                    let Some(word) = self.held.pop_front() else { break };
                     self.start(word, vu, out);
                     if self.stat & stat::ER1 != 0 && from_dma {
                         self.stall = true;
                     }
                 }
+                // Commands that only collect their data take what has
+                // arrived in one go.
+                Some((
+                    command @ (Pending::Unpack(_)
+                    | Pending::StMask
+                    | Pending::StRow
+                    | Pending::StCol),
+                    remaining,
+                )) => {
+                    let taken = remaining.min(self.held.len());
+                    if taken == 0 {
+                        break;
+                    }
+                    self.data.extend(self.held.drain(..taken));
+                    self.pending = Some((command, remaining - taken));
+                    if taken == remaining {
+                        self.finish(command, vu);
+                    }
+                }
+                // DIRECT: whole quadwords go to the GIF as they complete.
+                Some((Pending::Direct, remaining)) => {
+                    let taken = remaining.min(self.held.len());
+                    if taken == 0 {
+                        break;
+                    }
+                    self.data.extend(self.held.drain(..taken));
+                    self.pending = Some((Pending::Direct, remaining - taken));
+                    let whole = self.data.len() / 4 * 4;
+                    for qword in self.data[..whole].chunks_exact(4) {
+                        let words = [qword[0], qword[1], qword[2], qword[3]];
+                        let q = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
+                        out.push(VifOutput::Gif(q));
+                    }
+                    self.data.drain(..whole);
+                    if taken == remaining {
+                        self.finish(Pending::Direct, vu);
+                    }
+                }
                 Some((command, remaining)) => {
+                    let Some(word) = self.held.pop_front() else { break };
                     self.data.push(word);
                     self.pending = Some((command, remaining - 1));
                     self.stream(command, vu, out);
@@ -391,7 +430,7 @@ impl Vif {
             masked: command & 0x10 != 0,
             unsigned: code & (1 << 14) != 0,
             num,
-            addr: addr as usize % vu.data_qwords(),
+            addr: vu.wrap_qword(addr as usize),
         };
         self.num = num;
         let (cl, wl) = self.cycle_lengths();
@@ -443,25 +482,28 @@ impl Vif {
 
     /// Writes `unpack.num` vectors from the collected data.
     fn unpack(&mut self, unpack: Unpack, vu: &mut VuMemory) {
-        let bytes: Vec<u8> = self.data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let data = std::mem::take(&mut self.data);
+        let size = if unpack.vl == 3 { 2 } else { 4 >> unpack.vl };
         // Element `index` of the vector at byte `at`; reads past the end
-        // (V3's fourth element) see zero.
+        // (V3's fourth element) see zero. Elements never straddle words.
         let element = |at: usize, index: usize| -> u32 {
-            let size = if unpack.vl == 3 { 2 } else { 4 >> unpack.vl };
             let start = at + index * size;
-            let mut raw = [0u8; 4];
-            for (k, byte) in raw.iter_mut().take(size).enumerate() {
-                *byte = bytes.get(start + k).copied().unwrap_or(0);
-            }
-            let value = u32::from_le_bytes(raw);
+            let word = data.get(start / 4).copied().unwrap_or(0);
             match (size, unpack.unsigned) {
-                (2, false) => value as u16 as i16 as u32,
-                (1, false) => value as u8 as i8 as u32,
-                _ => value,
+                (4, _) => word,
+                (2, unsigned) => {
+                    let half = (word >> (8 * (start & 2))) as u16;
+                    if unsigned { u32::from(half) } else { half as i16 as u32 }
+                }
+                (_, unsigned) => {
+                    let byte = (word >> (8 * (start & 3))) as u8;
+                    if unsigned { u32::from(byte) } else { byte as i8 as u32 }
+                }
             }
         };
         let (cl, wl) = self.cycle_lengths();
         let fill = cl < wl;
+        let mode = if unpack.vl == 3 { 0 } else { self.mode };
         let (mut at, mut cycle, mut addr) = (0usize, 0u32, unpack.addr);
         for _ in 0..unpack.num {
             let values: [u32; 4] = match (unpack.vn, unpack.vl) {
@@ -476,33 +518,39 @@ impl Vif {
                 }
                 _ => std::array::from_fn(|k| element(at, k)),
             };
-            let mode = if unpack.vl == 3 { 0 } else { self.mode };
             let row = cycle.min(3);
-            let mut dest = vu.read_qword(addr);
-            for (k, slot) in dest.iter_mut().enumerate() {
-                let m = if unpack.masked { (self.mask >> (row * 8 + k as u32 * 2)) & 3 } else { 0 };
-                match m {
-                    0 => {
-                        *slot = match mode {
-                            1 => values[k].wrapping_add(self.row[k]),
-                            2 => {
-                                self.row[k] = self.row[k].wrapping_add(values[k]);
-                                self.row[k]
-                            }
-                            3 => {
-                                self.row[k] = values[k];
-                                values[k]
-                            }
-                            _ => values[k],
-                        };
+            let dest = if !unpack.masked && mode == 0 {
+                // The common case: the vector as it is.
+                values
+            } else {
+                let mut dest = vu.read_qword(addr);
+                for (k, slot) in dest.iter_mut().enumerate() {
+                    let m =
+                        if unpack.masked { (self.mask >> (row * 8 + k as u32 * 2)) & 3 } else { 0 };
+                    match m {
+                        0 => {
+                            *slot = match mode {
+                                1 => values[k].wrapping_add(self.row[k]),
+                                2 => {
+                                    self.row[k] = self.row[k].wrapping_add(values[k]);
+                                    self.row[k]
+                                }
+                                3 => {
+                                    self.row[k] = values[k];
+                                    values[k]
+                                }
+                                _ => values[k],
+                            };
+                        }
+                        1 => *slot = self.row[k],
+                        2 => *slot = self.col[row as usize],
+                        _ => {}
                     }
-                    1 => *slot = self.row[k],
-                    2 => *slot = self.col[row as usize],
-                    _ => {}
                 }
-            }
+                dest
+            };
             vu.write_qword(addr, dest);
-            addr = (addr + 1) % vu.data_qwords();
+            addr = vu.wrap_qword(addr + 1);
             cycle += 1;
             if fill {
                 if cycle <= cl {
@@ -513,11 +561,13 @@ impl Vif {
             } else {
                 at += unpack.vector_bytes();
                 if cycle >= wl {
-                    addr = (addr + (cl - wl) as usize) % vu.data_qwords();
+                    addr = vu.wrap_qword(addr + (cl - wl) as usize);
                     cycle = 0;
                 }
             }
         }
+        // (The caller clears it; the allocation is kept.)
+        self.data = data;
     }
 
     /// Reads a register at `offset` from the VIF's base.
@@ -608,6 +658,144 @@ impl Vif {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The unpacking as first written, byte by byte: the reference for
+    /// [`Vif::unpack`].
+    fn reference_unpack(vif: &mut Vif, unpack: Unpack, vu: &mut VuMemory) {
+        let bytes: Vec<u8> = vif.data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Element `index` of the vector at byte `at`; reads past the end
+        // (V3's fourth element) see zero.
+        let element = |at: usize, index: usize| -> u32 {
+            let size = if unpack.vl == 3 { 2 } else { 4 >> unpack.vl };
+            let start = at + index * size;
+            let mut raw = [0u8; 4];
+            for (k, byte) in raw.iter_mut().take(size).enumerate() {
+                *byte = bytes.get(start + k).copied().unwrap_or(0);
+            }
+            let value = u32::from_le_bytes(raw);
+            match (size, unpack.unsigned) {
+                (2, false) => value as u16 as i16 as u32,
+                (1, false) => value as u8 as i8 as u32,
+                _ => value,
+            }
+        };
+        let (cl, wl) = vif.cycle_lengths();
+        let fill = cl < wl;
+        let (mut at, mut cycle, mut addr) = (0usize, 0u32, unpack.addr);
+        for _ in 0..unpack.num {
+            let values: [u32; 4] = match (unpack.vn, unpack.vl) {
+                (3, 3) => {
+                    let c = element(at, 0) & 0xffff;
+                    [(c & 0x1f) << 3, (c & 0x3e0) >> 2, (c & 0x7c00) >> 7, (c & 0x8000) >> 8]
+                }
+                (0, _) => [element(at, 0); 4],
+                (1, _) => {
+                    let (x, y) = (element(at, 0), element(at, 1));
+                    [x, y, x, y]
+                }
+                _ => std::array::from_fn(|k| element(at, k)),
+            };
+            let mode = if unpack.vl == 3 { 0 } else { vif.mode };
+            let row = cycle.min(3);
+            let mut dest = vu.read_qword(addr);
+            for (k, slot) in dest.iter_mut().enumerate() {
+                let m = if unpack.masked { (vif.mask >> (row * 8 + k as u32 * 2)) & 3 } else { 0 };
+                match m {
+                    0 => {
+                        *slot = match mode {
+                            1 => values[k].wrapping_add(vif.row[k]),
+                            2 => {
+                                vif.row[k] = vif.row[k].wrapping_add(values[k]);
+                                vif.row[k]
+                            }
+                            3 => {
+                                vif.row[k] = values[k];
+                                values[k]
+                            }
+                            _ => values[k],
+                        };
+                    }
+                    1 => *slot = vif.row[k],
+                    2 => *slot = vif.col[row as usize],
+                    _ => {}
+                }
+            }
+            vu.write_qword(addr, dest);
+            addr = (addr + 1) % vu.data_qwords();
+            cycle += 1;
+            if fill {
+                if cycle <= cl {
+                    at += unpack.vector_bytes();
+                } else if cycle == wl {
+                    cycle = 0;
+                }
+            } else {
+                at += unpack.vector_bytes();
+                if cycle >= wl {
+                    addr = (addr + (cl - wl) as usize) % vu.data_qwords();
+                    cycle = 0;
+                }
+            }
+        }
+    }
+
+    /// Random unpacks of every format, with masks, modes and cycle
+    /// settings, match the reference.
+    #[test]
+    fn unpacks_match_the_reference() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        for _ in 0..2000 {
+            let (mut vif, mut vu) = (Vif::new(1), VuMemory::vu1());
+            for q in 0..vu.data_qwords() {
+                vu.write_qword(q, [next(), next(), next(), next()]);
+            }
+            vif.cycle = next() & 0xffff;
+            vif.mode = next() & 3;
+            vif.mask = next();
+            vif.row = [next(), next(), next(), next()];
+            vif.col = [next(), next(), next(), next()];
+            let (vn, vl) = (next() & 3, next() & 3);
+            let unpack = Unpack {
+                vn,
+                vl: if vl == 3 && vn != 3 { 2 } else { vl },
+                masked: next() & 1 != 0,
+                unsigned: next() & 1 != 0,
+                num: 1 + next() % 256,
+                addr: next() as usize % vu.data_qwords(),
+            };
+            vif.data = (0..next() % 300).map(|_| next()).collect();
+            let (mut reference, mut reference_vu) = (vif.clone(), vu.clone());
+            vif.unpack(unpack, &mut vu);
+            reference_unpack(&mut reference, unpack, &mut reference_vu);
+            assert!(vu.data == reference_vu.data, "{unpack:?}");
+            assert_eq!(vif.row, reference.row, "{unpack:?}");
+        }
+    }
+
+    /// An unpack's data arriving in pieces of any size lands the same.
+    #[test]
+    fn unpack_data_may_arrive_in_pieces() {
+        let words: Vec<u32> = (0..64u32).map(|n| n.wrapping_mul(0x0101_0101)).collect();
+        let mut whole = vif1();
+        let (vif, vu, out) = (&mut whole.0, &mut whole.1, &mut whole.2);
+        vif.write(&[code(cmd::STCYCL, 0, 0x0101), code(0x6c, 16, 0)], vu, out, true);
+        vif.write(&words, vu, out, true);
+        for piece in [1, 3, 7] {
+            let (mut vif, mut vu, mut out) = vif1();
+            vif.write(&[code(cmd::STCYCL, 0, 0x0101), code(0x6c, 16, 0)], &mut vu, &mut out, true);
+            for chunk in words.chunks(piece) {
+                vif.write(chunk, &mut vu, &mut out, true);
+            }
+            assert!(vu.data == whole.1.data, "pieces of {piece}");
+            assert_eq!(vif.read(reg::STAT) & 3, 0);
+        }
+    }
 
     fn code(command: u8, num: u32, immediate: u32) -> u32 {
         (u32::from(command) << 24) | (num << 16) | immediate
@@ -726,6 +914,23 @@ mod tests {
         out.clear();
         vif0.write(&[code(cmd::DIRECT, 0, 1), 1], &mut vu0, &mut out, true);
         assert!(out.is_empty() && vif0.stalled(), "VIF0 has no DIRECT: ER1 stall");
+
+        // Three quadwords arriving in uneven pieces, then the next command.
+        let words: Vec<u32> = (1..=12).collect();
+        let expected: Vec<VifOutput> = words
+            .chunks(4)
+            .map(|q| VifOutput::Gif(q.iter().rev().fold(0, |a, &w| (a << 32) | u128::from(w))))
+            .collect();
+        for piece in [1, 3, 5, 12] {
+            let (mut vif, mut vu, mut out) = vif1();
+            vif.write(&[code(cmd::DIRECT, 0, 3)], &mut vu, &mut out, true);
+            for chunk in words.chunks(piece) {
+                vif.write(chunk, &mut vu, &mut out, true);
+            }
+            vif.write(&[code(cmd::MARK, 0, 7)], &mut vu, &mut out, true);
+            assert_eq!(out, expected, "pieces of {piece}");
+            assert_eq!(vif.read(reg::MARK), 7, "the next command ran");
+        }
     }
 
     #[test]
