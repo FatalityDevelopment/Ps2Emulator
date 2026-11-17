@@ -244,8 +244,14 @@ const SETS_PER_SUBMIT: u32 = 64;
 const BUFFERS_PER_SET: u32 = 8;
 
 impl Vulkan {
-    /// Loads Vulkan and opens the most capable device with a compute
-    /// queue, 64-bit integers in shaders and robust buffer access.
+    /// Loads Vulkan and opens a device with a compute queue, 64-bit
+    /// integers in shaders and robust buffer access: the one whose name
+    /// contains `PS2_GPU_DEVICE` if that is set, else an integrated GPU
+    /// before a discrete one. The renderer waits for the GPU often (games
+    /// read back what it drew, a few bytes at a time), and an integrated
+    /// GPU, sharing the CPU's memory, answers sooner: SOCOM II gameplay
+    /// ran 221 s per 10 G cycles on an Intel UHD 630 and 298 s on the same
+    /// laptop's GTX 1050 Ti.
     pub(crate) fn new() -> Result<Self, Error> {
         // SAFETY: loading the system's Vulkan loader runs its initialisation,
         // which is what it is for.
@@ -274,6 +280,7 @@ impl Vulkan {
             Ok(physicals) => physicals,
             Err(e) => return give_up(instance, failed("vkEnumeratePhysicalDevices")(e)),
         };
+        let wanted = std::env::var("PS2_GPU_DEVICE").ok().filter(|name| !name.is_empty());
         let candidate = |physical: vk::PhysicalDevice| {
             // SAFETY: a device of this instance.
             let (properties, features, families) = unsafe {
@@ -288,10 +295,16 @@ impl Vulkan {
             let usable = properties.api_version >= vk::API_VERSION_1_1
                 && features.shader_int64 == vk::TRUE
                 && features.robust_buffer_access == vk::TRUE;
+            let named = |wanted: &str| {
+                properties.device_name_as_c_str().is_ok_and(|name| {
+                    name.to_string_lossy().to_lowercase().contains(&wanted.to_lowercase())
+                })
+            };
             let rank = match properties.device_type {
-                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                _ if wanted.as_deref().is_some_and(named) => 0,
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                _ => 2,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 2,
+                _ => 3,
             };
             usable.then_some((rank, physical, family as u32, properties))
         };
