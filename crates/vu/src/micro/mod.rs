@@ -320,6 +320,12 @@ impl Vu {
         let mut executed = 0;
         // The block just run to its end: the next one follows it.
         let mut after: Option<usize> = None;
+        // The exit native code last left through unlinked, if the next
+        // block runs natively right after it.
+        let mut link = None;
+        if let Some(code) = native.as_deref_mut() {
+            code.check_links(memory.micro_generation());
+        }
         while self.running && executed < budget && out.is_empty() {
             let pc = self.pc & mask;
             let pipeline = match &native {
@@ -332,12 +338,28 @@ impl Vu {
             };
             if let (Some(index), Some(code)) = (index, native.as_deref_mut()) {
                 let block = blocks.get_mut(index);
-                let fits = budget - executed >= block.pairs.len() as u64;
-                if fits && native::Native::can_enter(self) {
-                    let ran = code.run(&mut block.native, &block.pairs, block.pc, self, memory);
-                    if let Some((exits, exit)) = ran {
+                let left = budget - executed;
+                if left >= block.pairs.len() as u64 && native::Native::can_enter(self) {
+                    let pc = block.pc;
+                    let from = link.take();
+                    let ran = code.run(
+                        &mut block.native,
+                        &block.pairs,
+                        pc,
+                        index,
+                        self,
+                        memory,
+                        left,
+                        from,
+                    );
+                    if let Some(ran) = ran {
+                        executed += ran.pairs;
+                        let (last, exit) = ran.last;
+                        let last_block = blocks.get(last);
+                        let exits = last_block.native.exits().expect("native code ran");
                         let exit = &exits[exit];
-                        executed += exit.pairs as u64;
+                        code.left_through(exit);
+                        link = ran.link;
                         (self.pc, self.delayed_branch) = code.next_pc(exit);
                         self.ending = exit.ending;
                         let (now, pending) = code.take_kicks();
@@ -349,12 +371,14 @@ impl Vu {
                             self.running = false;
                             out.extend(self.kick.take().map(VuOutput::Kick));
                         }
-                        after = (exit.pairs == block.pairs.len()).then_some(index);
+                        after = (exit.pairs == last_block.pairs.len()).then_some(last);
                         continue;
                     }
                 }
             }
-            // The interpreter's handlers work on the unit itself.
+            // The interpreter's handlers work on the unit itself, and a
+            // block run by them is no successor to link to.
+            link = None;
             if let Some(code) = native.as_deref_mut() {
                 code.leave(self);
             }
