@@ -69,11 +69,15 @@ fn run(args: &Args) -> Result<(), String> {
     }
     if args.gpu {
         // Without a usable Vulkan device the software renderer stays.
+        let mut device = String::new();
         let made = system.bus.gs.set_renderer(|cpu| {
-            ps2_gpu::GpuRenderer::new(cpu).map(|r| Box::new(r) as Box<dyn Renderer>)
+            ps2_gpu::GpuRenderer::new(cpu).map(|r| {
+                device = r.device().to_owned();
+                Box::new(r) as Box<dyn Renderer>
+            })
         });
         match made {
-            Ok(()) => println!("GS renderer: GPU"),
+            Ok(()) => println!("GS renderer: GPU ({device})"),
             Err(error) => eprintln!("GPU renderer unavailable ({error}); using the CPU renderer"),
         }
     }

@@ -34,7 +34,9 @@ options:
                      trace <count>, hot <count>, quit
   --window           show the display live; runs until the window is closed (or N steps)
   --renderer cpu|gpu GS renderer: the software rasterizer (default) or Vulkan compute
-                     (falls back to the software one if no Vulkan device is usable)
+                     (falls back to the software one if no Vulkan device is usable);
+                     an integrated GPU is preferred, or set PS2_GPU_DEVICE to part of
+                     a device's name to pick it
   --interpreter      interpret every EE instruction (no native code)";
 
 #[derive(Debug, PartialEq, Eq)]
