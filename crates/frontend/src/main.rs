@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 fn run(args: &Args) -> Result<(), String> {
     if let Command::BenchGs { trace } = &args.command {
         match trace {
-            Some(path) => replay_gs(path, args.steps, args.gpu)?,
+            Some(path) => replay_gs(path, args.steps, args.wants_gpu())?,
             None => bench_gs(args.steps),
         }
         return Ok(());
@@ -76,7 +76,7 @@ fn run(args: &Args) -> Result<(), String> {
         }
     };
     let mut on_gpu = false;
-    if args.gpu {
+    if args.wants_gpu() {
         // Without a usable Vulkan device the software renderer stays.
         let mut device = String::new();
         let made = system.bus.gs.set_renderer(|cpu| {
@@ -88,8 +88,12 @@ fn run(args: &Args) -> Result<(), String> {
         on_gpu = made.is_ok();
         match made {
             Ok(()) => println!("GS renderer: GPU ({device})"),
-            Err(error) => eprintln!("GPU renderer unavailable ({error}); using the CPU renderer"),
+            Err(error) => {
+                println!("GS renderer: CPU (no usable Vulkan device: {error})");
+            }
         }
+    } else if matches!(args.command, Command::Bios { .. } | Command::Elf { .. }) {
+        println!("GS renderer: CPU (--renderer cpu)");
     }
     if !on_gpu && !args.gs_inline {
         let made = system

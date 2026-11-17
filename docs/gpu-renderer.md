@@ -3,9 +3,10 @@
 Two rendering modes for the Graphics Synthesizer, chosen with
 `--renderer cpu|gpu`:
 
-- **CPU** — today's software rasterizer in `crates/gs`. It stays the
-  default and the reference every other mode is checked against.
-- **GPU** — a Vulkan compute renderer (through `ash`) that does the same
+- **CPU** — the software rasterizer in `crates/gs`: the reference every
+  other mode is checked against, the fallback when no Vulkan device is
+  usable, and the default for `bench-gs`.
+- **GPU** — the default for `bios` and `elf`: a Vulkan compute renderer (through `ash`) that does the same
   work on the GPU, in the style of paraLLEl-GS: the GS is *emulated* in
   compute shaders (its own rasterization, texturing and pixel pipeline on
   its own 4 MiB of swizzled memory), not translated into GPU triangles.
@@ -81,8 +82,9 @@ crates/gpu       `GpuRenderer`. The only crate besides `crates/jit` allowed
                  `unsafe`, confined to one module wrapping `ash` behind a
                  safe API (device, buffers, pipelines, submissions, fences).
                  Shaders compiled to SPIR-V at build time.
-crates/frontend  `--renderer cpu|gpu`; GPU falls back to CPU (with a
-                 message) when no Vulkan device fits.
+crates/frontend  `--renderer cpu|gpu` (GPU by default for `bios`/`elf`);
+                 GPU falls back to CPU, printing why, when no Vulkan
+                 device fits.
 ```
 
 **GPU renderer outline**
