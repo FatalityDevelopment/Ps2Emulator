@@ -19,6 +19,7 @@
 //! so its successor is found by address alone (`links`).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::pipeline::{PairTiming, Pipeline, TimingKey};
 use super::{DecodeCache, Decoded};
@@ -52,11 +53,65 @@ pub(super) struct Block {
     pub(super) native: super::native::Code,
 }
 
+/// Hashes block keys (`Blocks::index`). The keys are the unit's own
+/// addresses and pipeline shapes, never input someone could choose to
+/// collide, so the standard library's DoS-resistant SipHash only costs
+/// time: it was ~2% of host time in gameplay. Multiply-rotate mixing, as
+/// rustc's `FxHasher`, which puts its entropy in the high bits the hash
+/// table looks at.
+#[derive(Default, Clone, Copy)]
+pub(super) struct KeyHasher(u64);
+
+impl KeyHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.add(value as u64);
+        self.add((value >> 64) as u64);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+}
+
 /// The compiled blocks of one VU.
 #[derive(Clone, Default)]
 pub(super) struct Blocks {
     list: Vec<Block>,
-    index: HashMap<(u32, TimingKey), usize>,
+    index: HashMap<(u32, TimingKey), usize, BuildHasherDefault<KeyHasher>>,
     /// Counts the times the list was emptied (old indices are void).
     epoch: u64,
 }
