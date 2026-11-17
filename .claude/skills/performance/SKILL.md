@@ -237,6 +237,27 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 | Recompiler stage 2: blocks (`micro::block`) run to a branch's delay slot, compiled per entry address and pipeline shape (`TimingKey`); each pair's timing decisions (`PairTiming`: stall, results retired) made at compile time by running `Pipeline::schedule` on a copy of the entry state and replayed at run time; blocks chained by successor links, validated once per micro memory generation | 38.8 → 31.3 (best of 15; median 43.4 → 36.1) |
 | FMAC results and MAC flags of the four fields computed together without branches (`float::results`) | 33.6 → 31.6 (best of 11; median 38.2 → 36.0) |
 | Recompiler stage 3: blocks as native code (`micro::native`, through `ps2_jit` vectors), registers and values in flight in state slots for a whole `Vu::run`, pipeline shape taken from the compile-time simulation | 35.6 → 15.4 (best of 5; median 41.8 → 17.2) |
+| Native code clamps only operands the block did not compute (`Builder::clean`, per-lane); status bits from MAC flags by one multiply | 8.50 → 7.52 (best of 5; median 9.31 → 7.73) |
+
+Native FMAC cost after that (`bench-vu`, Nov 2026, parts stubbed out
+one at a time from 7.7 ns/pair): MAC flag computation ~1.3 ns, the
+write-back of flags at retirement (`apply_flags`) ~1 ns, status bits
+~0.6, copying flags into the FMAC ring ~0.6. Dropping every flag and
+clamp would reach ~3.5–4.5 ns. Sticky status bits collect every
+result, so flags can't simply be skipped as dead; deferring them needs
+a lazy status representation inside blocks.
+
+Gameplay split (SOCOM II, Nov 2026, main thread, after GS read-back
+batching): VU1 ~41% (its native code ~28%, VIF unpack ~4.5%, the Rust
+around blocks the rest), EE ~26% (native ~13.5%, interpreter and
+recompiler loop ~12%), GS feeding ~5%, GPU waits ~1.3%. The GS thread
+idles half the time. The EE's hottest interpreted code is the
+`INTC_STAT` vblank wait (already skipped per batch: the game has EE
+time to spare), a scratchpad DMA kick routine whose register accesses
+side-exit, and COP2 macro code. Generalising the NOP-loop skip to
+PCSX2's wait loop rule (loads and arithmetic only) made gameplay
+slower (144/136 → 152/141 s): the INTC skip already covers the waits
+that matter, and the extra batches cost more.
 
 What gameplay runs (SOCOM II's first mission, Nov 2026, pairs executed):
 59% of upper operations and ~33% of lower ones are NOPs (latency
