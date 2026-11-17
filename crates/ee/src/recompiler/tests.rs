@@ -120,13 +120,14 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
         0..=34 => {
             let funct = rng.pick(&[
                 0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0a, 0x0b, 0x0f, 0x14, 0x16, 0x17, 0x21, 0x23,
-                0x24, 0x25, 0x26, 0x27, 0x2a, 0x2b, 0x2d, 0x2f, 0x38, 0x3a, 0x3b, 0x3c, 0x3e, 0x3f,
+                0x20, 0x22, 0x24, 0x25, 0x26, 0x27, 0x2a, 0x2b, 0x2d, 0x2f, 0x38, 0x3a, 0x3b, 0x3c,
+                0x3e, 0x3f,
             ]);
             r(src(rng), src(rng), dest(rng), rng.below(32), funct)
         }
         // Immediates.
         35..=54 => {
-            let op = rng.pick(&[0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x19]);
+            let op = rng.pick(&[0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x19]);
             i(op, src(rng), dest(rng), rng.next() as u32)
         }
         // Loads and stores, mostly aligned.
@@ -181,9 +182,14 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
                 _ => {
                     let funct = rng.pick(&[
                         0x00, 0x01, 0x02, 0x05, 0x06, 0x07, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e,
-                        0x1f, 0x28, 0x29, 0x30, 0x32, 0x34, 0x36,
+                        0x1f, 0x24, 0x28, 0x29, 0x30, 0x32, 0x34, 0x36,
                     ]);
-                    cop1(0x10, ft, fs, fd, funct)
+                    // Now and then CVT.S.W instead.
+                    if rng.below(8) == 0 {
+                        cop1(0x14, 0, fs, fd, 0x20)
+                    } else {
+                        cop1(0x10, ft, fs, fd, funct)
+                    }
                 }
             }
         }
@@ -191,7 +197,8 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
         88..=95 => {
             let target = rng.below(u64::from(len));
             let offset = target.wrapping_sub(at + 1);
-            match rng.below(9) {
+            match rng.below(10) {
+                9 => r(31, 0, dest(rng), 0, 0x09),
                 8 => (0x11 << 26) | (0x08 << 21) | (rng.below(4) << 16) | (offset & 0xffff),
                 0 => (0x02 << 26) | (((CODE & 0x0fff_ffff) >> 2) + target),
                 1 => (0x03 << 26) | (((CODE & 0x0fff_ffff) >> 2) + target),
@@ -286,8 +293,10 @@ fn float_arithmetic_matches_the_interpreter_on_edge_values() {
         return;
     }
     // Zeros, denormals, all-ones exponents (read as ±max), values whose
-    // sums and products overflow or underflow, and ones a sum rounds.
-    let values: [u32; 14] = [
+    // sums and products overflow or underflow, ones a sum rounds, and,
+    // for the conversions, floats around ±2^31 and 2^23 and integers that
+    // round or have the largest magnitudes.
+    let values: [u32; 24] = [
         0,
         0x8000_0000,
         1,
@@ -302,14 +311,29 @@ fn float_arithmetic_matches_the_interpreter_on_edge_values() {
         0x4b00_0001,
         0x3380_0000,
         0x1f00_0000,
+        0x4f00_0000,
+        0xcf00_0000,
+        0x4eff_ffff,
+        0xceff_ffff,
+        0x4b7f_ffff,
+        0xbf00_0000,
+        0x7fff_ffff,
+        0x0100_0001,
+        0xffff_ffff,
+        0xfeff_ffff,
     ];
     let mut rng = Rng(11);
-    for funct in [0x00, 0x01, 0x02, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x1f] {
+    for funct in [0x00, 0x01, 0x02, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x1f, 0x24, 0x120] {
         for (n, &s) in values.iter().enumerate() {
             for &t in &values {
                 // The instruction, then ones that leave its result alone.
-                let program =
-                    [(0x11 << 26) | r(0x10, 2, 1, 3, funct), i(0x09, 0, 9, 1), i(0x09, 0, 9, 2)];
+                // 0x120: CVT.S.W (format W, function 0x20).
+                let format = if funct == 0x120 { 0x14 } else { 0x10 };
+                let program = [
+                    (0x11 << 26) | r(format, 2, 1, 3, funct & 0x3f),
+                    i(0x09, 0, 9, 1),
+                    i(0x09, 0, 9, 2),
+                ];
                 let (mut ee, bus) = machine(&program, &mut rng);
                 // COP1 usable, and the event time that write makes due settled.
                 ee.cop0.write(reg::STATUS, STATUS_KERNEL);
@@ -458,6 +482,45 @@ fn linked_blocks_run_without_returning() {
         "100 trips round the loop took {} calls into native code",
         recompiler.entries
     );
+}
+
+#[test]
+fn register_jumps_run_on_in_native_code() {
+    let mut recompiler = Recompiler::new();
+    if !recompiler.is_enabled() {
+        return;
+    }
+    // A loop calling a function: the returns (`jr ra`) find the block
+    // after the call in the dispatch table.
+    let call = (0x03 << 26) | (((CODE & 0x0fff_ffff) >> 2) + 6);
+    let program = [
+        i(0x09, 0, 2, 100),    // addiu v0, zero, 100
+        call,                  // jal   function          <- loop
+        0,                     // nop
+        i(0x05, 2, 0, 0xfffd), // bnez  v0, loop
+        0,                     // nop
+        r(2, 3, 0, 0, 0x1a),   // div   v0, v1 (interpreted: the chain ends)
+        i(0x09, 2, 2, 0xffff), // addiu v0, v0, -1        <- function
+        r(31, 0, 0, 0, 0x08),  // jr    ra
+        i(0x09, 3, 3, 1),      // addiu v1, v1, 1
+    ];
+    let mut rng = Rng(5);
+    let (mut ee, mut bus) = machine(&program, &mut rng);
+    ee.set_gpr(3, 0);
+    let mut reference = (ee.clone(), bus.clone());
+    while ee.pc() != CODE + 20 {
+        let stop = ee.cycles() + 1000;
+        ee.step_compiled(&mut bus, &mut recompiler, stop).unwrap();
+    }
+    assert_eq!((ee.gpr(2) as u64, ee.gpr(3) as u64), (0, 100));
+    assert!(
+        recompiler.entries < 10,
+        "100 calls took {} calls into native code",
+        recompiler.entries
+    );
+    let cycles = ee.cycles();
+    reference.0.run(&mut reference.1, cycles).unwrap();
+    assert_same(&reference, &(ee, bus), "calls and returns");
 }
 
 #[test]
