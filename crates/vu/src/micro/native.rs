@@ -482,7 +482,19 @@ struct Builder {
     /// them off together is the same): only VI writes and branches read
     /// it.
     backup_due: u64,
+    /// Per VF register and the accumulator ([`CLEAN_ACC`]), the lanes
+    /// (lane 0 = x) known to hold a value the VU reads as it is: no
+    /// exponent of 0 with a mantissa, no exponent of 255 but in the largest
+    /// magnitude ([`Builder::clamp`] leaves them alone). Nothing is known
+    /// on entry; results the block computes are, so operands it computed
+    /// itself need no clamp.
+    clean: [u8; 33],
 }
+
+/// The accumulator's entry in [`Builder::clean`].
+const CLEAN_ACC: usize = 32;
+/// All four lanes.
+const ALL_LANES: u8 = 0xf;
 
 /// Lowers block `index` (of `Blocks`), entered with `pipeline`, to native
 /// code and its exits.
@@ -513,6 +525,7 @@ fn lower(
         len: 0,
         cycles_due: 0,
         backup_due: 0,
+        clean: [0; 33],
     };
     b.len = pipeline.fmac_len();
     let mut simulation = pipeline.clone();
@@ -687,11 +700,15 @@ impl Builder {
     }
 
     /// Writes the fields of `vector` that `mask` selects to the vector at
-    /// `at` (VF0 is never written: it is constant).
-    fn store_masked(&mut self, at: usize, vector: Vector, mask: u8) {
+    /// `at` (VF0 is never written: it is constant). `clean` are the lanes
+    /// of `vector` known to be clean ([`Builder::clean`]).
+    fn store_masked(&mut self, at: usize, vector: Vector, mask: u8, clean: u8) {
         if mask == 0 || at == slot::VF {
             return;
         }
+        let index = if at == slot::ACC { CLEAN_ACC } else { (at - slot::VF) / 2 };
+        let written = lanes(mask);
+        self.clean[index] = (self.clean[index] & !written) | (clean & written);
         if mask == 0xf {
             self.ops.push(Op::StoreVector(at, vector));
         } else {
@@ -700,6 +717,14 @@ impl Builder {
                 Op::Blend(V0, vector, lanes(mask)),
                 Op::StoreVector(at, V0),
             ]);
+        }
+    }
+
+    /// [`Builder::clamp`]s `x`, loaded from a register with clean lanes
+    /// `clean`, unless all its lanes are clean already.
+    fn clamp_unless_clean(&mut self, x: Vector, clean: u8) {
+        if clean != ALL_LANES {
+            self.clamp(x);
         }
     }
 
@@ -775,17 +800,20 @@ impl Builder {
 
     /// `D` = the status bits Z/S/U/O of MAC flags `A` (any of each group).
     fn status_of_mac(&mut self) {
-        self.ops.push(Op::Const(D, 0));
-        for group in 0..4u8 {
-            self.ops.extend([Op::Move(B, A), Op::ShiftRight(B, 4 * group)]);
-            self.and(B, 0xf, C);
-            self.ops.extend([
-                Op::Const(C, 0),
-                Op::SetLessUnsigned(C, B),
-                Op::ShiftLeft(C, group),
-                Op::Or(D, C),
-            ]);
-        }
+        // Each group's bits are folded into its lowest; multiplying the
+        // four by 0x1248 moves group g's to bit 12 + g, without carries
+        // (the partial products land on 16 different bits).
+        self.ops.extend([
+            Op::Move(D, A),
+            Op::ShiftRight(D, 1),
+            Op::Or(D, A),
+            Op::Move(B, D),
+            Op::ShiftRight(B, 2),
+            Op::Or(D, B),
+        ]);
+        self.and(D, 0x1111, C);
+        self.ops.extend([Op::Const(C, 0x1248), Op::Mul(D, C), Op::ShiftRight(D, 12)]);
+        self.and(D, 0xf, C);
     }
 
     /// One instruction pair.
@@ -976,11 +1004,13 @@ impl Builder {
 enum Upper {
     Nothing,
     /// `RESULT` goes to the VF register or accumulator (`None`) through the
-    /// mask, and maybe flags (in `UPPER_MAC`/`UPPER_STATUS`).
+    /// mask, and maybe flags (in `UPPER_MAC`/`UPPER_STATUS`). `clean`: its
+    /// lanes known to be clean ([`Builder::clean`]).
     Vector {
         to: Option<usize>,
         mask: u8,
         flags: bool,
+        clean: u8,
     },
     /// `UPPER_CLIP` becomes the pending clip flags.
     Clip,
@@ -1094,6 +1124,12 @@ impl Builder {
             }
         }
         let to = (!to_acc).then_some(((op >> 6) & 0x1f) as usize);
+        let fs_clean = self.clean[fs];
+        let second_clean = match second {
+            Second::Vector => self.clean[ft],
+            Second::Broadcast if self.clean[ft] & (1 << (op & 3)) != 0 => ALL_LANES,
+            _ => 0,
+        };
         if matches!(arith, Arith::Max | Arith::Min) {
             // Sign-magnitude order: x ^ ((x >> 31 arithmetic) >> 1).
             for (key, x) in [(ACC, FS), (WORK, SECOND)] {
@@ -1113,10 +1149,11 @@ impl Builder {
                 Op::Lanes(Lanes::AndNot, ACC, loses),
                 Op::Lanes(Lanes::Or, RESULT, ACC),
             ]);
-            return Upper::Vector { to, mask, flags: false };
+            // Each lane is one of the operands'.
+            return Upper::Vector { to, mask, flags: false, clean: fs_clean & second_clean };
         }
-        self.clamp(FS);
-        self.clamp(SECOND);
+        self.clamp_unless_clean(FS, fs_clean);
+        self.clamp_unless_clean(SECOND, second_clean);
         let operation = match arith {
             Arith::Add => Lanes::FloatAdd,
             Arith::Sub => Lanes::FloatSub,
@@ -1125,12 +1162,13 @@ impl Builder {
         self.ops.extend([Op::MoveVector(RESULT, FS), Op::Lanes(operation, RESULT, SECOND)]);
         if matches!(arith, Arith::MulAdd | Arith::MulSub) {
             self.ops.push(Op::LoadVector(ACC, slot::ACC));
-            self.clamp(ACC);
+            self.clamp_unless_clean(ACC, self.clean[CLEAN_ACC]);
             let combine = if arith == Arith::MulAdd { Lanes::FloatAdd } else { Lanes::FloatSub };
             self.ops.extend([Op::Lanes(combine, ACC, RESULT), Op::MoveVector(RESULT, ACC)]);
         }
         self.upper_flags(u16::from(mask) * 0x1111);
-        Upper::Vector { to, mask, flags: true }
+        // Rounding leaves every lane clean.
+        Upper::Vector { to, mask, flags: true, clean: ALL_LANES }
     }
 
     /// Rounds `RESULT` and keeps its flags (masked by `mask`) for the
@@ -1149,17 +1187,18 @@ impl Builder {
         self.load_vf(SECOND, ft);
         // fs.yzx × ft.zxy (w is not written and its flags are masked).
         self.ops.extend([Op::Shuffle(FS, FS, 0x09), Op::Shuffle(SECOND, SECOND, 0x12)]);
-        self.clamp(FS);
-        self.clamp(SECOND);
+        // (Shuffled, so clean only if all four lanes were.)
+        self.clamp_unless_clean(FS, self.clean[fs]);
+        self.clamp_unless_clean(SECOND, self.clean[ft]);
         self.ops.extend([Op::MoveVector(RESULT, FS), Op::Lanes(Lanes::FloatMul, RESULT, SECOND)]);
         if !to_acc {
             self.ops.push(Op::LoadVector(ACC, slot::ACC));
-            self.clamp(ACC);
+            self.clamp_unless_clean(ACC, self.clean[CLEAN_ACC]);
             self.ops.extend([Op::Lanes(Lanes::FloatSub, ACC, RESULT), Op::MoveVector(RESULT, ACC)]);
         }
         self.upper_flags(0xeeee);
         let to = (!to_acc).then_some(((op >> 6) & 0x1f) as usize);
-        Upper::Vector { to, mask: 0b1110, flags: true }
+        Upper::Vector { to, mask: 0b1110, flags: true, clean: ALL_LANES }
     }
 
     /// `FTOIn` (`to_fixed`) and `ITOFn` with `fraction` bits.
@@ -1177,7 +1216,7 @@ impl Builder {
             // Exact in f32 (or past i32's range either way); out of range
             // the conversion gives i32::MIN, and positive values from 2^31
             // up must give i32::MAX instead: their bits pass 0x4eff_ffff.
-            self.clamp(RESULT);
+            self.clamp_unless_clean(RESULT, self.clean[fs]);
             scale(self, fraction as i32);
             self.splat(WORK, 0x4eff_ffff);
             self.ops.extend([
@@ -1191,7 +1230,10 @@ impl Builder {
             self.ops.push(Op::Lanes(Lanes::IntToFloat, RESULT, RESULT));
             scale(self, -(fraction as i32));
         }
-        Upper::Vector { to: Some(ft), mask: field_mask(op), flags: false }
+        // Integers are no floats; a converted integer is a normal number
+        // or +0 (scaled by at most 2^-15).
+        let clean = if to_fixed { 0 } else { ALL_LANES };
+        Upper::Vector { to: Some(ft), mask: field_mask(op), flags: false, clean }
     }
 
     fn abs(&mut self, op: u32) -> Upper {
@@ -1199,7 +1241,8 @@ impl Builder {
         let ft = ((op >> 16) & 0x1f) as usize;
         self.load_vf(FS, fs);
         self.ops.extend([Op::MoveVector(RESULT, SIGN), Op::Lanes(Lanes::AndNot, RESULT, FS)]);
-        Upper::Vector { to: Some(ft), mask: field_mask(op), flags: false }
+        // The exponent and mantissa stay.
+        Upper::Vector { to: Some(ft), mask: field_mask(op), flags: false, clean: self.clean[fs] }
     }
 
     /// `CLIP`: fs.xyz against ±|ft.w| as sign-magnitude integers.
@@ -1246,9 +1289,9 @@ impl Builder {
     fn commit(&mut self, upper: Upper) {
         match upper {
             Upper::Nothing => {}
-            Upper::Vector { to, mask, flags } => {
+            Upper::Vector { to, mask, flags, clean } => {
                 let at = to.map_or(slot::ACC, |register| slot::VF + 2 * register);
-                self.store_masked(at, RESULT, mask);
+                self.store_masked(at, RESULT, mask, clean);
                 if flags {
                     self.copy(slot::UPPER_MAC, slot::PENDING_MAC);
                     self.copy(slot::UPPER_STATUS, slot::PENDING_STATUS);
@@ -1386,7 +1429,7 @@ impl Builder {
             0x00 => {
                 self.quadword(A, s, imm11);
                 self.load_quadword(LOWER, A);
-                self.store_masked(slot::VF + 2 * t, LOWER, mask);
+                self.store_masked(slot::VF + 2 * t, LOWER, mask, 0);
             }
             0x01 => {
                 self.quadword(A, t, imm11);
@@ -1572,12 +1615,15 @@ impl Builder {
         match function {
             0x30 => {
                 self.load_vf(LOWER, s);
-                self.store_masked(slot::VF + 2 * t, LOWER, mask);
+                self.store_masked(slot::VF + 2 * t, LOWER, mask, self.clean[s]);
             }
             0x31 => {
                 self.load_vf(LOWER, s);
                 self.ops.push(Op::Shuffle(LOWER, LOWER, 0x39));
-                self.store_masked(slot::VF + 2 * t, LOWER, mask);
+                // Lane k takes lane k + 1 (w takes x).
+                let clean = self.clean[s];
+                let rotated = ((clean >> 1) | (clean << 3)) & ALL_LANES;
+                self.store_masked(slot::VF + 2 * t, LOWER, mask, rotated);
             }
             0x34 | 0x36 => {
                 // LQI: load, then increment; LQD: decrement, then load.
@@ -1589,7 +1635,7 @@ impl Builder {
                 }
                 self.quadword(A, is, 0);
                 self.load_quadword(LOWER, A);
-                self.store_masked(slot::VF + 2 * t, LOWER, mask);
+                self.store_masked(slot::VF + 2 * t, LOWER, mask, 0);
                 if function == 0x34 {
                     self.load_vi(A, is);
                     self.ops.extend([Op::Const(B, 1), Op::Add(A, B)]);
@@ -1624,7 +1670,7 @@ impl Builder {
                 self.load_vi(A, s);
                 self.ops.extend([Op::ShiftLeft(A, 48), Op::ShiftRightArithmetic(A, 48)]);
                 self.ops.push(Op::Splat(LOWER, A));
-                self.store_masked(slot::VF + 2 * t, LOWER, mask);
+                self.store_masked(slot::VF + 2 * t, LOWER, mask, 0);
             }
             0x3e => {
                 self.quadword(A, s, 0);
@@ -1641,7 +1687,7 @@ impl Builder {
             }
             0x64 => {
                 self.ops.extend([Op::Load(A, slot::P), Op::Splat(LOWER, A)]);
-                self.store_masked(slot::VF + 2 * t, LOWER, mask);
+                self.store_masked(slot::VF + 2 * t, LOWER, mask, 0);
             }
             0x68 | 0x69 => {
                 let from = if function == 0x68 { slot::TOP } else { slot::ITOP };
