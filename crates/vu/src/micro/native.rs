@@ -402,6 +402,13 @@ struct Builder {
     ring: [Entry; 4],
     head: usize,
     len: usize,
+    /// Cycles pairs took that are not in the cycle slot yet: only exits
+    /// read it.
+    cycles_due: u64,
+    /// Cycles not yet taken off the VI backup's (saturating, so taking
+    /// them off together is the same): only VI writes and branches read
+    /// it.
+    backup_due: u64,
 }
 
 /// Lowers a block entered with `pipeline` to native code and its exits.
@@ -416,7 +423,15 @@ fn lower(
         // a branch pending, which blocks do not.)
         return None;
     }
-    let mut b = Builder { ops: Vec::new(), labels: 0, ring: [Entry::Before; 4], head: 0, len: 0 };
+    let mut b = Builder {
+        ops: Vec::new(),
+        labels: 0,
+        ring: [Entry::Before; 4],
+        head: 0,
+        len: 0,
+        cycles_due: 0,
+        backup_due: 0,
+    };
     b.len = pipeline.fmac_len();
     let mut simulation = pipeline.clone();
     let mut exits = Vec::new();
@@ -451,6 +466,8 @@ fn lower(
             // Leave: the kick goes out now, or the program ends, or the
             // block does.
             let next_pc = if delay_slot { None } else { Some(at + 8) };
+            b.settle_cycles();
+            b.settle_backup();
             b.normalize_ring();
             exits.push(Exit {
                 pairs: n + 1,
@@ -468,6 +485,20 @@ fn lower(
         }
     }
     Some((b.ops, exits))
+}
+
+/// Whether lower operation `op` reads or writes the VI backup: the
+/// conditional branches and the operations writing VI late
+/// ([`Builder::set_vi_late`]).
+fn uses_backup(op: u32) -> bool {
+    match op >> 25 {
+        0x08 | 0x09 | 0x28 | 0x29 | 0x2c..=0x2f => true,
+        // IADD, ISUB, IADDI, IAND, IOR.
+        0x40 if op & 0x3c != 0x3c => true,
+        // LQI, SQI, LQD, SQD, MTIR.
+        0x40 => matches!(((op >> 4) & 0x7c) | (op & 3), 0x34..=0x37 | 0x3c),
+        _ => false,
+    }
 }
 
 /// The special function of a lower operation, if it is one.
@@ -619,6 +650,9 @@ impl Builder {
     /// One instruction pair.
     fn pair(&mut self, decoded: &Decoded, timing: &PairTiming, pc: u32) {
         self.replay(timing);
+        if decoded.runs_lower && uses_backup(decoded.lower_word) {
+            self.settle_backup();
+        }
         let upper = self.upper(decoded.upper_word);
         if decoded.runs_lower {
             self.lower(decoded, pc);
@@ -633,14 +667,31 @@ impl Builder {
     /// Carries out the pair's timing decisions ([`Pipeline::replay`]).
     fn replay(&mut self, timing: &PairTiming) {
         let elapsed = u64::from(timing.elapsed);
-        self.ops.extend([Op::Load(A, slot::CYCLE), Op::Const(B, elapsed), Op::Add(A, B)]);
-        self.ops.push(Op::Store(slot::CYCLE, A));
-        // The VI backup's cycles, saturating at zero.
+        self.cycles_due += elapsed;
+        self.backup_due += elapsed.min(255);
+        self.retire(timing);
+    }
+
+    /// Adds the cycles due to the cycle slot.
+    fn settle_cycles(&mut self) {
+        if self.cycles_due != 0 {
+            let due = std::mem::take(&mut self.cycles_due);
+            self.ops.extend([Op::Load(A, slot::CYCLE), Op::Const(B, due), Op::Add(A, B)]);
+            self.ops.push(Op::Store(slot::CYCLE, A));
+        }
+    }
+
+    /// Takes the cycles due off the VI backup's, saturating at zero.
+    fn settle_backup(&mut self) {
+        if self.backup_due == 0 {
+            return;
+        }
+        let due = std::mem::take(&mut self.backup_due);
         let zero = self.label();
         let done = self.label();
         self.ops.extend([
             Op::Load(A, slot::BACKUP_CYCLES),
-            Op::Const(B, elapsed.min(255)),
+            Op::Const(B, due),
             Op::Move(C, A),
             Op::SetLessUnsigned(C, B),
             Op::JumpIfNotZero(C, zero),
@@ -652,6 +703,10 @@ impl Builder {
             Op::Store(slot::BACKUP_CYCLES, A),
             Op::Label(done),
         ]);
+    }
+
+    /// Writes back the results due ([`Pipeline::replay`]).
+    fn retire(&mut self, timing: &PairTiming) {
         for _ in 0..timing.fmac_retired {
             self.apply_flags(self.head);
             self.head = (self.head + 1) % 4;
@@ -1084,6 +1139,7 @@ impl Builder {
         if register == 0 {
             return;
         }
+        debug_assert_eq!(self.backup_due, 0, "settled when the pair began");
         // Back-to-back writes of one register keep the first old value.
         let replace = self.label();
         let done = self.label();
@@ -1112,6 +1168,7 @@ impl Builder {
     /// `temp` = VI `register` as a conditional branch sees it. Uses `E`.
     fn branch_vi(&mut self, temp: Temp, register: usize) {
         let register = register & 0xf;
+        debug_assert_eq!(self.backup_due, 0, "settled when the pair began");
         let current = self.label();
         let done = self.label();
         self.ops.extend([
