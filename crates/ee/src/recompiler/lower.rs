@@ -464,6 +464,13 @@ impl Builder {
                     self.binary(i, Op::SetLessUnsigned);
                     self.set(rd, A);
                 }
+                // ADD, SUB: an overflow leaves for the interpreter to raise.
+                0x20 | 0x22 => {
+                    self.get(B, rt);
+                    self.op(Op::SignExtend32(B));
+                    let op = if i.funct() == 0x20 { Op::Add } else { Op::Sub };
+                    self.checked32(i.rs(), op, rd, exit);
+                }
                 // DADDU, DSUBU
                 0x2d => {
                     self.binary(i, Op::Add);
@@ -486,6 +493,11 @@ impl Builder {
                 }
                 _ => return false,
             },
+            // ADDI: an overflow leaves for the interpreter to raise.
+            0x08 => {
+                self.op(Op::Const(B, i.simm64()));
+                self.checked32(i.rs(), Op::Add, rt, exit);
+            }
             // ADDIU, SLTI, SLTIU, ANDI, ORI, XORI, LUI, DADDIU
             0x09 => {
                 self.immediate(i, i.simm64(), Op::Add);
@@ -576,6 +588,20 @@ impl Builder {
     }
 
     /// `GPR[rd] = state[slot]` (`MFHI` and the like).
+    /// `GPR[rd] = GPR[rs] op B` in 32 bits (`B` sign-extended), leaving
+    /// through `exit` before writing anything if the result overflows.
+    fn checked32(&mut self, rs: usize, op: fn(Temp, Temp) -> Op, rd: usize, exit: Label) {
+        self.get(A, rs);
+        self.op(Op::SignExtend32(A));
+        self.op(op(A, B));
+        // Exact in 64 bits: it overflowed if it is no 32-bit value.
+        self.op(Op::Move(C, A));
+        self.op(Op::SignExtend32(C));
+        self.op(Op::Xor(C, A));
+        self.op(Op::JumpIfNotZero(C, exit));
+        self.set(rd, A);
+    }
+
     fn move_from(&mut self, rd: usize, slot: usize) {
         self.op(Op::Load(A, slot));
         self.set(rd, A);
@@ -899,6 +925,8 @@ impl Builder {
                     self.op(Op::ZeroExtend32(A));
                     self.op(Op::Store(fpr(fd), A));
                 }
+                // CVT.W.S
+                0x24 => self.float_to_word(fs, fd),
                 // C.F.S
                 0x30 => self.set_fcr31(flag::C, None),
                 // C.EQ.S, C.LT.S, C.LE.S
@@ -922,9 +950,98 @@ impl Builder {
                 }
                 _ => return false,
             },
+            // CVT.S.W
+            0x14 if i.funct() == 0x20 => self.word_to_float(fs, fd),
             _ => return false,
         }
         true
+    }
+
+    /// `CVT.W.S`: FPR `fd` = FPR `fs` as a PS2 float truncated to an
+    /// integer, saturating (`value as i32` in the interpreter, where zero
+    /// exponents read as zero and all-ones ones as `±f32::MAX`). Flags are
+    /// left alone.
+    fn float_to_word(&mut self, fs: usize, fd: usize) {
+        let (zero, saturate, right, sign, store) =
+            (self.label(), self.label(), self.label(), self.label(), self.label());
+        // A = bits, B = exponent.
+        self.op(Op::Load(A, fpr(fs)));
+        self.op(Op::Move(B, A));
+        self.op(Op::ShiftRight(B, 23));
+        self.op(Op::Const(C, 0xff));
+        self.op(Op::And(B, C));
+        // Below 1 (zero and denormals included): 0.
+        self.op(Op::Move(C, B));
+        self.op(Op::Const(D, 127));
+        self.op(Op::SetLessUnsigned(C, D));
+        self.op(Op::JumpIfNotZero(C, zero));
+        // 2^31 or more: the limit of the sign.
+        self.op(Op::Move(C, B));
+        self.op(Op::Const(D, 127 + 31));
+        self.op(Op::SetLessUnsigned(C, D));
+        self.op(Op::JumpIfZero(C, saturate));
+        // C = the mantissa with its leading one, shifted by exponent - 150.
+        self.op(Op::Move(C, A));
+        self.op(Op::Const(D, 0x7f_ffff));
+        self.op(Op::And(C, D));
+        self.op(Op::Const(D, 0x80_0000));
+        self.op(Op::Or(C, D));
+        self.op(Op::Move(D, B));
+        self.op(Op::Const(E, 127 + 23));
+        self.op(Op::SetLessUnsigned(D, E));
+        self.op(Op::JumpIfNotZero(D, right));
+        self.op(Op::Move(D, B));
+        self.op(Op::Sub(D, E));
+        self.op(Op::ShiftLeftBy(C, D));
+        self.op(Op::Jump(sign));
+        self.op(Op::Label(right));
+        self.op(Op::Const(D, 127 + 23));
+        self.op(Op::Sub(D, B));
+        self.op(Op::ShiftRightBy(C, D));
+        self.op(Op::Label(sign));
+        self.op(Op::ShiftRight(A, 31));
+        self.op(Op::JumpIfZero(A, store));
+        self.op(Op::Const(D, 0));
+        self.op(Op::Sub(D, C));
+        self.op(Op::Move(C, D));
+        self.op(Op::Jump(store));
+        self.op(Op::Label(zero));
+        self.op(Op::Const(C, 0));
+        self.op(Op::Jump(store));
+        // 0x7fff_ffff, or 0x8000_0000 when negative.
+        self.op(Op::Label(saturate));
+        self.op(Op::Move(C, A));
+        self.op(Op::ShiftRight(C, 31));
+        self.op(Op::Const(D, 0x7fff_ffff));
+        self.op(Op::Add(C, D));
+        self.op(Op::Label(store));
+        self.op(Op::ZeroExtend32(C));
+        self.op(Op::Store(fpr(fd), C));
+    }
+
+    /// `CVT.S.W`: FPR `fd` = the integer in FPR `fs` as a PS2 float,
+    /// rounded toward zero. Flags are left alone.
+    fn word_to_float(&mut self, fs: usize, fd: usize) {
+        let positive = self.label();
+        // B = the sign, A = the magnitude (at most 2^31).
+        self.op(Op::Load(A, fpr(fs)));
+        self.op(Op::SignExtend32(A));
+        self.op(Op::Move(B, A));
+        self.op(Op::ShiftRight(B, 63));
+        self.op(Op::JumpIfZero(B, positive));
+        self.op(Op::Const(C, 0));
+        self.op(Op::Sub(C, A));
+        self.op(Op::Move(A, C));
+        self.op(Op::Label(positive));
+        // Exactly as an `f64`: (2^52 + magnitude) - 2^52, then the sign.
+        let two_52 = 2f64.powi(52).to_bits();
+        self.op(Op::Const(C, two_52));
+        self.op(Op::Or(A, C));
+        self.op(Op::FloatSub(A, C));
+        self.op(Op::ShiftLeft(B, 63));
+        self.op(Op::Or(A, B));
+        self.float_round(false);
+        self.op(Op::Store(fpr(fd), A));
     }
 
     /// `A` = the instruction's virtual address `GPR[rs] + offset` (32-bit).
@@ -1146,9 +1263,11 @@ impl Builder {
         }
         match target {
             Some(target) => self.op(Op::Link(target)),
+            // A register target runs on in the block compiled there, if
+            // the run loop has entered it before (see `Recompiler::find`).
             None => {
                 self.op(Op::Load(A, BRANCH_TARGET));
-                self.op(Op::Return(A));
+                self.op(Op::Dispatch(A));
             }
         }
         true

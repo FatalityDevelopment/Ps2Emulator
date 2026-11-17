@@ -4,19 +4,24 @@
 //! delay slot of the first branch, stopping earlier before an instruction
 //! it does not compile, at the end of the 4 KiB page or after
 //! [`MAX_BLOCK`] instructions. [`lower`] decides what compiles: integer
-//! arithmetic, branches and jumps, loads and stores, multiplies and HI/LO
-//! moves, and the FPU's moves, loads, stores, compares, branches and
-//! arithmetic (`ADD`, `SUB`, `MUL` and the `MADD` family, in `f64` like the
-//! interpreter, rounded with integer operations). Everything else (FPU
+//! arithmetic (the trapping `ADD`, `ADDI` and `SUB` leave before an
+//! overflow), branches and jumps, loads and stores, multiplies and HI/LO
+//! moves, and the FPU's moves, loads, stores, compares, branches,
+//! conversions and arithmetic (`ADD`, `SUB`, `MUL` and the `MADD` family,
+//! in `f64` like the interpreter, rounded with integer operations).
+//! Everything else (FPU
 //! division and square roots, COP0, COP2, most of MMI, divides, traps,
 //! system calls) is left to the interpreter, which stays the reference: a
 //! block must leave exactly the state stepping its instructions would.
 //!
 //! An exit that continues at a known address is *linked* to the block
 //! there once both exist: it jumps straight into that block instead of
-//! returning. A run of blocks ends at an exit with no link (an unknown or
-//! register target, a side exit, a delay slot left to the interpreter) or
-//! at a block that does not fit the cycle budget.
+//! returning. A jump to a register (`JR`, `JALR`: function returns, jump
+//! tables) looks its target up in the arena's dispatch table, which holds
+//! the blocks of the lookup by virtual address ([`Recompiler::find`]). A
+//! run of blocks ends at an exit with no link (an unknown target, a
+//! register target not in the table, a side exit, a delay slot left to the
+//! interpreter) or at a block that does not fit the cycle budget.
 //!
 //! Three rules keep that true:
 //!
@@ -78,9 +83,9 @@ pub(crate) const EXTRA_SLOTS: usize = CODE_LINE_SLOTS + 4;
 const MAX_BLOCK: usize = 64;
 /// Native code kept before every block is dropped to make room.
 const ARENA_SIZE: usize = 32 << 20;
-/// Entries of the lookup from virtual address to page entry (a power of
-/// two).
-const LOOKUP_SIZE: usize = 8192;
+/// Entries of the lookup from virtual address to page entry: as many as
+/// the arena's dispatch table has, which mirrors the lookup's blocks.
+const LOOKUP_SIZE: usize = ps2_jit::DISPATCH_ENTRIES;
 
 /// Set in a block's result when the next instruction is a delay slot: bits
 /// 0-31 are then the slot's address and the branch target is in
@@ -307,6 +312,11 @@ impl Recompiler {
             self.entries(page)[word] = entry;
         }
         self.lookup[(pc / 4) as usize % LOOKUP_SIZE] = Lookup { pc, entry };
+        // Register jumps (`JR`, `JALR`) find the block in native code.
+        if let Some(arena) = &mut self.arena {
+            let block = entry.checked_sub(FIRST_BLOCK).map(|index| self.blocks[index as usize].id);
+            arena.set_dispatch(u64::from(pc), block);
+        }
         entry
     }
 
@@ -344,8 +354,12 @@ impl Recompiler {
             }
         }
         if dropped {
-            // The lookup may hold the dropped blocks under any address.
+            // The lookup and the dispatch table may hold the dropped
+            // blocks under any address.
             self.lookup.fill(Lookup::EMPTY);
+            if let Some(arena) = &mut self.arena {
+                arena.clear_dispatch();
+            }
         }
         if kept {
             bus.watch_code_line(line);
