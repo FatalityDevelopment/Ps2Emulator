@@ -37,7 +37,8 @@ options:
                      (falls back to the software one if no Vulkan device is usable);
                      an integrated GPU is preferred, or set PS2_GPU_DEVICE to part of
                      a device's name to pick it
-  --interpreter      interpret every EE instruction (no native code)";
+  --interpreter      interpret every EE instruction (no native code)
+  --gs-inline        run the GS renderer on the emulation's thread instead of its own";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -76,6 +77,8 @@ pub(crate) struct Args {
     pub(crate) interactive: bool,
     /// Keep the EE recompiler off.
     pub(crate) interpreter: bool,
+    /// Keep the GS renderer on the emulation's thread.
+    pub(crate) gs_inline: bool,
     /// `--renderer gpu`.
     pub(crate) gpu: bool,
 }
@@ -89,6 +92,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut window = false;
     let mut interactive = false;
     let mut interpreter = false;
+    let mut gs_inline = false;
     let mut gpu = false;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
@@ -114,6 +118,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--window" => window = true,
             "--interactive" => interactive = true,
             "--interpreter" => interpreter = true,
+            "--gs-inline" => gs_inline = true,
             "--renderer" => {
                 gpu = match value("--renderer")?.as_str() {
                     "cpu" => false,
@@ -178,6 +183,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         window,
         interactive,
         interpreter,
+        gs_inline,
         gpu,
     })
 }
@@ -225,6 +231,7 @@ mod tests {
                 window: false,
                 interactive: false,
                 interpreter: false,
+                gs_inline: false,
                 gpu: false,
             }
         );
