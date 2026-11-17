@@ -222,6 +222,16 @@ def main():
     print("--- lines")
     for (where, name), count in by_line.most_common(lines):
         print(f"{100 * count / total:6.2f}%  {where:48} {name}")
+    # Code without symbols (JIT arenas, other modules), by 16 MiB region:
+    # each recompiler's arena is one region of its own.
+    regions = collections.Counter()
+    for address, count in samples.items():
+        if names[address][0] == "?":
+            regions[address >> 24] += count
+    if regions:
+        print("--- samples without symbols, by 16 MiB region")
+        for region, count in regions.most_common(8):
+            print(f"{100 * count / total:6.2f}%  {region << 24:#014x}")
     if callers_of is not None:
         print(f"--- callers of {callers_of} (return address at the top of the stack)")
         for (name, where), count in callers.most_common(lines):
