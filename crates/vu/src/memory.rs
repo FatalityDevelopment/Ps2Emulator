@@ -72,20 +72,29 @@ impl VuMemory {
         self.data.len() / 16
     }
 
+    /// Data quadword `index`, wrapped: the size is a power of two, so a
+    /// mask does (VIF unpacking computes one per vector).
+    #[inline]
+    pub fn wrap_qword(&self, index: usize) -> usize {
+        debug_assert!(self.data_qwords().is_power_of_two());
+        index & (self.data_qwords() - 1)
+    }
+
     /// Reads data quadword `index` (wrapping) as four words.
+    #[inline]
     pub fn read_qword(&self, index: usize) -> [u32; 4] {
-        let base = (index % self.data_qwords()) * 16;
-        std::array::from_fn(|k| {
-            let bytes = &self.data[base + 4 * k..base + 4 * k + 4];
-            u32::from_le_bytes(bytes.try_into().expect("4 bytes"))
-        })
+        let base = self.wrap_qword(index) * 16;
+        let bytes: &[u8; 16] = self.data[base..base + 16].try_into().expect("16 bytes");
+        std::array::from_fn(|k| u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().expect("4")))
     }
 
     /// Writes data quadword `index` (wrapping) from four words.
+    #[inline]
     pub fn write_qword(&mut self, index: usize, words: [u32; 4]) {
-        let base = (index % self.data_qwords()) * 16;
+        let base = self.wrap_qword(index) * 16;
+        let bytes: &mut [u8; 16] = (&mut self.data[base..base + 16]).try_into().expect("16 bytes");
         for (k, word) in words.iter().enumerate() {
-            self.data[base + 4 * k..base + 4 * k + 4].copy_from_slice(&word.to_le_bytes());
+            bytes[4 * k..4 * k + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
 

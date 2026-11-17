@@ -321,6 +321,50 @@ fn conversions_abs_min_max_and_cross_product() {
     assert_eq!(floats(vu.vf[9])[..3], [0.0, 1.0, 0.0]);
 }
 
+/// Native code skips the clamp of operands the block computed itself
+/// (`native::Builder::clean`); operands from anywhere else, and results
+/// that may carry them through (MAX, MOVE, ABS, a partial load), must
+/// still be clamped. Special values everywhere else check both.
+#[test]
+fn native_operands_computed_in_the_block_match_the_interpreter() {
+    let (mut vu, mut memory) = setup();
+    // A denormal, an exponent of 255 below the largest value, a negative
+    // denormal, and normal numbers.
+    vu.vf[1] = [0x0000_0001, 0x7f80_0001, 0x8000_0005, bits(2.0)];
+    vu.vf[2] = [bits(1.0), bits(0.5), bits(-3.0), 0x0040_0000];
+    memory.write_qword(0, [1, 0x7f80_0010, 5, 0x8000_0001]);
+    vu.i = 0x7fc0_0000;
+    let program = [
+        (up(0x28, XYZW, 2, 1, 3), NOP_LOWER), // ADD vf3 = vf1 + vf2
+        (up(0x2a, XYZW, 3, 3, 4), NOP_LOWER), // MUL vf4 = vf3 × vf3
+        (up(0x2b, XYZW, 2, 1, 5), NOP_LOWER), // MAX vf5 = max(vf1, vf2)
+        (up(0x28, XYZW, 4, 5, 6), lo2(0x31, XYZW, 7, 3)), // ADD vf6 = vf5 + vf4; MR32 vf7
+        (up(0x2a, XYZW, 1, 7, 8), lo(0x00, 0b1100, 3, 0, 0)), // MUL vf8 = vf7 × vf1; LQ.xy vf3
+        (up(0x28, XYZW, 4, 3, 9), lo2(0x30, XYZW, 10, 4)), // ADD vf9 = vf3 + vf4; MOVE vf10
+        (up(0x18, XYZW, 1, 10, 11), NOP_LOWER), // MULx vf11 = vf10 × vf1.x
+        (up(0x19, XYZW, 4, 1, 12), NOP_LOWER), // MULy vf12 = vf1 × vf4.y
+        (up2(0x10, XYZW, 13, 1), NOP_LOWER),  // ITOF0 vf13 = vf1
+        (up(0x28, XYZW, 13, 13, 14), NOP_LOWER), // ADD vf14 = vf13 + vf13
+        (up2(0x14, XYZW, 15, 4), NOP_LOWER),  // FTOI0 vf15 = vf4
+        (up(0x28, XYZW, 2, 15, 16), NOP_LOWER), // ADD vf16 = vf15 + vf2
+        (up2(0x1d, XYZW, 17, 1), NOP_LOWER),  // ABS vf17 = |vf1|
+        (up(0x28, XYZW, 4, 17, 18), NOP_LOWER), // ADD vf18 = vf17 + vf4
+        (up2(0x2a, XYZW, 2, 1), NOP_LOWER),   // MULA ACC = vf1 × vf2
+        (up(0x29, XYZW, 4, 3, 19), NOP_LOWER), // MADD vf19 = ACC + vf3 × vf4
+        (up(0x29, XYZW, 4, 4, 20), NOP_LOWER), // MADD vf20 = ACC + vf4 × vf4
+        (up(0x22, XYZW, 0, 19, 21), NOP_LOWER), // ADDi vf21 = vf19 + I
+    ];
+    let (mut reference, mut reference_memory) = (vu.clone(), memory.clone());
+    reference.set_native(false);
+    run(&mut vu, &mut memory, &program);
+    run(&mut reference, &mut reference_memory, &program);
+    for register in 0..32 {
+        assert_eq!(vu.vf[register], reference.vf[register], "vf{register}");
+    }
+    assert_eq!(vu.acc, reference.acc, "acc");
+    assert_eq!((vu.mac, vu.status, vu.clip), (reference.mac, reference.status, reference.clip));
+}
+
 #[test]
 fn integer_ops_flags_random_efu_and_xgkick() {
     let (mut vu, mut memory) = setup();
