@@ -41,8 +41,9 @@ Per `gpu-renderer.md`:
    the CPU. Still to do: CLUT loads, downloads and local→local copies on
    the GPU (`read_pixels`/`copy`; 24-bit pixels straddle quadwords),
    per-page tracking instead of whole-memory syncs.
-3. `--renderer cpu|gpu` — done for `bench-gs <trace>`; `bios`/`elf` still
-   to do (needs the GS running while the CPU emulates, item 5).
+3. `--renderer cpu|gpu` — done; the GPU is the default for `bios`/`elf`
+   (falling back to the CPU renderer, with the reason, without a usable
+   Vulkan device).
 4. Rasterization in compute — triangles and sprites with the whole
    pixel pipeline and texturing (every texture format, CLUT palettes,
    nearest/bilinear by LOD, wrap modes, `TFX`) are done: `Draw::setup` ->

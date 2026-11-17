@@ -33,10 +33,11 @@ options:
                      regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
                      trace <count>, hot <count>, quit
   --window           show the display live; runs until the window is closed (or N steps)
-  --renderer cpu|gpu GS renderer: the software rasterizer (default) or Vulkan compute
-                     (falls back to the software one if no Vulkan device is usable);
-                     an integrated GPU is preferred, or set PS2_GPU_DEVICE to part of
-                     a device's name to pick it
+  --renderer cpu|gpu GS renderer: Vulkan compute (the default for bios and elf; falls
+                     back to the software rasterizer if no Vulkan device is usable) or
+                     the software rasterizer (the default for bench-gs); an integrated
+                     GPU is preferred, or set PS2_GPU_DEVICE to part of a device's
+                     name to pick it
   --interpreter      interpret every EE instruction (no native code)
   --gs-inline        run the GS renderer on the emulation's thread instead of its own";
 
@@ -59,6 +60,16 @@ pub(crate) enum Command {
     BenchVu,
 }
 
+/// Which GS renderer `--renderer` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RendererChoice {
+    /// Not given: the GPU for `bios` and `elf` (falling back to the CPU),
+    /// the CPU for benchmarks.
+    Default,
+    Cpu,
+    Gpu,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Args {
     pub(crate) command: Command,
@@ -79,8 +90,22 @@ pub(crate) struct Args {
     pub(crate) interpreter: bool,
     /// Keep the GS renderer on the emulation's thread.
     pub(crate) gs_inline: bool,
-    /// `--renderer gpu`.
-    pub(crate) gpu: bool,
+    /// `--renderer`.
+    pub(crate) renderer: RendererChoice,
+}
+
+impl Args {
+    /// Whether to try the GPU renderer: asked for, or by default when
+    /// running a system (it falls back to the CPU renderer if it can't).
+    pub(crate) fn wants_gpu(&self) -> bool {
+        match self.renderer {
+            RendererChoice::Gpu => true,
+            RendererChoice::Cpu => false,
+            RendererChoice::Default => {
+                matches!(self.command, Command::Bios { .. } | Command::Elf { .. })
+            }
+        }
+    }
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -93,7 +118,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut interactive = false;
     let mut interpreter = false;
     let mut gs_inline = false;
-    let mut gpu = false;
+    let mut renderer = RendererChoice::Default;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
 
@@ -120,9 +145,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--renderer" => {
-                gpu = match value("--renderer")?.as_str() {
-                    "cpu" => false,
-                    "gpu" => true,
+                renderer = match value("--renderer")?.as_str() {
+                    "cpu" => RendererChoice::Cpu,
+                    "gpu" => RendererChoice::Gpu,
                     other => return Err(format!("--renderer is cpu or gpu, not `{other}`")),
                 }
             }
@@ -150,7 +175,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
     }
-    if gpu
+    if renderer == RendererChoice::Gpu
         && !matches!(
             command,
             Command::Bios { .. } | Command::Elf { .. } | Command::BenchGs { trace: Some(_) }
@@ -184,7 +209,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         interactive,
         interpreter,
         gs_inline,
-        gpu,
+        renderer,
     })
 }
 
@@ -232,7 +257,7 @@ mod tests {
                 interactive: false,
                 interpreter: false,
                 gs_inline: false,
-                gpu: false,
+                renderer: RendererChoice::Default,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -262,8 +287,8 @@ mod tests {
         assert!(parse_str("bench-gs t.gstrace --renderer vulkan").is_err());
         assert!(parse_str("bench-gs --renderer gpu").is_err());
         assert!(parse_str("bench --renderer gpu").is_err());
-        assert!(parse_str("bios b.bin --renderer gpu").unwrap().gpu);
-        assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().gpu);
+        assert!(parse_str("bios b.bin --renderer gpu").unwrap().wants_gpu());
+        assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
     }
 
@@ -276,6 +301,17 @@ mod tests {
         let args = parse_str("bios b.bin --screenshot s.ppm --screenshot-every 1g").unwrap();
         assert_eq!(args.screenshot_every, Some(1_000_000_000));
         assert!(parse_str("bios b.bin --steps 99999999999g").is_err());
+    }
+
+    #[test]
+    fn systems_try_the_gpu_unless_told_not_to() {
+        assert!(parse_str("bios b.bin").unwrap().wants_gpu());
+        assert!(parse_str("elf game.elf --window").unwrap().wants_gpu());
+        assert!(!parse_str("bios b.bin --renderer cpu").unwrap().wants_gpu());
+        // Benchmarks measure the software rasterizer unless asked.
+        assert!(!parse_str("bench-gs t.gstrace").unwrap().wants_gpu());
+        assert!(!parse_str("bench").unwrap().wants_gpu());
+        assert!(!parse_str("bench-vu").unwrap().wants_gpu());
     }
 
     #[test]
