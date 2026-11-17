@@ -35,6 +35,8 @@ const PIXELS_BYTES: u32 = 17 * 4;
 /// Uploads queued before they are submitted together (each is a dispatch;
 /// a submission takes at most 64).
 const QUEUED_UPLOADS: usize = 64;
+/// Upload buffers used in turn (each as big as local memory).
+const UPLOAD_BUFFERS: usize = 4;
 
 /// A set of 8 KiB pages of local memory, one bit each.
 pub type Pages = [u64; WORDS / PAGE_WORDS / 64];
@@ -86,7 +88,7 @@ pub struct Gpu {
     /// Host-visible data of uploads (each as big as memory), used in turn
     /// and kept apart from `staging`, so an upload waits neither for the
     /// ones before it nor for a push.
-    uploads: [vk::Buffer; vk::IN_FLIGHT],
+    uploads: [vk::Buffer; UPLOAD_BUFFERS],
     /// The upload buffer queued uploads use, and its bytes in use.
     upload_slot: usize,
     upload_used: usize,
@@ -133,11 +135,11 @@ impl Gpu {
         let memory = vulkan.buffer(bytes, Memory::Device)?;
         let mut staging = vulkan.buffer(bytes, Memory::Host)?;
         let scratch = vulkan.buffer(bytes, Memory::Device)?;
-        let uploads: Vec<vk::Buffer> = (0..vk::IN_FLIGHT)
+        let uploads: Vec<vk::Buffer> = (0..UPLOAD_BUFFERS)
             .map(|_| vulkan.buffer(bytes, Memory::Host))
             .collect::<Result<_, _>>()?;
-        let uploads: [vk::Buffer; vk::IN_FLIGHT] =
-            uploads.try_into().unwrap_or_else(|_| unreachable!("IN_FLIGHT buffers"));
+        let uploads: [vk::Buffer; UPLOAD_BUFFERS] =
+            uploads.try_into().unwrap_or_else(|_| unreachable!("UPLOAD_BUFFERS buffers"));
         let mut table_starts = [0; Table::ALL.len()];
         let mut offsets = Vec::new();
         for table in Table::ALL {
@@ -383,7 +385,7 @@ impl Gpu {
             .collect();
         self.vulkan.submit_async(&steps)?;
         self.queued.clear();
-        self.upload_slot = (self.upload_slot + 1) % vk::IN_FLIGHT;
+        self.upload_slot = (self.upload_slot + 1) % UPLOAD_BUFFERS;
         self.upload_used = 0;
         Ok(())
     }
