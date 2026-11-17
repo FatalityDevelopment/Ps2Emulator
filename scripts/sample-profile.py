@@ -1,12 +1,18 @@
 """Sampling profiler for Windows (no admin rights, nothing to install).
 
-usage: python scripts/sample-profile.py [--lines N] [--filter TEXT] -- <exe> <args...>
+usage: python scripts/sample-profile.py [--lines N] [--filter TEXT] [--callers TEXT] -- <exe> <args...>
        python scripts/sample-profile.py [--lines N] [--filter TEXT] --pid PID --seconds S --exe <exe>
 
 Starts the program (or attaches to a running one for S seconds), samples its main thread's instruction pointer about
 once a millisecond (SuspendThread/GetThreadContext) and resolves the
 addresses through dbghelp (needs the .pdb beside the exe; the release
 profile keeps line tables). Prints the top functions and source lines.
+
+`--callers TEXT` also counts, for samples in functions whose name contains
+TEXT, the function the return address at the top of the stack lies in:
+the caller of a leaf function that keeps no frame (the C runtime's
+`memcpy`, which dbghelp may name after a nearby export such as
+`_NLG_Return2` when the runtime DLL has no symbols).
 
 Inlined code is charged to the line of the outermost call that was not
 inlined, so to split a hot function mark its callees `#[inline(never)]`
@@ -34,6 +40,7 @@ k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
 k32.SuspendThread.argtypes = [wt.HANDLE]
 k32.ResumeThread.argtypes = [wt.HANDLE]
 k32.GetThreadContext.argtypes = [wt.HANDLE, ctypes.c_void_p]
+k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
 k32.CloseHandle.argtypes = [wt.HANDLE]
 
 
@@ -99,7 +106,7 @@ dbghelp.SymGetLineFromAddr64.argtypes = [
 ]
 dbghelp.SymRefreshModuleList.argtypes = [wt.HANDLE]
 
-CONTEXT_SIZE, CONTEXT_FLAGS_AT, RIP_AT = 1232, 0x30, 0xF8
+CONTEXT_SIZE, CONTEXT_FLAGS_AT, RIP_AT, RSP_AT = 1232, 0x30, 0xF8, 0x98
 CONTEXT_CONTROL = 0x00100001
 
 
@@ -120,7 +127,7 @@ def main_thread(pid):
 
 def main():
     args = sys.argv[1:]
-    lines, needle, pid, seconds, exe = 45, None, None, 10.0, None
+    lines, needle, pid, seconds, exe, callers_of = 45, None, None, 10.0, None, None
     while args and args[0] != "--":
         if args[0] == "--lines":
             lines = int(args[1])
@@ -132,6 +139,8 @@ def main():
             seconds = float(args[1])
         elif args[0] == "--exe":
             exe = args[1]
+        elif args[0] == "--callers":
+            callers_of = args[1]
         else:
             raise SystemExit(__doc__)
         args = args[2:]
@@ -158,6 +167,8 @@ def main():
     context = (base + 15) & ~15
     flags = ctypes.c_uint32.from_address(context + CONTEXT_FLAGS_AT)
     rip = ctypes.c_uint64.from_address(context + RIP_AT)
+    rsp = ctypes.c_uint64.from_address(context + RSP_AT)
+    callers = collections.Counter()
 
     samples = collections.Counter()
     names = {}
@@ -187,6 +198,13 @@ def main():
                 samples[address] += 1
                 if address not in names:
                     names[address] = resolve(address)
+                if callers_of is not None and callers_of in names[address][0]:
+                    returns = ctypes.c_uint64()
+                    if k32.ReadProcessMemory(handle, rsp.value, ctypes.byref(returns), 8, None):
+                        caller = returns.value
+                        if caller not in names:
+                            names[caller] = resolve(caller)
+                        callers[names[caller]] += 1
             k32.ResumeThread(thread)
         time.sleep(0.0005)
 
@@ -204,6 +222,10 @@ def main():
     print("--- lines")
     for (where, name), count in by_line.most_common(lines):
         print(f"{100 * count / total:6.2f}%  {where:48} {name}")
+    if callers_of is not None:
+        print(f"--- callers of {callers_of} (return address at the top of the stack)")
+        for (name, where), count in callers.most_common(lines):
+            print(f"{100 * count / total:6.2f}%  {where:48} {name[-60:]}")
 
 
 main()
