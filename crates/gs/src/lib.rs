@@ -15,6 +15,7 @@ mod pixel;
 pub mod renderer;
 use renderer::{CpuRenderer, Renderer};
 pub mod texture;
+pub mod threaded;
 pub mod trace;
 mod transfer;
 
