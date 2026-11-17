@@ -67,19 +67,36 @@ fn run(args: &Args) -> Result<(), String> {
     if args.interpreter {
         system.set_recompiler(false);
     }
+    // The renderer works on a thread of its own unless asked not to.
+    let threaded = |renderer: Box<dyn Renderer>| -> Box<dyn Renderer> {
+        if args.gs_inline {
+            renderer
+        } else {
+            Box::new(ps2_gs::threaded::ThreadedRenderer::new(renderer))
+        }
+    };
+    let mut on_gpu = false;
     if args.gpu {
         // Without a usable Vulkan device the software renderer stays.
         let mut device = String::new();
         let made = system.bus.gs.set_renderer(|cpu| {
             ps2_gpu::GpuRenderer::new(cpu).map(|r| {
                 device = r.device().to_owned();
-                Box::new(r) as Box<dyn Renderer>
+                threaded(Box::new(r))
             })
         });
+        on_gpu = made.is_ok();
         match made {
             Ok(()) => println!("GS renderer: GPU ({device})"),
             Err(error) => eprintln!("GPU renderer unavailable ({error}); using the CPU renderer"),
         }
+    }
+    if !on_gpu && !args.gs_inline {
+        let made = system
+            .bus
+            .gs
+            .set_renderer(|cpu| Ok::<_, std::convert::Infallible>(threaded(Box::new(cpu))));
+        let Ok(()) = made;
     }
     if let Some(path) = &args.memcard {
         system.bus.sio2.insert_memcard(0, load_memcard(path)?);

@@ -42,8 +42,9 @@ pub trait Renderer: std::fmt::Debug + Send {
     /// active.
     fn read_download(&mut self) -> Option<u128>;
 
-    /// No transfer in progress.
-    fn transfers_quiet(&self) -> bool;
+    /// No transfer in progress. Takes `&mut self` because a renderer
+    /// working elsewhere (a thread) finishes what it was asked first.
+    fn transfers_quiet(&mut self) -> bool;
 
     /// Local memory as it is after everything submitted so far. Takes
     /// `&mut self` because a renderer that keeps memory elsewhere (the
@@ -135,7 +136,7 @@ impl Renderer for CpuRenderer {
         self.transfers.read_qword(&self.memory)
     }
 
-    fn transfers_quiet(&self) -> bool {
+    fn transfers_quiet(&mut self) -> bool {
         self.transfers.quiet()
     }
 
