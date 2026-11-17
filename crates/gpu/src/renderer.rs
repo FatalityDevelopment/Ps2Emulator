@@ -42,6 +42,9 @@ use crate::{Error, Gpu, Pages, Rect, WORDS, pages};
 const ALL: Pages = [!0; WORDS / 2048 / 64];
 /// No page.
 const NONE: Pages = [0; WORDS / 2048 / 64];
+/// Lines of a buffer a local→host transfer reads back ahead (the tallest
+/// usual frame).
+const FRAME_ROWS: u32 = 512;
 
 fn any(set: &Pages) -> bool {
     set.iter().any(|&word| word != 0)
@@ -153,6 +156,8 @@ pub struct GpuRenderer {
     sampled: Pages,
     /// Primitives drawn on the GPU.
     gpu_draws: u64,
+    /// Read backs of GPU pages to the CPU copy (each waits for the GPU).
+    read_backs: u64,
 }
 
 impl GpuRenderer {
@@ -175,6 +180,7 @@ impl GpuRenderer {
             written: NONE,
             sampled: NONE,
             gpu_draws: 0,
+            read_backs: 0,
         })
     }
 
@@ -186,6 +192,11 @@ impl GpuRenderer {
     /// Primitives drawn on the GPU so far.
     pub fn gpu_draws(&self) -> u64 {
         self.gpu_draws
+    }
+
+    /// Read backs of pages the GPU drew so far: each waits for the GPU.
+    pub fn read_backs(&self) -> u64 {
+        self.read_backs
     }
 
     /// Queues a primitive for the GPU, or returns `false` if it has to go
@@ -432,13 +443,22 @@ impl GpuRenderer {
 
     /// Brings the CPU copy of the pages in `set` up to date.
     fn cpu_read(&mut self, set: &Pages) {
+        self.cpu_read_more(set, &NONE);
+    }
+
+    /// As [`GpuRenderer::cpu_read`], also bringing up to date, in the same
+    /// read back, the pages of `more` that no pending draw writes: pages
+    /// likely to be read next, fetched while the GPU is waited for anyway.
+    fn cpu_read_more(&mut self, set: &Pages, more: &Pages) {
         if overlap(set, &self.written) {
             self.flush_draws();
         }
-        let need: Pages = std::array::from_fn(|n| set[n] & self.gpu_dirty[n]);
+        let need: Pages =
+            std::array::from_fn(|n| (set[n] | (more[n] & !self.written[n])) & self.gpu_dirty[n]);
         if any(&need) {
             let words = Renderer::memory_mut(&mut self.cpu).raw_words_mut();
             self.gpu.read_pages(words, &need).expect("GPU memory read back");
+            self.read_backs += 1;
             for (dirty, done) in self.gpu_dirty.iter_mut().zip(&need) {
                 *dirty &= !done;
             }
@@ -554,8 +574,14 @@ impl Renderer for GpuRenderer {
                 add(&mut touched, &rect_pages(buffer, rect));
             }
             1 => {
+                // Games read back a few pixels at a time, often dozens of
+                // reads in a row over the frame with nothing drawn between
+                // them (SOCOM II: strips of 1×4 pixels, ~26 per frame).
+                // Each read back waits for the GPU, so the first one fetches
+                // the lines of the buffer a frame covers.
                 let (buffer, rect) = self.registers.source();
-                self.cpu_read(&rect_pages(buffer, rect));
+                let frame = Rect { x: 0, y: 0, columns: buffer.width * 64, rows: FRAME_ROWS };
+                self.cpu_read_more(&rect_pages(buffer, rect), &rect_pages(buffer, frame));
             }
             _ => {}
         }
@@ -1056,6 +1082,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Starts a local→host transfer of a 1×4-pixel strip at (`x`, `y`) of
+    /// a 640-pixel-wide `CT32` frame at block `base`, and reads it.
+    fn download_strip(renderer: &mut GpuRenderer, base: u64, (x, y): (u64, u64)) {
+        renderer.set_transfer_register(reg::BITBLTBUF, (10 << 16) | base);
+        renderer.set_transfer_register(reg::TRXPOS, x | y << 16);
+        renderer.set_transfer_register(reg::TRXREG, 1 | 4 << 32);
+        renderer.start_transfer(1);
+        while renderer.download_qwords() > 0 {
+            renderer.read_download();
+        }
+    }
+
+    #[test]
+    fn reads_of_a_few_pixels_fetch_the_frame_at_once() {
+        let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
+        // As if the GPU had drawn the whole of a 640×448 frame at block
+        // 4480 and a texture far after it.
+        let frame = Buffer { base: 4480, width: 10, psm: psm::CT32 };
+        let whole = Rect { x: 0, y: 0, columns: 640, rows: 448 };
+        let texture = Buffer { base: 12000, width: 4, psm: psm::CT32 };
+        let texture = rect_pages(texture, Rect { x: 0, y: 0, columns: 64, rows: 32 });
+        renderer.gpu_dirty = rect_pages(frame, whole);
+        add(&mut renderer.gpu_dirty, &texture);
+        // A pending draw writes the frame's bottom right page.
+        let corner = rect_pages(frame, Rect { x: 600, y: 440, columns: 1, rows: 1 });
+        renderer.written = corner;
+        // Strips all over the frame, away from that page: one read back.
+        for at in [(317, 17), (320, 17), (295, 58), (146, 164), (25, 224), (600, 400)] {
+            download_strip(&mut renderer, 4480, at);
+        }
+        assert_eq!(renderer.read_backs(), 1);
+        // The written page and the texture's were left alone, the rest of
+        // the frame was read.
+        assert!(overlap(&renderer.gpu_dirty, &corner));
+        assert!(overlap(&renderer.gpu_dirty, &texture));
+        let mut rest = rect_pages(frame, whole);
+        for ((page, corner), texture) in rest.iter_mut().zip(&corner).zip(&texture) {
+            *page &= !(corner | texture);
+        }
+        assert!(!overlap(&renderer.gpu_dirty, &rest), "the rest of the frame was read");
     }
 
     #[test]
