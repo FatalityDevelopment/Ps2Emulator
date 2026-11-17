@@ -595,7 +595,7 @@ impl Renderer for GpuRenderer {
         self.cpu.read_download()
     }
 
-    fn transfers_quiet(&self) -> bool {
+    fn transfers_quiet(&mut self) -> bool {
         self.cpu.transfers_quiet()
     }
 
@@ -1013,6 +1013,49 @@ mod tests {
             }
         }
         downloaded
+    }
+
+    /// `gs` with its renderer on a thread of its own.
+    fn threaded(mut gs: Gs) -> Gs {
+        use ps2_gs::threaded::ThreadedRenderer;
+        let made = gs.set_renderer(|cpu| {
+            let renderer = ThreadedRenderer::new(Box::new(cpu));
+            Ok::<_, Error>(Box::new(renderer) as Box<dyn Renderer>)
+        });
+        made.expect("no error to make");
+        gs
+    }
+
+    #[test]
+    fn renderers_on_a_thread_match_direct_calls() {
+        // The CPU renderer on a thread, and the GPU renderer on one (the
+        // GPU renderer is rebuilt from a CPU copy inside the wrapper).
+        let mut direct = Gs::default();
+        let mut cpu = threaded(Gs::default());
+        let mut gpu = gpu_gs().map(|mut gs| {
+            use ps2_gs::threaded::ThreadedRenderer;
+            let made = gs.set_renderer(|cpu| {
+                GpuRenderer::new(cpu)
+                    .map(|r| Box::new(ThreadedRenderer::new(Box::new(r))) as Box<dyn Renderer>)
+            });
+            made.expect("the device opened once already");
+            gs
+        });
+        for seed in 1..=12u64 {
+            let expected = mixed(&mut direct, seed * 77);
+            assert!(mixed(&mut cpu, seed * 77) == expected, "CPU downloads, scene {seed}");
+            if let Some(gpu) = &mut gpu {
+                assert!(mixed(gpu, seed * 77) == expected, "GPU downloads, scene {seed}");
+            }
+            // Memory is compared every other scene, so commands also stay
+            // queued across scenes.
+            if seed % 2 == 0 {
+                assert!(direct.memory().words() == cpu.memory().words(), "CPU, scene {seed}");
+                if let Some(gpu) = &mut gpu {
+                    assert!(direct.memory().words() == gpu.memory().words(), "GPU, scene {seed}");
+                }
+            }
+        }
     }
 
     #[test]
