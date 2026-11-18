@@ -112,7 +112,6 @@ pub struct Gs {
     /// One packet parser per path: packets of different paths interleave
     /// (PATH3 image data can pause while PATH1 draws).
     gif: [Gif; 3],
-    gif_output: Vec<GifOutput>,
     /// A SIGNAL/FINISH event wants the GS interrupt.
     interrupt: bool,
     /// Inputs received since [`Gs::start_recording`], if recording.
@@ -142,7 +141,6 @@ impl Default for Gs {
             renderer: Box::new(CpuRenderer::default()),
             general: Box::new([0; 0x80]),
             gif: Default::default(),
-            gif_output: Vec::with_capacity(32),
             interrupt: false,
             recording: None,
         }
@@ -216,15 +214,14 @@ impl Gs {
     /// Feeds one quadword of GIF data arriving on `path`.
     pub fn write_gif(&mut self, path: GifPath, qword: u128) {
         self.record(Input::Gif(path, qword));
-        let mut output = std::mem::take(&mut self.gif_output);
-        self.gif[path as usize].write(qword, &mut output);
-        for item in output.drain(..) {
-            match item {
-                GifOutput::Register(register, value) => self.apply_register(register, value),
-                GifOutput::Image(data) => self.renderer.write_transfer(&data.to_le_bytes()),
-            }
-        }
-        self.gif_output = output;
+        // The parser's state is copied out so its writes can go straight
+        // to the rest of the GS (they never touch the parser).
+        let mut gif = self.gif[path as usize];
+        gif.write(qword, &mut |item| match item {
+            GifOutput::Register(register, value) => self.apply_register(register, value),
+            GifOutput::Image(data) => self.renderer.write_transfer(&data.to_le_bytes()),
+        });
+        self.gif[path as usize] = gif;
     }
 
     /// Quadwords left to read from a local→host transfer (`TRXDIR` = 1).
@@ -256,6 +253,9 @@ impl Gs {
         self.apply_register(register, value);
     }
 
+    // Kept out of line: inlined into the GIF parser's many output sites it
+    // bloats the intake loop (measured slower in gameplay).
+    #[inline(never)]
     fn apply_register(&mut self, register: u8, value: u64) {
         use draw::reg;
         if self.draw.write(register, value, &mut *self.renderer) {
@@ -339,8 +339,7 @@ impl Gs {
             draw: self.draw.clone(),
             renderer: Box::new(self.renderer.to_cpu()),
             general: self.general.clone(),
-            gif: self.gif.clone(),
-            gif_output: self.gif_output.clone(),
+            gif: self.gif,
             interrupt: self.interrupt,
             recording: None,
         }
