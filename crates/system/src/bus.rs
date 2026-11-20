@@ -362,32 +362,18 @@ impl SystemBus {
         core.start(pc);
         let mut output = std::mem::take(&mut self.vu_output);
         let mut budget = MICRO_BUDGET;
-        // The program stops at each XGKICK so the packet is read before
-        // the program builds the next one over it.
+        // Each XGKICK's packet is read when it is due, before the program
+        // builds the next one over it.
+        let gs = &mut self.gs;
         while self.vu_core[unit].running() && budget > 0 {
-            budget -= self.vu_core[unit].run(&mut self.vu[unit], budget, &mut output);
-            for item in output.drain(..) {
-                match item {
-                    VuOutput::Kick(addr) => self.xgkick(addr),
-                }
-            }
+            budget -= self.vu_core[unit].run_kicking(
+                &mut self.vu[unit],
+                budget,
+                &mut output,
+                |memory, addr| xgkick(gs, memory, addr),
+            );
         }
         self.vu_output = output;
-    }
-
-    /// `XGKICK`: streams one GIF packet from VU1 data memory at quadword
-    /// `addr` (wrapping) until its `EOP` tag's data ends.
-    fn xgkick(&mut self, addr: u32) {
-        let memory = &self.vu[1];
-        let qwords = memory.data_qwords();
-        for n in 0..qwords {
-            let words = memory.read_qword(addr as usize + n);
-            let qword = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
-            self.gs.write_gif(GifPath::Path1, qword);
-            if self.gs.gif_end_of_packet(GifPath::Path1) {
-                break;
-            }
-        }
     }
 
     /// An EE read of `INTC_STAT`. Games wait for vertical blank and other
@@ -684,6 +670,19 @@ impl Bus for SystemBus {
         match request {
             Vu1Request::Start(pc) => self.run_microprogram(1, Some(pc)),
             Vu1Request::Reset => self.vu_core[1] = Vu::default(),
+        }
+    }
+}
+
+/// `XGKICK`: streams one GIF packet from VU1 data memory at quadword
+/// `addr` (wrapping) until its `EOP` tag's data ends.
+fn xgkick(gs: &mut Gs, memory: &VuMemory, addr: u32) {
+    for n in 0..memory.data_qwords() {
+        let words = memory.read_qword(addr as usize + n);
+        let qword = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
+        gs.write_gif(GifPath::Path1, qword);
+        if gs.gif_end_of_packet(GifPath::Path1) {
+            break;
         }
     }
 }

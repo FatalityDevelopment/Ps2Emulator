@@ -255,3 +255,62 @@ fn compare_native(seeds: u64, lower: fn(&mut Rng) -> u32) {
         }
     }
 }
+
+/// What one data memory holds, to tell when a kick saw it.
+fn memory_hash(memory: &VuMemory) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for word in (0..memory.data_qwords()).flat_map(|quadword| memory.read_qword(quadword)) {
+        mix(&mut hash, u64::from(word));
+    }
+    hash
+}
+
+/// `Vu::run_kicking` hands over the kicks `Vu::run` stops at, with data
+/// memory as it was then, and leaves the same unit.
+#[test]
+fn kicks_handed_over_while_running_match_stopping_at_each() {
+    let mut kicked = 0;
+    for seed in 1..=200u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let (mut vu, mut memory) = (Vu::default(), VuMemory::vu1());
+        for register in &mut vu.vf[1..] {
+            *register = std::array::from_fn(|_| (rng.below(200) as f32 - 100.0).to_bits());
+        }
+        for register in &mut vu.vi[1..] {
+            *register = rng.below(64) as u16;
+        }
+        for n in 0..PAIRS {
+            memory.write_micro_word(n * 8, native_lower(&mut rng));
+            memory.write_micro_word(n * 8 + 4, upper(&mut rng));
+        }
+        let (mut stopping, mut stopping_memory) = (vu.clone(), memory.clone());
+        for program in 0..4 {
+            let start = rng.below(PAIRS as u32 / 2);
+            vu.start(Some(start));
+            stopping.start(Some(start));
+            let budget = u64::from(1 + rng.below(2000));
+            let mut out = Vec::new();
+            let (mut kicks, mut expected) = (Vec::new(), Vec::new());
+            let mut left = budget;
+            while vu.running() && left > 0 {
+                left -= vu.run_kicking(&mut memory, left, &mut out, |memory, address| {
+                    kicks.push((address, memory_hash(memory)));
+                });
+                assert!(out.is_empty());
+            }
+            let mut left = budget;
+            while stopping.running() && left > 0 {
+                left -= stopping.run(&mut stopping_memory, left, &mut out);
+                for VuOutput::Kick(address) in out.drain(..) {
+                    expected.push((address, memory_hash(&stopping_memory)));
+                }
+            }
+            let what = format!("seed {seed} program {program}");
+            assert_eq!(kicks, expected, "{what}");
+            assert_eq!(snapshot(&vu), snapshot(&stopping), "{what}");
+            assert!(memory.data == stopping_memory.data, "{what}: data memory");
+            kicked += kicks.len();
+        }
+    }
+    assert!(kicked > 100, "the programs kick ({kicked} times)");
+}
