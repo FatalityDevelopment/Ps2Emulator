@@ -485,6 +485,38 @@ fn linked_blocks_run_without_returning() {
 }
 
 #[test]
+fn idle_loops_are_skipped_to_the_deadline() {
+    if !Recompiler::new().is_enabled() {
+        return;
+    }
+    // The kernel's idle thread: six NOPs, `B` back to the first, NOP.
+    let kernel = [0, 0, 0, 0, 0, 0, BRANCH_ALWAYS | 0xfff9, 0];
+    let mut rng = Rng(5);
+    for _ in 0..20 {
+        let ([interpreted, compiled], executed) =
+            run_both(machine(&kernel, &mut rng), 5000, &mut rng);
+        assert_same(&interpreted, &compiled, "idle loop");
+        assert!(executed > 4000, "only {executed} cycles skipped");
+    }
+    let mut recompiler = Recompiler::new();
+    let (mut ee, mut bus) = machine(&kernel, &mut rng);
+    ee.step_compiled(&mut bus, &mut recompiler, ee.cycles() + 1_000_003).unwrap();
+    assert_eq!(ee.cycles(), 1_000_003, "one call reaches the deadline");
+    assert_eq!(recompiler.entries, 0, "no native code ran");
+    assert_eq!(ee.pc(), CODE + 4 * (1_000_003 % 8));
+}
+
+#[test]
+fn only_nop_loops_closed_by_a_branch_to_their_start_are_idle() {
+    assert!(is_idle_loop(&[0, 0, BRANCH_ALWAYS | 0xfffd, 0]));
+    assert!(is_idle_loop(&[BRANCH_ALWAYS | 0xffff, 0]), "B to itself");
+    assert!(!is_idle_loop(&[0, i(0x09, 2, 2, 1), BRANCH_ALWAYS | 0xfffd, 0]), "work in the body");
+    assert!(!is_idle_loop(&[0, 0, BRANCH_ALWAYS | 0xfffe, 0]), "back into the body");
+    assert!(!is_idle_loop(&[0, 0, BRANCH_ALWAYS | 0xfffd, i(0x09, 2, 2, 1)]), "work in the slot");
+    assert!(!is_idle_loop(&[0, 0, i(0x05, 2, 0, 0xfffd), 0]), "conditional");
+}
+
+#[test]
 fn register_jumps_run_on_in_native_code() {
     let mut recompiler = Recompiler::new();
     if !recompiler.is_enabled() {
