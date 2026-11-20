@@ -157,6 +157,24 @@ struct Compiled {
     words: Box<[u32]>,
     /// Exits of blocks linked to it.
     incoming: Vec<LinkId>,
+    /// The block is an idle loop ([`is_idle_loop`]): it is never run,
+    /// [`Recompiler::run`] moves time on to the deadline instead.
+    idle: bool,
+}
+
+/// `BEQ zero, zero` (`B`) with its offset cleared.
+const BRANCH_ALWAYS: u32 = 0x1000_0000;
+
+/// Whether `words`, a block's instructions, are an idle loop: `NOP`s and a
+/// `B` back to the first one with a `NOP` in its slot, such as the
+/// kernel's idle thread (`0x81fc0`). Stepping it changes nothing but the
+/// cycle count and `pc` until an interrupt comes, which only happens at a
+/// deadline.
+fn is_idle_loop(words: &[u32]) -> bool {
+    let [body @ .., branch, 0] = words else { return false };
+    // The branch's offset counts from its slot back to the first word.
+    let back = (body.len() + 1) as u32;
+    body.iter().all(|&word| word == 0) && *branch == BRANCH_ALWAYS | (back.wrapping_neg() & 0xffff)
 }
 
 impl Default for Recompiler {
@@ -250,6 +268,23 @@ impl Recompiler {
                 // The block would return at once. The interpreter runs it
                 // up to the deadline and on to its end.
                 self.tail = true;
+                break;
+            }
+            if block.idle {
+                // Step the loop up to the deadline in one go: whole trips
+                // round it, then the rest of the budget into its body
+                // (where the interpreter would stand, possibly in the
+                // branch's delay slot). Its exits are never linked to it, so
+                // native code never runs it either.
+                let len = u64::from(block.len);
+                let into = (ee.state[BUDGET] % len) as u32;
+                ee.state[BUDGET] = 0;
+                ee.pc = pc.wrapping_add(4 * into);
+                ee.next_pc = ee.pc.wrapping_add(4);
+                if into == block.len - 1 {
+                    ee.next_pc = pc;
+                    ee.branch_pending = true;
+                }
                 break;
             }
             // Compiling may have dropped the exit's block.
@@ -410,8 +445,9 @@ impl Recompiler {
             }
             bus.watch_code_line(line);
         }
-        let words = words[..lowered.len as usize].into();
-        self.blocks.push(Compiled { id, len: lowered.len, words, incoming: Vec::new() });
+        let words: Box<[u32]> = words[..lowered.len as usize].into();
+        let idle = is_idle_loop(&words);
+        self.blocks.push(Compiled { id, len: lowered.len, words, incoming: Vec::new(), idle });
         FIRST_BLOCK + (self.blocks.len() - 1) as u32
     }
 

@@ -139,6 +139,13 @@ time there. Two skips, both after PCSX2 and both free per instruction:
   moves the EE clock to the next event.
 - **NOP loops** (`System::in_idle_loop`): each event batch checks whether
   the EE sits in a NOP-only loop closed by an unconditional branch.
+  The batch cadence (below) made that skip almost never fire in
+  gameplay, so the recompiler also handles it: a block that is such a
+  loop is never run, `Recompiler::run` moves the clock to the deadline
+  and leaves `pc` where stepping would (`is_idle_loop`). SOCOM II
+  gameplay, sampling profile of the same scene: native EE code 39.4% →
+  34.2% of samples, event batches +1.7 points; wall clock inside the
+  noise (q0→q1 −4% to +1% per interleaved round).
 
 Skipping only moves `cop0.cycle` (`Ee::skip_to`, stopping at the next
 COP0 event); everything derived from it (Count, timers, the scheduler)
