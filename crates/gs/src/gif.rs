@@ -50,7 +50,7 @@ mod packed {
 const ONE: u32 = 0x3f80_0000;
 
 /// Parser state carried across quadwords.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Gif {
     tag: Option<Tag>,
     /// Register index within the current loop.
@@ -63,8 +63,9 @@ pub(crate) struct Gif {
 }
 
 impl Gif {
-    /// Feeds one quadword, appending the resulting writes to `out`.
-    pub(crate) fn write(&mut self, qword: u128, out: &mut Vec<GifOutput>) {
+    /// Feeds one quadword, handing the resulting writes to `out` in order.
+    #[inline]
+    pub(crate) fn write(&mut self, qword: u128, out: &mut impl FnMut(GifOutput)) {
         let Some(mut tag) = self.tag else {
             self.start(qword, out);
             return;
@@ -81,13 +82,13 @@ impl Gif {
                     }
                     let register = register_at(tag.registers, self.index);
                     if register != packed::NOP {
-                        out.push(GifOutput::Register(register, half));
+                        out(GifOutput::Register(register, half));
                     }
                     self.advance(&mut tag, 1);
                 }
             }
             Format::Image => {
-                out.push(GifOutput::Image(qword));
+                out(GifOutput::Image(qword));
                 tag.loops -= 1;
             }
         }
@@ -115,7 +116,7 @@ impl Gif {
         self.eop = eop;
     }
 
-    fn start(&mut self, qword: u128, out: &mut Vec<GifOutput>) {
+    fn start(&mut self, qword: u128, out: &mut impl FnMut(GifOutput)) {
         let low = qword as u64;
         self.eop = (low >> 15) & 1 != 0;
         let loops = (low & 0x7fff) as u32;
@@ -130,7 +131,7 @@ impl Gif {
         if loops > 0 {
             self.q = ONE;
             if (low >> 46) & 1 != 0 && format == Format::Packed {
-                out.push(GifOutput::Register(reg::PRIM, (low >> 47) & 0x7ff));
+                out(GifOutput::Register(reg::PRIM, (low >> 47) & 0x7ff));
             }
         }
         let count = match ((low >> 60) & 0xf) as u32 {
@@ -151,22 +152,22 @@ impl Gif {
     }
 
     /// Unpacks one PACKED quadword for `descriptor`.
-    fn packed(&mut self, descriptor: u8, qword: u128, out: &mut Vec<GifOutput>) {
+    fn packed(&mut self, descriptor: u8, qword: u128, out: &mut impl FnMut(GifOutput)) {
         let word = |n: u32| (qword >> (32 * n)) as u32;
         let bits = |value: u32, shift: u32, mask: u32| u64::from((value >> shift) & mask);
         match descriptor {
-            packed::PRIM => out.push(GifOutput::Register(reg::PRIM, qword as u64 & 0x7ff)),
+            packed::PRIM => out(GifOutput::Register(reg::PRIM, qword as u64 & 0x7ff)),
             packed::RGBAQ => {
                 let rgba = (0..4).fold(0u64, |acc, n| acc | (bits(word(n), 0, 0xff) << (8 * n)));
-                out.push(GifOutput::Register(reg::RGBAQ, rgba | (u64::from(self.q) << 32)));
+                out(GifOutput::Register(reg::RGBAQ, rgba | (u64::from(self.q) << 32)));
             }
             packed::ST => {
                 self.q = word(2);
-                out.push(GifOutput::Register(reg::ST, qword as u64));
+                out(GifOutput::Register(reg::ST, qword as u64));
             }
             packed::UV => {
                 let uv = bits(word(0), 0, 0x3fff) | (bits(word(1), 0, 0x3fff) << 16);
-                out.push(GifOutput::Register(reg::UV, uv));
+                out(GifOutput::Register(reg::UV, uv));
             }
             packed::XYZF2 => {
                 let value = bits(word(0), 0, 0xffff)
@@ -174,19 +175,19 @@ impl Gif {
                     | (bits(word(2), 4, 0xff_ffff) << 32)
                     | (bits(word(3), 4, 0xff) << 56);
                 let register = if word(3) & (1 << 15) != 0 { reg::XYZF3 } else { reg::XYZF2 };
-                out.push(GifOutput::Register(register, value));
+                out(GifOutput::Register(register, value));
             }
             packed::XYZ2 => {
                 let value = bits(word(0), 0, 0xffff)
                     | (bits(word(1), 0, 0xffff) << 16)
                     | (u64::from(word(2)) << 32);
                 let register = if word(3) & (1 << 15) != 0 { reg::XYZ3 } else { reg::XYZ2 };
-                out.push(GifOutput::Register(register, value));
+                out(GifOutput::Register(register, value));
             }
-            packed::FOG => out.push(GifOutput::Register(reg::FOG, bits(word(3), 4, 0xff) << 56)),
+            packed::FOG => out(GifOutput::Register(reg::FOG, bits(word(3), 4, 0xff) << 56)),
             packed::AD => {
                 let register = (qword >> 64) as u8;
-                out.push(GifOutput::Register(register, qword as u64));
+                out(GifOutput::Register(register, qword as u64));
             }
             packed::NOP => {}
             // 0x6..=0x9, 0xc, 0xd: TEX0/CLAMP/XYZF3/XYZ3 take the low 64 bits.
@@ -197,7 +198,7 @@ impl Gif {
                     0xd => reg::XYZ3,
                     _ => return,
                 };
-                out.push(GifOutput::Register(register, qword as u64));
+                out(GifOutput::Register(register, qword as u64));
             }
         }
     }
@@ -227,7 +228,7 @@ pub(crate) mod tests {
         let mut gif = Gif::default();
         let mut out = Vec::new();
         for &qword in qwords {
-            gif.write(qword, &mut out);
+            gif.write(qword, &mut |item| out.push(item));
         }
         out
     }

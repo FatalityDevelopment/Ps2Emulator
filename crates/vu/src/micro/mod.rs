@@ -311,6 +311,42 @@ impl Vu {
     /// [`Vu::step`] would run it, as native code where the block has it
     /// (see `native`).
     pub fn run(&mut self, memory: &mut VuMemory, budget: u64, out: &mut Vec<VuOutput>) -> u64 {
+        self.run_until(memory, budget, out, |_, out| out.is_empty())
+    }
+
+    /// Runs up to `budget` instruction pairs like [`Vu::run`], but hands
+    /// each `XGKICK` to `kick` (with data memory as the program left it)
+    /// when it is due and runs on. The unit stays where native code keeps
+    /// it from one kick to the next, so this is the faster way to run a
+    /// program that kicks often. Returns the number of pairs executed.
+    pub fn run_kicking(
+        &mut self,
+        memory: &mut VuMemory,
+        budget: u64,
+        out: &mut Vec<VuOutput>,
+        mut kick: impl FnMut(&VuMemory, u32),
+    ) -> u64 {
+        let mut deliver = |memory: &mut VuMemory, out: &mut Vec<VuOutput>| {
+            for VuOutput::Kick(address) in out.drain(..) {
+                kick(memory, address);
+            }
+            true
+        };
+        let executed = self.run_until(memory, budget, out, &mut deliver);
+        deliver(memory, out);
+        executed
+    }
+
+    /// The loop of [`Vu::run`]: before each block, `deliver` handles the
+    /// output so far and says whether to go on.
+    #[inline(always)]
+    fn run_until(
+        &mut self,
+        memory: &mut VuMemory,
+        budget: u64,
+        out: &mut Vec<VuOutput>,
+        mut deliver: impl FnMut(&mut VuMemory, &mut Vec<VuOutput>) -> bool,
+    ) -> u64 {
         // The caches are lent to the loop so a decoded pair can be used in
         // place while the rest of the unit is modified.
         let mut cache = std::mem::take(&mut self.decoded);
@@ -326,7 +362,7 @@ impl Vu {
         if let Some(code) = native.as_deref_mut() {
             code.check_links(memory.micro_generation());
         }
-        while self.running && executed < budget && out.is_empty() {
+        while self.running && executed < budget && deliver(memory, out) {
             let pc = self.pc & mask;
             let pipeline = match &native {
                 Some(native) => native.pipeline(&self.pipeline),

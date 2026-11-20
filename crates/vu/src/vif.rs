@@ -241,15 +241,42 @@ impl Vif {
         out: &mut Vec<VifOutput>,
         from_dma: bool,
     ) {
-        self.held.extend(words);
-        self.process(vu, out, from_dma);
+        if self.held.is_empty() {
+            // The usual case: the words are processed where they are.
+            let used = self.process(words, vu, out, from_dma);
+            self.held.extend(&words[used..]);
+        } else {
+            // (Words are only held while the VIF is stalled.)
+            self.held.extend(words);
+            if !self.stall {
+                self.process_held(vu, out, from_dma);
+            }
+        }
     }
 
-    fn process(&mut self, vu: &mut VuMemory, out: &mut Vec<VifOutput>, from_dma: bool) {
+    /// Processes the words held back (after a stall).
+    fn process_held(&mut self, vu: &mut VuMemory, out: &mut Vec<VifOutput>, from_dma: bool) {
+        let held = Vec::from(std::mem::take(&mut self.held));
+        let used = self.process(&held, vu, out, from_dma);
+        self.held.extend(&held[used..]);
+    }
+
+    /// Processes `input` until it runs out or the VIF stalls. Returns the
+    /// number of words used.
+    fn process(
+        &mut self,
+        input: &[u32],
+        vu: &mut VuMemory,
+        out: &mut Vec<VifOutput>,
+        from_dma: bool,
+    ) -> usize {
+        let mut at = 0;
         while !self.stall {
+            let left = input.len() - at;
             match self.pending {
                 None => {
-                    let Some(word) = self.held.pop_front() else { break };
+                    let Some(&word) = input.get(at) else { break };
+                    at += 1;
                     self.start(word, vu, out);
                     if self.stat & stat::ER1 != 0 && from_dma {
                         self.stall = true;
@@ -264,11 +291,12 @@ impl Vif {
                     | Pending::StCol),
                     remaining,
                 )) => {
-                    let taken = remaining.min(self.held.len());
+                    let taken = remaining.min(left);
                     if taken == 0 {
                         break;
                     }
-                    self.data.extend(self.held.drain(..taken));
+                    self.data.extend_from_slice(&input[at..at + taken]);
+                    at += taken;
                     self.pending = Some((command, remaining - taken));
                     if taken == remaining {
                         self.finish(command, vu);
@@ -276,11 +304,12 @@ impl Vif {
                 }
                 // DIRECT: whole quadwords go to the GIF as they complete.
                 Some((Pending::Direct, remaining)) => {
-                    let taken = remaining.min(self.held.len());
+                    let taken = remaining.min(left);
                     if taken == 0 {
                         break;
                     }
-                    self.data.extend(self.held.drain(..taken));
+                    self.data.extend_from_slice(&input[at..at + taken]);
+                    at += taken;
                     self.pending = Some((Pending::Direct, remaining - taken));
                     let whole = self.data.len() / 4 * 4;
                     for qword in self.data[..whole].chunks_exact(4) {
@@ -294,7 +323,8 @@ impl Vif {
                     }
                 }
                 Some((command, remaining)) => {
-                    let Some(word) = self.held.pop_front() else { break };
+                    let Some(&word) = input.get(at) else { break };
+                    at += 1;
                     self.data.push(word);
                     self.pending = Some((command, remaining - 1));
                     self.stream(command, vu, out);
@@ -310,6 +340,7 @@ impl Vif {
                 self.stall = from_dma;
             }
         }
+        at
     }
 
     /// Decodes a VIFcode; commands without data complete here.
@@ -647,7 +678,7 @@ impl Vif {
             self.stat &= !stat::STALLS;
             self.stall = false;
             if cancelled {
-                self.process(vu, out, true);
+                self.process_held(vu, out, true);
                 return true;
             }
         }
