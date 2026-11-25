@@ -36,6 +36,7 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | Range | Contents |
 |---|---|
 | `0x0000_0000..0x0080_0000` | IOP RAM, 2 MiB mirrored ×4 |
+| `0x1000_0000..0x1001_0000` | DEV9: SPEED `0x00..0x100`, SMAP `0x100..0x4800` (EMAC3 `+0x1f00`, descriptors `+0x2f00`); reads 0 without `--network` |
 | `0x1d00_0000..0x1d00_0100` | SIF registers (IOP side) |
 | `0x1f80_0000..0x1f80_0400` | Scratchpad, 1 KiB |
 | `0x1f80_1070..0x1f80_107c` | IOP INTC (`I_STAT` AND-acknowledged, `I_CTRL` cleared on read) |
@@ -43,6 +44,7 @@ description: PS2 hardware overview, memory map and how this Rust emulator's crat
 | `0x1f80_1100..0x1f80_1130` | IOP timers 0–2 (16-bit) |
 | `0x1f80_1480..0x1f80_14b0` | IOP timers 3–5 (32-bit) |
 | `0x1f80_1500..0x1f80_1580` | IOP DMA channels 7–13, `DPCR2`, `DICR2` |
+| `0x1f80_146e` | `DEV9_R_REV` (`0x32`: expansion bay) |
 | `0x1f40_2000..0x1f40_2100` | CDVD (byte registers; reads have side effects) |
 | `0x1f80_8200..0x1f80_8284` | SIO2 (`DATAIN`/`FIFO` are byte ports) |
 | `0x1f90_0000..0x1f90_0800` | SPU2 (16-bit registers; core 1 at `^ 0x400`) |
@@ -117,6 +119,17 @@ crates/
              bitstream (`bitstream.rs`), MPEG-2 VLC tables (`vlc/`,
              generated from PCSX2's tables), block decode/IDCT (`mpeg.rs`),
              IDEC/BDEC/VDEC phases (`decode.rs`), CSC/PACK (`colour.rs`).
+  dev9/      ps2-dev9: the expansion-bay DEV9 (PCSX2's `DEV9.cpp`/
+             `smap.cpp`): SPEED registers and interrupt, 93C46 EEPROM
+             with the MAC (`eeprom.rs`), SMAP descriptors, FIFOs, EMAC3
+             and PHY (`smap.rs`), packet capture and filters
+             (`capture.rs`), the dissector (`dissect.rs`). Frames go
+             through a `NetBackend`; absent without one. `ps2-system`
+             maps it, runs DMA channel 8 and the IOP interrupt 13 at each
+             IOP sync (`dev9_dma.rs`).
+  net/       ps2-net: `Sockets`, a user-mode NAT on its own thread: ARP,
+             DHCP, DNS (host resolver, `dns.rs`), gateway pings, UDP
+             associations and proxied TCP (`tcp.rs`) over host sockets.
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing;
              `--window` shows the display live (`window.rs`, minifb):
              emulation on a worker thread, one field per frame offer.

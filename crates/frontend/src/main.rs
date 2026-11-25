@@ -119,6 +119,14 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(path) = &args.nvram {
         load_nvram(&mut system, path)?;
     }
+    if args.network {
+        let config = ps2_net::Config::default();
+        let backend = ps2_net::Sockets::start(config)
+            .map_err(|e| format!("cannot start the network: {e}"))?;
+        system.bus.dev9.attach(Box::new(backend));
+        let mac = system.bus.dev9.mac().map(|b| format!("{b:02x}")).join(":");
+        println!("network: adapter {mac}, NAT gateway {} (PS2 {})", config.gateway, config.ps2);
+    }
     if let Some(path) = &args.disc {
         let disc = Disc::open_iso(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let layers = disc.layer1_start().map_or(String::new(), |n| format!(", layer 1 at {n}"));
