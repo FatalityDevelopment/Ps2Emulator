@@ -10,14 +10,17 @@
 //! extensions of the PCSX2 fork Code Designer drives (`pcsx2/PINE.cpp` in
 //! FatalityDevelopment/pcsx2), with the same argument and reply layouts.
 //! Commands this emulator has no equivalent for (save states, OS thread
-//! and module lists, symbols, watchpoints, networking, the GS stream
-//! server) fail like an unrecognised opcode.
+//! and module lists, symbols, watchpoints) fail like an unrecognised
+//! opcode.
 
 use ps2_ee::{EeError, Instruction, disassemble};
 use ps2_sio2::{Button, PadInput, STICK_CENTER};
 use ps2_system::{System, bus::IOP_RAM_SIZE};
 
-use crate::debugger::{Debugger, Limiter, normalize};
+use crate::{
+    GsStream,
+    debugger::{Debugger, Limiter, normalize},
+};
 
 /// Largest request accepted (as PCSX2: 50,000 `MsgWrite64`).
 pub const MAX_REQUEST: usize = 650_000;
@@ -439,9 +442,20 @@ fn command(
             }
             reply.push(&[if pad(system, port).is_some() { CONTROLLER_DUALSHOCK2 } else { 0 }]);
         }
-        // No GS stream server: port 0 and an inactive status.
-        op::GS_STREAM_GET_PORT => reply.push(&0u16.to_le_bytes()),
-        op::GS_STREAM_GET_STATUS => reply.push(&[0; 1 + 2 + 4 + 4 + 4]),
+        // Port 0 and an inactive status when no stream server runs.
+        op::GS_STREAM_GET_PORT => {
+            let port = debugger.gs_stream.as_ref().map_or(0, GsStream::port);
+            reply.push(&port.to_le_bytes());
+        }
+        op::GS_STREAM_GET_STATUS => {
+            let stream = debugger.gs_stream.as_ref();
+            let stats = stream.map(GsStream::stats).unwrap_or_default();
+            reply.push(&[u8::from(stream.is_some())]);
+            reply.push(&stream.map_or(0, GsStream::port).to_le_bytes());
+            for value in [stats.subscribers, stats.delivered, stats.dropped] {
+                reply.push(&value.to_le_bytes());
+            }
+        }
         op::GS_STREAM_PING => {}
         op::SET_AUDIO_MUTED | op::GET_AUDIO_STATE => {
             if opcode == op::SET_AUDIO_MUTED {

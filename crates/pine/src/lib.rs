@@ -7,18 +7,22 @@
 //! - [`protocol::handle`] runs a packet's commands against the
 //!   [`ps2_system::System`] and builds the reply;
 //! - [`Debugger`] holds what clients control (pause, breakpoints, frame
-//!   advance, controller overrides) and runs the system accordingly.
+//!   advance, controller overrides) and runs the system accordingly;
+//! - [`GsStream`] pushes the displayed frame to subscribers as JPEG; PINE
+//!   reports where it listens.
 //!
 //! The emulation thread calls [`Debugger::serve`] between slices of
 //! emulation, and [`Debugger::run`] instead of [`ps2_system::System::run`].
 
 mod debugger;
+mod gs_stream;
 pub mod protocol;
 mod server;
 
 use std::time::Duration;
 
 pub use debugger::{Debugger, GameInfo, Limiter};
+pub use gs_stream::{GsStream, GsStreamStats};
 pub use server::{DEFAULT_SLOT, Endpoint, Request, Server};
 
 use ps2_system::System;
