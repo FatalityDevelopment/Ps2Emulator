@@ -1,7 +1,8 @@
 # Remote debugging and analysis for Code Designer — plan
 
 Status: **plan agreed in outline** (decisions in §7). Stage 1 (the
-engine, `crates/debug`) is implemented; nothing uses it yet. PINE
+engine, `crates/debug`) and the core of stage 2 (`crates/debug-server`,
+`--debug-server`) are implemented. PINE
 (PR #61) is paused: Code Designer's UI and Bridge are being rebuilt
 against this plan instead.
 
@@ -11,6 +12,42 @@ Stage 1 as built:
 - **Watchpoints see EE loads and stores** on the bus. They do not see
   the scratchpad (inside the core) or DMA.
 - **GS local memory and the boot ROM are read-only** in `space`.
+
+Stage 2 as built (protocol core):
+- **Schema:** `proto/ps2debug.proto` v1 defines the `Session`,
+  `Execution`, `Breakpoints`, `Memory`, `Registers`, `Code` and `Media`
+  services.
+- **Server:** `crates/debug-server`, tonic on a single-threaded Tokio
+  runtime.
+- **Frontend:** `ps2 bios|elf … --debug-server <port | addr:port>`,
+  headless or with `--window`.
+- **Not yet:** the emulator MCP server, the C# and TS clients (Code
+  Designer side), and a Cargo feature to compile the server out.
+- **Adaptive slicing:** while a client is active (a request in the last
+  250 ms), fields run in 1024 slices so requests are served promptly.
+  Otherwise a field runs in one slice, as without a server. Slicing
+  continuously cost about 34% of gameplay speed, which is why it is
+  adaptive.
+
+Stage 2 gates, measured on the development machine (Windows, i7 with
+Intel UHD 630), SOCOM II booting under `ps2 bios … --debug-server`:
+
+| Gate | Target | Measured | |
+|---|---|---|---|
+| Small read round trip, game running | < 200 µs | median 238 µs, p90 361 µs | missed by ~19% |
+| Small read round trip, paused | — | median 174 µs | |
+| 32 MiB main RAM read | < 100 ms | 114 ms (89 ms against a spin loop) | just over |
+| Listening, no client | within noise | 30 G cycles: 55.9 s vs 58.4 s without the server | passes |
+| Server off | identical | the run path is unchanged (`--icount` needs valgrind, not on this machine) | |
+
+For comparison, a raw TCP echo round trip on the same machine is 74 µs.
+About 100 µs goes to gRPC (HTTP/2, Tokio) and the hand-off to the
+emulation thread.
+
+Options, decision pending:
+- accept these numbers;
+- batch small reads (a `ReadMany`);
+- the planned fallback, a raw TCP front end for the same schema.
 
 ## Goal
 
