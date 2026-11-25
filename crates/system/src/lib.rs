@@ -5,6 +5,7 @@ pub mod bios;
 pub mod bus;
 mod cdvd_dma;
 mod counter;
+mod dev9_dma;
 pub mod dmac;
 pub mod dve;
 mod ee_dma;
