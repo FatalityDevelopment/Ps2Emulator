@@ -295,6 +295,10 @@ message PointList {
 
 service Memory {
   rpc Read(ReadRequest) returns (ReadReply);
+  // Many reads in one round trip, all from the same moment of emulation
+  // (memory views, watch lists, structure dumps). Replies are in request
+  // order; each is partial on its own as Read's are.
+  rpc ReadMany(ReadManyRequest) returns (ReadManyReply);
   rpc Write(WriteRequest) returns (WriteReply);
 }
 
@@ -309,6 +313,16 @@ message ReadReply {
   bytes data = 1;
   // Set when the range ran into unmapped memory at this offset.
   optional uint64 unmapped_at = 2;
+}
+
+message ReadManyRequest {
+  // At most 65536 reads, their lengths summing to less than the message
+  // limit.
+  repeated ReadRequest reads = 1;
+}
+
+message ReadManyReply {
+  repeated ReadReply replies = 1;
 }
 
 message WriteRequest {
