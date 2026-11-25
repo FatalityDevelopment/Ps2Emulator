@@ -52,6 +52,10 @@ fn run(args: &Args) -> Result<(), String> {
         bench_vu(args.steps);
         return Ok(());
     }
+    // Standard output belongs to the MCP protocol: print nothing else.
+    if let Command::Mcp { attach, readonly } = &args.command {
+        return ps2_mcp::run_stdio(attach, *readonly);
+    }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
         Command::Elf { path, bios } => {
@@ -66,7 +70,9 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
-        Command::BenchGs { .. } | Command::BenchVu => unreachable!("handled above"),
+        Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
+            unreachable!("handled above")
+        }
     };
     if args.interpreter {
         system.set_recompiler(false);
@@ -136,7 +142,9 @@ fn run(args: &Args) -> Result<(), String> {
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs { .. } | Command::BenchVu => None,
+            Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
+                None
+            }
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name, session)?;
