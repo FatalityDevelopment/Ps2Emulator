@@ -1,0 +1,15 @@
+[package]
+name = "ps2-debug"
+description = "Debugger engine for the PS2 emulator: execution control, breakpoints, watchpoints, state access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-ee = { path = "../ee" }
+ps2-system = { path = "../system" }
+
+[lints]
+workspace = true
