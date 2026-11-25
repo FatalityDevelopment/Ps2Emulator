@@ -1159,6 +1159,7 @@ dependencies = [
  "ps2-gpu",
  "ps2-gs",
  "ps2-mcp",
+ "ps2-net",
  "ps2-sio2",
  "ps2-system",
  "ps2-vu",
@@ -1255,6 +1256,13 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+]
+
+[[package]]
+name = "ps2-net"
+version = "0.1.0"
+dependencies = [
+ "ps2-dev9",
 ]
 
 [[package]]
