@@ -170,11 +170,13 @@ impl Ee {
         self.pair(LO_SLOT)
     }
 
-    pub(crate) fn set_hi(&mut self, value: u128) {
+    /// Sets `HI` (and `HI1`).
+    pub fn set_hi(&mut self, value: u128) {
         self.set_pair(HI_SLOT, value);
     }
 
-    pub(crate) fn set_lo(&mut self, value: u128) {
+    /// Sets `LO` (and `LO1`).
+    pub fn set_lo(&mut self, value: u128) {
         self.set_pair(LO_SLOT, value);
     }
 
