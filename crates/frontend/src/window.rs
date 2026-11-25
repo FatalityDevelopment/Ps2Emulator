@@ -32,6 +32,7 @@ use std::{
 };
 
 use minifb::{Key, ScaleMode, Window, WindowOptions};
+use ps2_debug_server::Session;
 use ps2_ee::EeError;
 use ps2_system::System;
 
@@ -77,8 +78,14 @@ pub(crate) struct Outcome {
 }
 
 /// Runs `system` for up to `steps` EE cycles while showing its
-/// display in a window titled `name`.
-pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, String> {
+/// display in a window titled `name`, under `session` if a debug server
+/// was asked for.
+pub(crate) fn run(
+    system: System,
+    steps: u64,
+    name: &str,
+    session: Option<Session>,
+) -> Result<Outcome, String> {
     let options = WindowOptions {
         resize: true,
         scale_mode: ScaleMode::AspectRatioStretch,
@@ -100,7 +107,7 @@ pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, Str
         let (stop, pad) = (Arc::clone(&stop), Arc::clone(&pad));
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulate(system, steps, &stop, &pad, &sender, &console_sender))
+            .spawn(move || emulate(system, steps, &stop, &pad, &sender, &console_sender, session))
             .map_err(|e| format!("cannot start the emulator thread: {e}"))?
     };
 
@@ -199,6 +206,7 @@ fn emulate(
     pad: &SharedPad,
     sender: &SyncSender<Update>,
     console: &Sender<(Source, Vec<u8>)>,
+    mut session: Option<Session>,
 ) -> Outcome {
     let field = system.timing().field_cycles;
     let start = system.ee.cycles();
@@ -213,10 +221,13 @@ fn emulate(
         if let Some(port) = system.bus.sio2.pad_mut(0) {
             port.input = pad.take();
         }
-        result = system.run(chunk);
+        result = match session.as_mut() {
+            Some(session) => session.run_field(&mut system, chunk, stop),
+            None => system.run(chunk),
+        };
         remaining -= chunk;
         fields += 1;
-        stream_console(&mut system, console);
+        stream_console(&mut system, console, session.as_ref());
         let update = Update {
             frame: system.bus.gs.frame().map(|frame| Image {
                 width: frame.width as usize,
@@ -251,11 +262,18 @@ fn emulate(
 
 /// Prints console text produced since the last call and sends it to the
 /// console window.
-fn stream_console(system: &mut System, console: &Sender<(Source, Vec<u8>)>) {
+fn stream_console(
+    system: &mut System,
+    console: &Sender<(Source, Vec<u8>)>,
+    session: Option<&Session>,
+) {
     let ee = system.bus.take_console_output();
     let iop = system.bus.iop_console.take();
     if ee.is_empty() && iop.is_empty() {
         return;
+    }
+    if let Some(session) = session {
+        session.console(&ee, &iop);
     }
     {
         let mut out = std::io::stdout().lock();

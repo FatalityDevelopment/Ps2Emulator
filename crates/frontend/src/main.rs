@@ -10,10 +10,14 @@ mod input;
 mod repl;
 mod window;
 
-use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
+use std::{
+    collections::VecDeque, io::Write, path::Path, process::ExitCode, sync::atomic::AtomicBool,
+    time::Instant,
+};
 
 use args::{Args, Command};
 use ps2_cdvd::Disc;
+use ps2_debug_server::Session;
 use ps2_ee::{Bus, Instruction, disassemble};
 use ps2_gs::renderer::Renderer;
 use ps2_sio2::MemoryCard;
@@ -120,16 +124,34 @@ fn run(args: &Args) -> Result<(), String> {
         );
         system.bus.cdvd.insert_disc(disc);
     }
+    let session = match args.debug_server {
+        Some(addr) => {
+            let session =
+                Session::start(addr).map_err(|e| format!("debug server on {addr}: {e}"))?;
+            println!("debug server: listening on {}", session.server.local_addr());
+            Some(session)
+        }
+        None => None,
+    };
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
             Command::Bench | Command::BenchGs { .. } | Command::BenchVu => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let outcome = window::run(system, args.steps, &name)?;
+        let outcome = window::run(system, args.steps, &name, session)?;
         system = outcome.system;
         report(&mut system, outcome.executed, outcome.seconds, &VecDeque::new());
         if let Err(error) = outcome.result {
+            println!("stopped: {error}");
+        }
+    } else if let Some(mut session) = session {
+        let started = Instant::now();
+        let start_cycles = system.ee.cycles();
+        let result = run_debugged(&mut system, args.steps, &mut session);
+        let executed = system.ee.cycles() - start_cycles;
+        report(&mut system, executed, started.elapsed().as_secs_f64(), &VecDeque::new());
+        if let Err(error) = result {
             println!("stopped: {error}");
         }
     } else {
@@ -317,6 +339,33 @@ fn execute(system: &mut System, args: &Args) {
     }
     if let Err(error) = result {
         println!("stopped: {error}");
+    }
+}
+
+/// Runs field by field under a debug session for up to `steps` EE cycles,
+/// printing console text as it comes (and sending it to subscribers).
+fn run_debugged(
+    system: &mut System,
+    steps: u64,
+    session: &mut Session,
+) -> Result<(), ps2_ee::EeError> {
+    let field = system.timing().field_cycles;
+    let start = system.ee.cycles();
+    let never = AtomicBool::new(false);
+    loop {
+        let executed = system.ee.cycles() - start;
+        if executed >= steps {
+            return Ok(());
+        }
+        session.run_field(system, field.min(steps - executed), &never)?;
+        let (ee, iop) = (system.bus.take_console_output(), system.bus.iop_console.take());
+        if !ee.is_empty() || !iop.is_empty() {
+            let mut out = std::io::stdout().lock();
+            // Console output is best effort: a closed stdout must not stop emulation.
+            let _ =
+                out.write_all(&ee).and_then(|()| out.write_all(&iop)).and_then(|()| out.flush());
+            session.console(&ee, &iop);
+        }
     }
 }
 
