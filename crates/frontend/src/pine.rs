@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use ps2_ee::EeError;
-use ps2_pine::{Debugger, Endpoint, GameInfo, Limiter, Server};
+use ps2_pine::{Debugger, Endpoint, GameInfo, GsStream, Limiter, Server};
 use ps2_system::System;
 
 /// How long a paused emulator waits for a request before checking on the
@@ -33,6 +33,14 @@ impl Pine {
             .unwrap_or_default();
         let mut debugger = Debugger::default();
         debugger.game = GameInfo { title: title.to_owned(), serial, ..GameInfo::default() };
+        // As in PCSX2, the GS stream comes up with PINE, which advertises it.
+        match GsStream::start(0) {
+            Ok(stream) => {
+                println!("GS stream: listening on 127.0.0.1:{}", stream.port());
+                debugger.gs_stream = Some(stream);
+            }
+            Err(error) => println!("GS stream: not available ({error})"),
+        }
         Ok(Self { server, debugger })
     }
 
@@ -46,8 +54,19 @@ impl Pine {
         let ran = system.ee.cycles() - start;
         if ran >= cycles {
             self.debugger.field_done();
+            self.stream_frame(system);
         }
         (result, ran)
+    }
+
+    /// Sends the displayed frame to GS stream subscribers, if there are any.
+    fn stream_frame(&self, system: &mut System) {
+        let Some(stream) = self.debugger.gs_stream.as_ref() else { return };
+        if stream.has_subscribers() {
+            if let Some(frame) = system.bus.gs.frame() {
+                stream.deliver(frame.width, frame.height, frame.rgba);
+            }
+        }
     }
 
     /// Whether the client asked to run faster than the console.

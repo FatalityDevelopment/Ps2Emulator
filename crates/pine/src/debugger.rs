@@ -10,6 +10,8 @@ use ps2_ee::EeError;
 use ps2_sio2::{PadInput, STICK_CENTER};
 use ps2_system::System;
 
+use crate::GsStream;
+
 /// How often [`Debugger::fps`] is refreshed.
 const FPS_WINDOW: Duration = Duration::from_millis(500);
 
@@ -91,6 +93,8 @@ pub struct Debugger {
     pub limiter: Limiter,
     /// Audio output muted by the client.
     pub muted: bool,
+    /// The GS stream server PINE advertises, if one runs.
+    pub gs_stream: Option<GsStream>,
     fps: f32,
     window: (Instant, u32),
 }
@@ -109,6 +113,7 @@ impl Default for Debugger {
             game: GameInfo::default(),
             limiter: Limiter::default(),
             muted: false,
+            gs_stream: None,
             fps: 0.0,
             window: (Instant::now(), 0),
         }

@@ -252,3 +252,22 @@ fn disassembly_and_frame_advance() {
     debugger.field_done();
     assert!(debugger.paused());
 }
+
+#[test]
+fn gs_stream_messages_report_the_server() {
+    let (mut system, mut debugger) = (system(), Debugger::default());
+    let inactive =
+        ok(&mut system, &mut debugger, &[&[op::GS_STREAM_GET_PORT], &[op::GS_STREAM_GET_STATUS]]);
+    assert_eq!(inactive, [0; 2 + 15]);
+    debugger.gs_stream = Some(GsStream::start(0).unwrap());
+    let port = debugger.gs_stream.as_ref().unwrap().port();
+    let active = ok(
+        &mut system,
+        &mut debugger,
+        &[&[op::GS_STREAM_GET_PORT], &[op::GS_STREAM_GET_STATUS], &[op::GS_STREAM_PING]],
+    );
+    assert_eq!(&active[..2], &port.to_le_bytes());
+    assert_eq!(active[2], 1, "active");
+    assert_eq!(&active[3..5], &port.to_le_bytes());
+    assert_eq!(&active[5..], &[0; 12], "no subscribers or frames yet");
+}
