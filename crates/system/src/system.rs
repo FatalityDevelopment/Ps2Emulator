@@ -12,6 +12,7 @@ use crate::{
     intc::Interrupt,
     iop_bus::IopBus,
     iop_intc::IopInterrupt,
+    observe::{AccessObserver, Observed},
     scheduler::Event,
 };
 
@@ -100,6 +101,18 @@ impl System {
         }
         self.bus.now = now;
         self.ee.step(&mut self.bus)
+    }
+
+    /// Like [`System::step`], reporting the instruction's bus accesses to
+    /// `observer` (debugger watchpoints). A separate path: `step` and
+    /// [`System::run`] are unaffected.
+    pub fn step_observed<O: AccessObserver>(&mut self, observer: &mut O) -> Result<(), EeError> {
+        let mut now = self.ee.cycles();
+        if now >= self.bus.scheduler.next_deadline() {
+            now = self.run_events(now);
+        }
+        self.bus.now = now;
+        self.ee.step(&mut Observed { bus: &mut self.bus, observer })
     }
 
     /// Display timing: field and vertical blank lengths in EE cycles.

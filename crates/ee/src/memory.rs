@@ -129,6 +129,17 @@ impl Ee {
         }
     }
 
+    /// The physical address virtual `vaddr` maps to, as loads and stores
+    /// translate it, or `None` for the scratchpad (inside the core, never
+    /// on the bus). For debuggers, which match breakpoints and watch
+    /// ranges across aliases such as KSEG0 and KSEG1.
+    pub fn physical_address(&self, vaddr: u32) -> Option<u32> {
+        match self.translate(vaddr) {
+            Target::Scratchpad(_) => None,
+            Target::Physical(paddr) => Some(paddr),
+        }
+    }
+
     debug_access!(u16, debug_read16, debug_write16);
     debug_access!(u32, debug_read32, debug_write32);
     debug_access!(u64, debug_read64, debug_write64);
