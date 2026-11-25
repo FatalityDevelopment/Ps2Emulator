@@ -43,6 +43,7 @@ ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
          [--press cross@21g,start@25g]           # scripted port 1 taps (headless runs)
          [--window]                              # live display at console speed, keyboard/virtual controller
          [--interactive]                         # commands on stdin (run, tap, shot, hot, ...; see repl.rs)
+         [--pine] [--pine-slot N]                # serve PINE so PCSX2 tools (Code Designer) can attach
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 ps2 bench-gs [--steps FRAMES]                    # GS rasterizer throughput (ns/pixel)
@@ -59,6 +60,22 @@ are saved on exit. Counts accept `_` separators and `k`/`m`/`g` suffixes;
 `--steps` and `run` count EE cycles (one per instruction, plus the idle
 time that is skipped).
 
+### Code Designer and other PINE tools
+
+`--pine` serves PINE, the IPC protocol PCSX2 exposes, including the
+debugger extensions of the PCSX2 build Code Designer uses: memory reads and
+writes, pause/resume/step, breakpoints, registers, disassembly, frame
+advance and controller input. It listens where PCSX2 does (TCP
+`127.0.0.1:28011` on Windows, `$XDG_RUNTIME_DIR/pcsx2.sock` elsewhere), so
+Code Designer's PCSX2 mode (`--pcsx2`) connects to it unchanged:
+
+```sh
+ps2 bios scph39001.bin --disc game.iso --window --pine
+```
+
+Save states, OS thread/module lists, symbols, watchpoints and networking
+are not available and fail as PCSX2 does for unknown messages.
+
 ## Layout
 
 ```
@@ -72,6 +89,7 @@ crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/ipu       ps2-ipu — image processing unit (MPEG decoder)
 crates/jit       ps2-jit — native code backend (x86-64); the only crate with unsafe code
+crates/pine      ps2-pine — PINE server (PCSX2's IPC protocol) for tools like Code Designer
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
                  sample-profile.py — sampling profiler for Windows

@@ -494,6 +494,7 @@ dependencies = [
  "ps2-ee",
  "ps2-gpu",
  "ps2-gs",
+ "ps2-pine",
  "ps2-sio2",
  "ps2-system",
  "ps2-vu",

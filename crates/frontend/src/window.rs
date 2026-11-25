@@ -39,6 +39,7 @@ use crate::{
     console::{ConsoleWindow, Source},
     controller::{self, Controller},
     input::{STICKS_CENTERED, SharedPad},
+    pine::Pine,
 };
 
 /// Initial window size (the OSD's display size).
@@ -78,7 +79,15 @@ pub(crate) struct Outcome {
 
 /// Runs `system` for up to `steps` EE cycles while showing its
 /// display in a window titled `name`.
-pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, String> {
+///
+/// With `pine`, clients are served between fields and may pause, step or
+/// speed up emulation.
+pub(crate) fn run(
+    system: System,
+    steps: u64,
+    name: &str,
+    pine: Option<Pine>,
+) -> Result<Outcome, String> {
     let options = WindowOptions {
         resize: true,
         scale_mode: ScaleMode::AspectRatioStretch,
@@ -100,7 +109,7 @@ pub(crate) fn run(system: System, steps: u64, name: &str) -> Result<Outcome, Str
         let (stop, pad) = (Arc::clone(&stop), Arc::clone(&pad));
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulate(system, steps, &stop, &pad, &sender, &console_sender))
+            .spawn(move || emulate(system, steps, pine, &stop, &pad, &sender, &console_sender))
             .map_err(|e| format!("cannot start the emulator thread: {e}"))?
     };
 
@@ -195,6 +204,7 @@ fn show(
 fn emulate(
     mut system: System,
     steps: u64,
+    mut pine: Option<Pine>,
     stop: &AtomicBool,
     pad: &SharedPad,
     sender: &SyncSender<Update>,
@@ -213,8 +223,22 @@ fn emulate(
         if let Some(port) = system.bus.sio2.pad_mut(0) {
             port.input = pad.take();
         }
-        result = system.run(chunk);
-        remaining -= chunk;
+        let ran = match pine.as_mut() {
+            Some(pine) => {
+                let ran;
+                (result, ran) = pine.slice(&mut system, chunk);
+                ran
+            }
+            None => {
+                result = system.run(chunk);
+                chunk
+            }
+        };
+        if ran == 0 {
+            // Paused by a PINE client: nothing new to show or pace.
+            continue;
+        }
+        remaining = remaining.saturating_sub(ran);
         fields += 1;
         stream_console(&mut system, console);
         let update = Update {
@@ -234,6 +258,10 @@ fn emulate(
         // A full channel means the window has not shown the last frame
         // yet; drop this one rather than wait.
         let _ = sender.try_send(update);
+        if pine.as_ref().is_some_and(Pine::unthrottled) {
+            due = Instant::now();
+            continue;
+        }
         due += field_time;
         let now = Instant::now();
         match due.checked_duration_since(now) {

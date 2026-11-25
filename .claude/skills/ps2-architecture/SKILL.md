@@ -117,6 +117,13 @@ crates/
              bitstream (`bitstream.rs`), MPEG-2 VLC tables (`vlc/`,
              generated from PCSX2's tables), block decode/IDCT (`mpeg.rs`),
              IDEC/BDEC/VDEC phases (`decode.rs`), CSC/PACK (`colour.rs`).
+  pine/      ps2-pine: PINE server for PCSX2 tools (Code Designer):
+             `protocol.rs` (upstream opcodes 0x00-0x0f plus the
+             FatalityDevelopment/pcsx2 debugger extensions up to 0x46,
+             same layouts), `debugger.rs` (pause, breakpoints, frame
+             advance, pad overrides; `Debugger::run` interprets only
+             while breakpoints exist), `server.rs` (TCP on Windows, Unix
+             socket elsewhere, packets handed to the emulation thread).
   frontend/  ps2: CLI binary — `bios`, `elf`, `bench` commands, tracing;
              `--window` shows the display live (`window.rs`, minifb):
              emulation on a worker thread, one field per frame offer.
