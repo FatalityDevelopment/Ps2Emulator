@@ -258,8 +258,29 @@ impl Breakpoints for Service {
     }
 }
 
-/// Space for the reply's framing around the data.
+/// Space for the reply's framing around the data (per read).
 const READ_OVERHEAD: u64 = 64;
+/// Most reads in one `ReadMany`.
+const MAX_BATCH: usize = 65536;
+
+/// One read, as `Read` and each `ReadMany` item reply.
+fn read(
+    system: &mut ps2_system::System,
+    space: AddressSpace,
+    offset: u64,
+    length: u64,
+) -> proto::ReadReply {
+    let mut data = vec![0; length as usize];
+    let unmapped_at = match space::read(system, space, offset, &mut data) {
+        Ok(()) => None,
+        Err(MemoryError::Unmapped { offset: at }) => {
+            data.truncate((at - offset) as usize);
+            Some(at)
+        }
+        Err(MemoryError::ReadOnly) => unreachable!("reads are never refused as read-only"),
+    };
+    proto::ReadReply { data, unmapped_at }
+}
 
 #[tonic::async_trait]
 impl Memory for Service {
@@ -269,25 +290,37 @@ impl Memory for Service {
         if request.length > MAX_MESSAGE_BYTES as u64 - READ_OVERHEAD {
             return Err(Status::invalid_argument("read longer than the largest message"));
         }
-        let offset = request.offset;
-        let reply = self
+        let (offset, length) = (request.offset, request.length);
+        let reply = self.host.call(move |system, _| read(system, space, offset, length)).await?;
+        Ok(Response::new(reply))
+    }
+
+    async fn read_many(
+        &self,
+        request: Request<proto::ReadManyRequest>,
+    ) -> Reply<proto::ReadManyReply> {
+        let reads = request.into_inner().reads;
+        if reads.len() > MAX_BATCH {
+            return Err(Status::invalid_argument("more reads than a batch holds"));
+        }
+        let total = reads.iter().fold(0u64, |sum, r| sum.saturating_add(r.length + READ_OVERHEAD));
+        if total > MAX_MESSAGE_BYTES as u64 {
+            return Err(Status::invalid_argument("reads longer than the largest message"));
+        }
+        let reads = reads
+            .into_iter()
+            .map(|r| Ok((convert::space_from_wire(r.space)?, r.offset, r.length)))
+            .collect::<Result<Vec<_>, Status>>()?;
+        let replies = self
             .host
             .call(move |system, _| {
-                let mut data = vec![0; request.length as usize];
-                let unmapped_at = match space::read(system, space, offset, &mut data) {
-                    Ok(()) => None,
-                    Err(MemoryError::Unmapped { offset: at }) => {
-                        data.truncate((at - offset) as usize);
-                        Some(at)
-                    }
-                    Err(MemoryError::ReadOnly) => {
-                        unreachable!("reads are never refused as read-only")
-                    }
-                };
-                proto::ReadReply { data, unmapped_at }
+                reads
+                    .into_iter()
+                    .map(|(space, offset, length)| read(system, space, offset, length))
+                    .collect()
             })
             .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(proto::ReadManyReply { replies }))
     }
 
     async fn write(&self, request: Request<proto::WriteRequest>) -> Reply<proto::WriteReply> {

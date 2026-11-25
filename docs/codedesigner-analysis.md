@@ -34,7 +34,8 @@ Intel UHD 630), SOCOM II booting under `ps2 bios … --debug-server`:
 
 | Gate | Target | Measured | |
 |---|---|---|---|
-| Small read round trip, game running | < 200 µs | median 238 µs, p90 361 µs | missed by ~19% |
+| Small read round trip, game running | < 200 µs | median 238–330 µs across runs | missed |
+| 256 small reads in one `ReadMany`, game running | — | median 549 µs per call, 2.1 µs per read | |
 | Small read round trip, paused | — | median 174 µs | |
 | 32 MiB main RAM read | < 100 ms | 114 ms (89 ms against a spin loop) | just over |
 | Listening, no client | within noise | 30 G cycles: 55.9 s vs 58.4 s without the server | passes |
@@ -44,10 +45,13 @@ For comparison, a raw TCP echo round trip on the same machine is 74 µs.
 About 100 µs goes to gRPC (HTTP/2, Tokio) and the hand-off to the
 emulation thread.
 
-Options, decision pending:
-- accept these numbers;
-- batch small reads (a `ReadMany`);
-- the planned fallback, a raw TCP front end for the same schema.
+Decision: batch instead of shaving the single round trip.
+- `Memory.ReadMany` serves many reads in one round trip, all from the
+  same moment of emulation.
+- Memory views, watch lists and structure dumps use it, so their cost is
+  one round trip per refresh, not one per value.
+- A raw TCP front end stays possible: the schema and engine do not depend
+  on gRPC.
 
 ## Goal
 

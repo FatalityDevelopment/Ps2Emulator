@@ -190,3 +190,40 @@ fn breakpoints_watchpoints_and_disassembly() {
         assert!(!session.status(proto::StatusRequest {}).await.unwrap().into_inner().armed);
     });
 }
+
+#[test]
+fn read_many_batches_reads_in_order() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut memory = MemoryClient::connect(emulator.url()).await.unwrap();
+        let read = |space: AddressSpace, offset, length| proto::ReadRequest {
+            space: space.into(),
+            offset,
+            length,
+        };
+        let write = proto::WriteRequest {
+            space: AddressSpace::IopRam.into(),
+            offset: 0x200,
+            data: vec![9, 8, 7],
+        };
+        memory.write(write).await.unwrap();
+        let reads = vec![
+            read(AddressSpace::EeVirtual, u64::from(MAIN), 4),
+            read(AddressSpace::IopRam, 0x200, 3),
+            read(AddressSpace::EeRam, (32 << 20) - 1, 4),
+        ];
+        let replies =
+            memory.read_many(proto::ReadManyRequest { reads }).await.unwrap().into_inner().replies;
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0].data, common::PROGRAM[0].to_le_bytes());
+        assert_eq!(replies[1].data, [9, 8, 7]);
+        assert_eq!((replies[2].data.len(), replies[2].unmapped_at), (1, Some(32 << 20)));
+
+        let bad = vec![read(AddressSpace::EeRam, 0, 4), read(AddressSpace::Unspecified, 0, 4)];
+        let refused = memory.read_many(proto::ReadManyRequest { reads: bad }).await;
+        assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+        let huge = vec![read(AddressSpace::EeRam, 0, 32 << 20); 3];
+        let refused = memory.read_many(proto::ReadManyRequest { reads: huge }).await;
+        assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument, "over the message limit");
+    });
+}
