@@ -1,8 +1,9 @@
 # Remote debugging and analysis for Code Designer — plan
 
 Status: **plan agreed in outline** (decisions in §7). Stage 1 (the
-engine, `crates/debug`) and the core of stage 2 (`crates/debug-server`,
-`--debug-server`) are implemented. PINE
+engine, `crates/debug`) and stage 2's protocol core (`crates/debug-server`,
+`--debug-server`) and stdio emulator MCP server (`crates/mcp`, `ps2 mcp`)
+are implemented. PINE
 (PR #61) is paused: Code Designer's UI and Bridge are being rebuilt
 against this plan instead.
 
@@ -21,8 +22,23 @@ Stage 2 as built (protocol core):
   runtime.
 - **Frontend:** `ps2 bios|elf … --debug-server <port | addr:port>`,
   headless or with `--window`.
-- **Not yet:** the emulator MCP server, the C# and TS clients (Code
-  Designer side), and a Cargo feature to compile the server out.
+- **Emulator MCP server:** `crates/mcp`, `ps2 mcp [--attach addr]
+  [--readonly]`, on stdio. It is a gRPC client of the debug server. Its
+  16 tools cover:
+  - status;
+  - pause, resume, step, run to, and waiting for a pause;
+  - memory: hex dumps, batched value reads, writes;
+  - registers, read and written;
+  - disassembly;
+  - breakpoints and watchpoints, listed and removed.
+
+  `--readonly` leaves out the tools that write memory or registers.
+  Tools are written by hand for now; generating them from schema
+  annotations, as planned, can come once the schema settles.
+- **Not yet:**
+  - MCP over HTTP (`/mcp` on the debug server);
+  - the C# and TS clients (Code Designer side);
+  - a Cargo feature to compile the server out.
 - **Adaptive slicing:** while a client is active (a request in the last
   250 ms), fields run in 1024 slices so requests are served promptly.
   Otherwise a field runs in one slice, as without a server. Slicing
