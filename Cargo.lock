@@ -978,6 +978,7 @@ dependencies = [
  "font8x8",
  "minifb",
  "ps2-cdvd",
+ "ps2-debug-server",
  "ps2-ee",
  "ps2-gpu",
  "ps2-gs",
