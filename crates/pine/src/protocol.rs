@@ -13,6 +13,7 @@
 //! and module lists, symbols, watchpoints) fail like an unrecognised
 //! opcode.
 
+use ps2_dev9::{CaptureFilter, DirectionFilter, Protocol};
 use ps2_ee::{EeError, Instruction, disassemble};
 use ps2_sio2::{Button, PadInput, STICK_CENTER};
 use ps2_system::{System, bus::IOP_RAM_SIZE};
@@ -70,6 +71,14 @@ pub mod op {
     pub const PAD_SET_ANALOG: u8 = 0x35;
     pub const PAD_SET_STATE: u8 = 0x36;
     pub const PAD_GET_TYPE: u8 = 0x37;
+    pub const NET_GET_STATUS: u8 = 0x38;
+    pub const NET_CAPTURE: u8 = 0x39;
+    pub const NET_RECV_CAPTURE: u8 = 0x3a;
+    pub const NET_INJECT: u8 = 0x3b;
+    pub const NET_INJECT_TX: u8 = 0x3c;
+    pub const NET_DISASSEMBLE: u8 = 0x3d;
+    pub const NET_SET_FILTER: u8 = 0x3e;
+    pub const NET_GET_STATS: u8 = 0x3f;
     pub const GS_STREAM_GET_PORT: u8 = 0x40;
     pub const GS_STREAM_GET_STATUS: u8 = 0x41;
     pub const GS_STREAM_PING: u8 = 0x42;
@@ -225,6 +234,88 @@ impl Reply {
         self.push(text.as_bytes());
         self.push(&[0]);
     }
+}
+
+/// Runs a network command (`MsgNet*`) against the DEV9 adapter.
+fn network(
+    opcode: u8,
+    args: &mut Arguments<'_>,
+    reply: &mut Reply,
+    system: &mut System,
+) -> Result<(), Failure> {
+    let dev9 = &mut system.bus.dev9;
+    match opcode {
+        op::NET_GET_STATUS => {
+            reply.push(&[u8::from(dev9.enabled()), dev9.api()]);
+            reply.push(&dev9.mac());
+            reply.push(&dev9.ip());
+        }
+        op::NET_CAPTURE => {
+            let enable = args.u8()? != 0;
+            let direction = DirectionFilter::from_byte(args.u8()?);
+            let limit = args.u16()?;
+            if enable {
+                dev9.capture.enable(direction, limit);
+            } else {
+                dev9.capture.disable();
+            }
+        }
+        op::NET_RECV_CAPTURE => {
+            let max = args.u16()?;
+            let count_at = reply.bytes.len();
+            reply.push(&[0, 0]);
+            let mut count = 0u16;
+            // Frames that would overflow the reply stay queued.
+            while count < max {
+                let Some(packet) = dev9.capture.oldest() else { break };
+                if reply.bytes.len() + 11 + packet.data.len() > MAX_REPLY {
+                    break;
+                }
+                let packet = dev9.capture.take_oldest().expect("just seen");
+                reply.push(&[packet.direction as u8]);
+                reply.push(&packet.timestamp_us.to_le_bytes());
+                reply.push(&(packet.data.len() as u16).to_le_bytes());
+                reply.push(&packet.data);
+                count += 1;
+            }
+            reply.bytes[count_at..count_at + 2].copy_from_slice(&count.to_le_bytes());
+        }
+        op::NET_INJECT | op::NET_INJECT_TX | op::NET_DISASSEMBLE => {
+            let length = args.u16()?;
+            let frame = args.take(usize::from(length))?;
+            match opcode {
+                op::NET_INJECT => reply.push(&[u8::from(dev9.inject_rx(frame))]),
+                op::NET_INJECT_TX => reply.push(&[u8::from(dev9.inject_tx(frame))]),
+                _ => {
+                    let text = ps2_dev9::dissect(frame);
+                    let text = &text.as_bytes()[..text.len().min(0xffff)];
+                    reply.push(&(text.len() as u16).to_le_bytes());
+                    reply.push(text);
+                }
+            }
+        }
+        op::NET_SET_FILTER => {
+            let filter = match args.u8()? {
+                1 => CaptureFilter::Protocol(Protocol::from_byte(args.u8()?)),
+                2 => CaptureFilter::Port(args.u16()?),
+                3 => CaptureFilter::Ip(args.array()?),
+                // Type 0 and unknown types: no filter.
+                _ => CaptureFilter::None,
+            };
+            dev9.capture.set_filter(filter);
+        }
+        op::NET_GET_STATS => {
+            let stats = dev9.capture.stats();
+            reply.push(&stats.tx_packets.to_le_bytes());
+            reply.push(&stats.rx_packets.to_le_bytes());
+            reply.push(&stats.tx_bytes.to_le_bytes());
+            reply.push(&stats.rx_bytes.to_le_bytes());
+            reply.push(&stats.queued.to_le_bytes());
+            reply.push(&stats.dropped.to_le_bytes());
+        }
+        _ => unreachable!("network opcodes only"),
+    }
+    Ok(())
 }
 
 /// The reply to a failed packet.
@@ -442,6 +533,7 @@ fn command(
             }
             reply.push(&[if pad(system, port).is_some() { CONTROLLER_DUALSHOCK2 } else { 0 }]);
         }
+        op::NET_GET_STATUS..=op::NET_GET_STATS => network(opcode, args, reply, system)?,
         // Port 0 and an inactive status when no stream server runs.
         op::GS_STREAM_GET_PORT => {
             let port = debugger.gs_stream.as_ref().map_or(0, GsStream::port);
