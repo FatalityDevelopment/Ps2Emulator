@@ -12,6 +12,7 @@ ps2-ee = { path = "../ee" }
 ps2-cdvd = { path = "../cdvd" }
 ps2-gs = { path = "../gs" }
 ps2-gpu = { path = "../gpu" }
+ps2-pine = { path = "../pine" }
 ps2-vu = { path = "../vu" }
 ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }

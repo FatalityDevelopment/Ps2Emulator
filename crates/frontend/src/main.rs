@@ -7,6 +7,7 @@ mod bench_vu;
 mod console;
 mod controller;
 mod input;
+mod pine;
 mod repl;
 mod window;
 
@@ -120,18 +121,32 @@ fn run(args: &Args) -> Result<(), String> {
         );
         system.bus.cdvd.insert_disc(disc);
     }
+    let name = match &args.command {
+        Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
+        Command::Bench | Command::BenchGs { .. } | Command::BenchVu => None,
+    };
+    let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut pine = match args.pine {
+        Some(slot) => {
+            // Clients see the game by its disc image name, else the program's.
+            let title = args
+                .disc
+                .as_ref()
+                .and_then(|d| d.file_stem())
+                .map_or_else(|| name.clone(), |stem| stem.to_string_lossy().into_owned());
+            Some(pine::Pine::start(slot, &system, &title)?)
+        }
+        None => None,
+    };
     if args.window {
-        let name = match &args.command {
-            Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs { .. } | Command::BenchVu => None,
-        };
-        let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let outcome = window::run(system, args.steps, &name)?;
+        let outcome = window::run(system, args.steps, &name, pine)?;
         system = outcome.system;
         report(&mut system, outcome.executed, outcome.seconds, &VecDeque::new());
         if let Err(error) = outcome.result {
             println!("stopped: {error}");
         }
+    } else if let Some(pine) = pine.as_mut() {
+        execute_with_pine(&mut system, args.steps, pine);
     } else {
         execute(&mut system, args);
     }
@@ -315,6 +330,26 @@ fn execute(system: &mut System, args: &Args) {
         let mips = executed as f64 / elapsed.as_secs_f64().max(f64::EPSILON) / 1e6;
         println!("{mips:.1} MIPS");
     }
+    if let Err(error) = result {
+        println!("stopped: {error}");
+    }
+}
+
+/// Runs for `steps` EE cycles a field at a time, serving PINE between
+/// fields; time spent paused by a client does not count.
+fn execute_with_pine(system: &mut System, steps: u64, pine: &mut pine::Pine) {
+    let field = system.timing().field_cycles;
+    let start_cycles = system.ee.cycles();
+    let started = Instant::now();
+    let mut remaining = steps;
+    let mut result = Ok(());
+    while remaining > 0 && result.is_ok() {
+        let ran;
+        (result, ran) = pine.slice(system, field.min(remaining));
+        remaining = remaining.saturating_sub(ran);
+    }
+    let executed = system.ee.cycles() - start_cycles;
+    report(system, executed, started.elapsed().as_secs_f64(), &VecDeque::new());
     if let Err(error) = result {
         println!("stopped: {error}");
     }

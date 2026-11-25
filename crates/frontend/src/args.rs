@@ -39,7 +39,11 @@ options:
                      GPU is preferred, or set PS2_GPU_DEVICE to part of a device's
                      name to pick it
   --interpreter      interpret every EE instruction (no native code)
-  --gs-inline        run the GS renderer on the emulation's thread instead of its own";
+  --gs-inline        run the GS renderer on the emulation's thread instead of its own
+  --pine             serve PINE, PCSX2's IPC protocol, so tools such as Code Designer
+                     can read and write memory, pause, step and set breakpoints: TCP
+                     127.0.0.1:28011 on Windows, $XDG_RUNTIME_DIR/pcsx2.sock elsewhere
+  --pine-slot N      serve PINE on slot N instead of 28011 (implies --pine)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -92,6 +96,8 @@ pub(crate) struct Args {
     pub(crate) gs_inline: bool,
     /// `--renderer`.
     pub(crate) renderer: RendererChoice,
+    /// `--pine`/`--pine-slot`: the PINE slot to serve.
+    pub(crate) pine: Option<u16>,
 }
 
 impl Args {
@@ -121,6 +127,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut renderer = RendererChoice::Default;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
+    let mut pine = None;
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -144,6 +151,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interactive" => interactive = true,
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
+            "--pine" => pine = pine.or(Some(ps2_pine::DEFAULT_SLOT)),
+            "--pine-slot" => {
+                let slot = value("--pine-slot")?;
+                pine = Some(slot.parse().map_err(|_| format!("invalid PINE slot `{slot}`"))?);
+            }
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
@@ -190,6 +202,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if interactive && (scripted || !matches!(command, Command::Bios { .. } | Command::Elf { .. })) {
         return Err("--interactive works with `bios` and `elf`, on its own".into());
     }
+    let scripted_run = screenshot_every.is_some() || !presses.is_empty() || trace > 0;
+    if pine.is_some()
+        && (interactive
+            || scripted_run
+            || !matches!(command, Command::Bios { .. } | Command::Elf { .. }))
+    {
+        return Err("--pine works with `bios` and `elf`, without --interactive, --trace, \
+                    --press or --screenshot-every"
+            .into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
@@ -210,6 +232,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         interpreter,
         gs_inline,
         renderer,
+        pine,
     })
 }
 
@@ -258,6 +281,7 @@ mod tests {
                 interpreter: false,
                 gs_inline: false,
                 renderer: RendererChoice::Default,
+                pine: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -290,6 +314,16 @@ mod tests {
         assert!(parse_str("bios b.bin --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
+    }
+
+    #[test]
+    fn parses_pine_options() {
+        assert_eq!(parse_str("bios b.bin").unwrap().pine, None);
+        assert_eq!(parse_str("bios b.bin --pine --window").unwrap().pine, Some(28011));
+        assert_eq!(parse_str("elf p.elf --pine-slot 28012").unwrap().pine, Some(28012));
+        assert!(parse_str("bios b.bin --pine-slot x").is_err());
+        assert!(parse_str("bios b.bin --pine --interactive").is_err());
+        assert!(parse_str("bench --pine").is_err());
     }
 
     #[test]
