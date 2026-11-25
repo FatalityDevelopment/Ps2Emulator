@@ -1,0 +1,16 @@
+[package]
+name = "ps2-pine"
+description = "PINE (PCSX2's IPC protocol) server for the PS2 emulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-ee = { path = "../ee" }
+ps2-sio2 = { path = "../sio2" }
+ps2-system = { path = "../system" }
+
+[lints]
+workspace = true

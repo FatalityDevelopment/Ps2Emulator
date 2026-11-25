@@ -537,6 +537,15 @@ name = "ps2-jit"
 version = "0.1.0"
 
 [[package]]
+name = "ps2-pine"
+version = "0.1.0"
+dependencies = [
+ "ps2-ee",
+ "ps2-sio2",
+ "ps2-system",
+]
+
+[[package]]
 name = "ps2-sio2"
 version = "0.1.0"
 
