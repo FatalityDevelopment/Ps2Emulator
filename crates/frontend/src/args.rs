@@ -43,7 +43,10 @@ options:
   --pine             serve PINE, PCSX2's IPC protocol, so tools such as Code Designer
                      can read and write memory, pause, step and set breakpoints: TCP
                      127.0.0.1:28011 on Windows, $XDG_RUNTIME_DIR/pcsx2.sock elsewhere
-  --pine-slot N      serve PINE on slot N instead of 28011 (implies --pine)";
+  --pine-slot N      serve PINE on slot N instead of 28011 (implies --pine)
+  --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
+                     gives the PS2 192.0.2.100, DNS and the internet are reached through
+                     host sockets, and the gateway 192.0.2.1 is the host's loopback";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -98,6 +101,8 @@ pub(crate) struct Args {
     pub(crate) renderer: RendererChoice,
     /// `--pine`/`--pine-slot`: the PINE slot to serve.
     pub(crate) pine: Option<u16>,
+    /// `--network`: attach the network adapter.
+    pub(crate) network: bool,
 }
 
 impl Args {
@@ -128,6 +133,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut pine = None;
+    let mut network = false;
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -152,6 +158,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--pine" => pine = pine.or(Some(ps2_pine::DEFAULT_SLOT)),
+            "--network" => network = true,
             "--pine-slot" => {
                 let slot = value("--pine-slot")?;
                 pine = Some(slot.parse().map_err(|_| format!("invalid PINE slot `{slot}`"))?);
@@ -212,6 +219,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
                     --press or --screenshot-every"
             .into());
     }
+    if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--network works with `bios` and `elf`".into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
@@ -233,6 +243,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         gs_inline,
         renderer,
         pine,
+        network,
     })
 }
 
@@ -282,6 +293,7 @@ mod tests {
                 gs_inline: false,
                 renderer: RendererChoice::Default,
                 pine: None,
+                network: false,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -324,6 +336,8 @@ mod tests {
         assert!(parse_str("bios b.bin --pine-slot x").is_err());
         assert!(parse_str("bios b.bin --pine --interactive").is_err());
         assert!(parse_str("bench --pine").is_err());
+        assert!(parse_str("bios b.bin --network").unwrap().network);
+        assert!(parse_str("bench --network").is_err());
     }
 
     #[test]

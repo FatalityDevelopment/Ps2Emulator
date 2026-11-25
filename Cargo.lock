@@ -500,6 +500,7 @@ dependencies = [
  "ps2-ee",
  "ps2-gpu",
  "ps2-gs",
+ "ps2-net",
  "ps2-pine",
  "ps2-sio2",
  "ps2-system",
@@ -546,6 +547,13 @@ version = "0.1.0"
 [[package]]
 name = "ps2-jit"
 version = "0.1.0"
+
+[[package]]
+name = "ps2-net"
+version = "0.1.0"
+dependencies = [
+ "ps2-dev9",
+]
 
 [[package]]
 name = "ps2-pine"

@@ -7,7 +7,9 @@ A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
 (Graphics Synthesizer), `crates/vu` (vector units, VIF), `crates/ipu`
 (MPEG decoder), `crates/jit` (native code backend), `crates/gpu` (Vulkan
 compute backend for the GS, see `docs/gpu-renderer.md`), `crates/pine`
-(PINE server for PCSX2 tools such as Code Designer) and
+(PINE server and GS stream for PCSX2 tools such as Code Designer),
+`crates/dev9` (expansion-bay network adapter: SPEED, SMAP, EEPROM, packet
+capture), `crates/net` (user-mode NAT network backend) and
 `crates/frontend` (`ps2` CLI). Only two crates may use `unsafe`, each
 confined to one module behind a safe API: `crates/jit` in its `memory.rs`
 and `crates/gpu` in its `vk.rs`.
