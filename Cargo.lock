@@ -511,6 +511,10 @@ name = "ps2-cdvd"
 version = "0.1.0"
 
 [[package]]
+name = "ps2-dev9"
+version = "0.1.0"
+
+[[package]]
 name = "ps2-ee"
 version = "0.1.0"
 dependencies = [
@@ -566,6 +570,7 @@ name = "ps2-system"
 version = "0.1.0"
 dependencies = [
  "ps2-cdvd",
+ "ps2-dev9",
  "ps2-ee",
  "ps2-gs",
  "ps2-iop",
