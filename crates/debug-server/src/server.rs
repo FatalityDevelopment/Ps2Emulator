@@ -1,0 +1,202 @@
+//! The server: its runtime thread, and the emulation thread's side of the
+//! job queue and the push channels.
+
+use std::{
+    io,
+    net::{SocketAddr, TcpListener},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use ps2_debug::Debugger;
+use ps2_system::System;
+use tokio::sync::oneshot;
+use tonic::transport::server::TcpIncoming;
+
+use crate::{
+    convert,
+    host::{Host, Job, Shared},
+    proto::{self, console_text::Source},
+    service::Service,
+};
+
+/// Protocol version reported by `Hello`.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Largest request or reply message (a whole main RAM read fits).
+pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
+/// How long open streams may hold up stopping the server.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// A running debug server.
+pub struct Server {
+    jobs: Receiver<Job>,
+    pending: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+    /// When the last request was served.
+    last_request: Option<Instant>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server").field("addr", &self.addr).finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// Starts serving on `addr` (port 0 picks a free port; see
+    /// [`Server::local_addr`]). Fails if the address cannot be bound.
+    pub fn start(addr: SocketAddr) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let (jobs_in, jobs) = channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::new(Shared::new());
+        let service = Service {
+            host: Host { jobs: jobs_in, pending: Arc::clone(&pending) },
+            shared: Arc::clone(&shared),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let (shutdown, stop) = oneshot::channel::<()>();
+        let thread = std::thread::Builder::new().name("debug-server".into()).spawn(move || {
+            runtime.block_on(async move {
+                let listener = match tokio::net::TcpListener::from_std(listener) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        eprintln!("debug server: {error}");
+                        return;
+                    }
+                };
+                let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+                let (finish, finished) = oneshot::channel::<()>();
+                let served =
+                    tokio::spawn(service.router().serve_with_incoming_shutdown(incoming, async {
+                        let _ = finished.await;
+                    }));
+                let _ = stop.await;
+                let _ = finish.send(());
+                // Open streams (events, frames) would keep a graceful
+                // shutdown waiting; they are cut after a short grace.
+                if let Ok(Ok(Err(error))) = tokio::time::timeout(SHUTDOWN_GRACE, served).await {
+                    eprintln!("debug server: {error}");
+                }
+            });
+            runtime.shutdown_background();
+        })?;
+        Ok(Self {
+            jobs,
+            pending,
+            shared,
+            addr,
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+            last_request: None,
+        })
+    }
+
+    /// Where the server listens.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Whether a request is waiting to be served.
+    pub fn pending(&self) -> bool {
+        self.pending.load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether a request was served within `window`, or one is waiting: a
+    /// client is active and more requests are likely.
+    pub fn active(&self, window: Duration) -> bool {
+        self.pending() || self.last_request.is_some_and(|at| at.elapsed() < window)
+    }
+
+    /// Runs every waiting request, then publishes the debugger's events.
+    pub fn serve(&mut self, system: &mut System, debugger: &mut Debugger) {
+        while let Ok(job) = self.jobs.try_recv() {
+            self.run(job, system, debugger);
+        }
+        self.publish_events(debugger);
+    }
+
+    /// Like [`Server::serve`], first waiting up to `timeout` for a request
+    /// (while paused, so a paused emulator answers at once without
+    /// spinning).
+    pub fn serve_waiting(
+        &mut self,
+        system: &mut System,
+        debugger: &mut Debugger,
+        timeout: Duration,
+    ) {
+        match self.jobs.recv_timeout(timeout) {
+            Ok(job) => self.run(job, system, debugger),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+        self.serve(system, debugger);
+    }
+
+    fn run(&mut self, job: Job, system: &mut System, debugger: &mut Debugger) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        job(system, debugger);
+        self.last_request = Some(Instant::now());
+    }
+
+    /// Sends the debugger's waiting events to `Events` subscribers.
+    pub fn publish_events(&self, debugger: &mut Debugger) {
+        for event in debugger.events().drain() {
+            // No subscriber is not an error.
+            let _ = self.shared.events.send(convert::event_to_wire(event));
+        }
+    }
+
+    /// Sends console text to `Console` subscribers.
+    pub fn console(&self, iop: bool, text: &[u8]) {
+        if text.is_empty() || self.shared.console.receiver_count() == 0 {
+            return;
+        }
+        let source = if iop { Source::Iop } else { Source::Ee };
+        let text = proto::ConsoleText { source: source.into(), text: text.to_vec() };
+        let _ = self.shared.console.send(text);
+    }
+
+    /// Counts a finished field and, while `Frames` streams are open,
+    /// captures the displayed frame for them.
+    pub fn field_done(&self, system: &mut System) {
+        let field = self.shared.fields.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.shared.frame_subscribers.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(frame) = system.bus.gs.frame() {
+            let image = proto::FrameImage {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba,
+                field,
+            };
+            self.shared.frames.send_replace(Some(Arc::new(image)));
+        }
+    }
+
+    /// Fields counted by [`Server::field_done`].
+    pub fn fields(&self) -> u64 {
+        self.shared.fields.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
