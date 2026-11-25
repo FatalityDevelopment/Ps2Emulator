@@ -69,13 +69,18 @@ fn lower(rng: &mut Rng) -> u32 {
     let opcode = OPCODES[rng.below(OPCODES.len() as u32) as usize];
     let mut word = (opcode << 25) | (rng.next() & 0x01ff_ffff);
     if opcode == 0x40 && rng.below(3) != 0 {
-        // A special function, minus the inexact EFU ones.
-        let mut index = 0x30 + rng.below(0x50);
-        if matches!(index, 0x74 | 0x75 | 0x7c..=0x7e) {
-            index = 0x76;
-        }
+        // A special function.
+        let index = 0x30 + rng.below(0x50);
         word = (word & !0x7ff) | ((rng.below(32) << 6) & 0x7c0) | ((index >> 2) << 6) | 0x3c;
         word |= index & 3;
+    }
+    // Random words can decode as specials too: none may be an inexact EFU
+    // function, or the hash would depend on the host's maths library.
+    if opcode == 0x40 && word & 0x3c == 0x3c {
+        let index = ((word >> 4) & 0x7c) | (word & 3);
+        if is_inexact_efu(index) {
+            word = (word & !0x7c3) | ((0x76 >> 2) << 6) | 0x3c | (0x76 & 3);
+        }
     }
     if (0x20..=0x2f).contains(&opcode) {
         let offset = (rng.below(16) as i32 - 8) as u32 & 0x7ff;
@@ -83,6 +88,12 @@ fn lower(rng: &mut Rng) -> u32 {
     }
     let (t, s) = (rng.below(8), rng.below(8));
     (word & !(0x1f << 16) & !(0x1f << 11)) | (t << 16) | (s << 11)
+}
+
+/// EFU functions computed with the host's maths library (`EATANxy`,
+/// `EATANxz`, `ESIN`, `EATAN`, `EEXP`), whose rounding varies by system.
+fn is_inexact_efu(index: u32) -> bool {
+    matches!(index, 0x74 | 0x75 | 0x7c..=0x7e)
 }
 
 /// Runs the programs of one seed and hashes what they leave.
@@ -150,7 +161,7 @@ fn random_programs_leave_the_pinned_state() {
     for seed in 1..=200u64 {
         mix(&mut total, run_seed(seed));
     }
-    assert_eq!(total, 0x31cf_7044_b443_8511, "VU results changed: see the module documentation");
+    assert_eq!(total, 0x32a7_065f_1e60_b658, "VU results changed: see the module documentation");
 }
 
 /// The interpreter's registers and outputs, to compare two units.
