@@ -271,3 +271,126 @@ fn gs_stream_messages_report_the_server() {
     assert_eq!(&active[3..5], &port.to_le_bytes());
     assert_eq!(&active[5..], &[0; 12], "no subscribers or frames yet");
 }
+
+/// A network backend that keeps what the PS2 sends.
+#[derive(Clone, Default)]
+struct Wire(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+impl ps2_dev9::NetBackend for Wire {
+    fn send(&mut self, frame: &[u8]) {
+        self.0.lock().unwrap().push(frame.to_vec());
+    }
+
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn api(&self) -> u8 {
+        4
+    }
+}
+
+/// An Ethernet frame carrying UDP from 10.0.0.2:1234 to 8.8.8.8:53.
+fn dns_frame() -> Vec<u8> {
+    let mut frame = [[0xff; 6], ps2_dev9::DEFAULT_MAC].concat();
+    frame.extend_from_slice(&[0x08, 0x00]);
+    frame.extend_from_slice(&[0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 8, 8, 8, 8]);
+    frame.extend_from_slice(&[0x04, 0xd2, 0, 53, 0, 8, 0, 0]);
+    frame
+}
+
+fn framed(frame: &[u8]) -> Vec<u8> {
+    [&(frame.len() as u16).to_le_bytes()[..], frame].concat()
+}
+
+#[test]
+fn network_status_and_injection() {
+    let (mut system, mut debugger) = (system(), Debugger::default());
+    let absent = ok(&mut system, &mut debugger, &[&[op::NET_GET_STATUS]]);
+    assert_eq!(absent, [&[0, 0][..], &ps2_dev9::DEFAULT_MAC, &[0; 4]].concat());
+    let frame = dns_frame();
+    let refused = ok(&mut system, &mut debugger, &[&cmd(op::NET_INJECT_TX, &[&framed(&frame)])]);
+    assert_eq!(refused, [0], "no adapter");
+
+    let wire = Wire::default();
+    system.bus.dev9.attach(Box::new(wire.clone()));
+    let results = ok(
+        &mut system,
+        &mut debugger,
+        &[
+            &cmd(op::NET_INJECT_TX, &[&framed(&frame)]),
+            &cmd(op::NET_INJECT, &[&framed(&frame)]),
+            &[op::NET_GET_STATUS],
+        ],
+    );
+    assert_eq!(&results[..2], &[1, 1]);
+    assert_eq!(results[2..], [&[1, 4][..], &ps2_dev9::DEFAULT_MAC, &[10, 0, 0, 2]].concat());
+    assert_eq!(*wire.0.lock().unwrap(), [frame]);
+    assert!(matches!(
+        fails(&mut system, &mut debugger, &[&cmd(op::NET_INJECT, &[&[10, 0], &[0; 4]])]),
+        Failure::Truncated
+    ));
+}
+
+#[test]
+fn network_capture_filters_queues_and_counts() {
+    let (mut system, mut debugger) = (system(), Debugger::default());
+    system.bus.dev9.attach(Box::new(Wire::default()));
+    let frame = dns_frame();
+    let arp = [[0xff; 6], [2; 6]]
+        .concat()
+        .into_iter()
+        .chain([0x08, 0x06])
+        .chain([0; 28])
+        .collect::<Vec<u8>>();
+    let both = [0u8, 0, 0];
+    ok(
+        &mut system,
+        &mut debugger,
+        &[
+            &cmd(op::NET_CAPTURE, &[&[1], &both[..1], &3u16.to_le_bytes()]),
+            &cmd(op::NET_SET_FILTER, &[&[1, 5]]), // DNS only
+            &cmd(op::NET_INJECT_TX, &[&framed(&frame)]),
+            &cmd(op::NET_INJECT, &[&framed(&arp)]),
+        ],
+    );
+    let drained =
+        ok(&mut system, &mut debugger, &[&cmd(op::NET_RECV_CAPTURE, &[&10u16.to_le_bytes()])]);
+    assert_eq!(&drained[..2], &1u16.to_le_bytes(), "the ARP frame is filtered out");
+    assert_eq!(drained[2], 0, "TX");
+    assert_eq!(&drained[11..13], &(frame.len() as u16).to_le_bytes());
+    assert_eq!(&drained[13..], &frame[..]);
+
+    let stats = ok(&mut system, &mut debugger, &[&[op::NET_GET_STATS]]);
+    assert_eq!(stats.len(), 30);
+    assert_eq!(&stats[..8], &[1, 0, 0, 0, 1, 0, 0, 0], "one each way");
+    assert_eq!(&stats[8..16], &(frame.len() as u64).to_le_bytes());
+    assert_eq!(&stats[16..24], &(arp.len() as u64).to_le_bytes());
+    assert_eq!(&stats[24..30], &[0, 0, 0, 0, 0, 0], "queue empty, none dropped");
+
+    // Filters by port and address, and clearing.
+    for filter in [&[2u8, 53, 0][..], &[3, 8, 8, 8, 8], &[0]] {
+        ok(&mut system, &mut debugger, &[&cmd(op::NET_SET_FILTER, &[filter])]);
+        ok(&mut system, &mut debugger, &[&cmd(op::NET_INJECT_TX, &[&framed(&frame)])]);
+    }
+    let drained =
+        ok(&mut system, &mut debugger, &[&cmd(op::NET_RECV_CAPTURE, &[&2u16.to_le_bytes()])]);
+    assert_eq!(&drained[..2], &2u16.to_le_bytes(), "at most max");
+    ok(&mut system, &mut debugger, &[&cmd(op::NET_CAPTURE, &[&[0, 0], &0u16.to_le_bytes()])]);
+    let stats = ok(&mut system, &mut debugger, &[&[op::NET_GET_STATS]]);
+    assert_eq!(&stats[24..26], &[0, 0], "disabling empties the queue");
+}
+
+#[test]
+fn network_disassembly() {
+    let (mut system, mut debugger) = (system(), Debugger::default());
+    let text =
+        ok(&mut system, &mut debugger, &[&cmd(op::NET_DISASSEMBLE, &[&framed(&dns_frame())])]);
+    let length = usize::from(u16::from_le_bytes([text[0], text[1]]));
+    let text = std::str::from_utf8(&text[2..]).unwrap();
+    assert_eq!(text.len(), length);
+    assert!(
+        text.starts_with("[Ethernet] dst=FF:FF:FF:FF:FF:FF src=00:04:1F:82:30:31 type=0x0800\n")
+    );
+    assert!(text.ends_with("[UDP] src=1234 dst=53 payload=0B\n"), "{text}");
+}

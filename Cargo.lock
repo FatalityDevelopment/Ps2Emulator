@@ -552,6 +552,7 @@ name = "ps2-pine"
 version = "0.1.0"
 dependencies = [
  "jpeg-encoder",
+ "ps2-dev9",
  "ps2-ee",
  "ps2-sio2",
  "ps2-system",
