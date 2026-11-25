@@ -16,6 +16,7 @@ ps2-vu = { path = "../vu" }
 ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }
 ps2-debug-server = { path = "../debug-server" }
+ps2-mcp = { path = "../mcp" }
 minifb = "0.29"
 font8x8 = { version = "0.3", default-features = false }
 

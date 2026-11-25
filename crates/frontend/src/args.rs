@@ -12,6 +12,7 @@ usage:
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
             [--debug-server <port | address:port>]
+  ps2 mcp   [--attach <address:port>] [--readonly]
   ps2 bench [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
@@ -42,6 +43,8 @@ options:
                      name to pick it
   --interpreter      interpret every EE instruction (no native code)
   --gs-inline        run the GS renderer on the emulation's thread instead of its own
+  --attach <address:port>  for `mcp`: the debug server to drive (default 127.0.0.1:28100)
+  --readonly         for `mcp`: leave out the tools that write memory or registers
   --debug-server <port | address:port>
                      serve the ps2debug protocol (proto/ps2debug.proto) to remote
                      debuggers; a bare port listens on 127.0.0.1. Runs until stopped
@@ -64,6 +67,11 @@ pub(crate) enum Command {
     },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
+    /// An MCP server on stdio, driving the debug server at `attach`.
+    Mcp {
+        attach: String,
+        readonly: bool,
+    },
 }
 
 /// Which GS renderer `--renderer` asks for.
@@ -130,6 +138,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut debug_server = None;
+    let (mut attach, mut readonly) = (None, false);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -160,6 +169,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
                     other => return Err(format!("--renderer is cpu or gpu, not `{other}`")),
                 }
             }
+            "--attach" => attach = Some(value("--attach")?),
+            "--readonly" => readonly = true,
             "--debug-server" => debug_server = Some(server_address(&value("--debug-server")?)?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
@@ -177,11 +188,21 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             (Command::BenchGs { trace }, steps)
         }
         "bench-vu" => (Command::BenchVu, 2000),
+        "mcp" => {
+            let attach = attach.take().unwrap_or_else(|| ps2_mcp::DEFAULT_ADDR.into());
+            (Command::Mcp { attach, readonly }, 0)
+        }
         other => return Err(format!("unknown command `{other}`")),
     };
+    if (attach.is_some() || readonly) && !matches!(command, Command::Mcp { .. }) {
+        return Err("--attach and --readonly work with `mcp`".into());
+    }
     if window
         && (trace > 0
-            || matches!(command, Command::Bench | Command::BenchGs { .. } | Command::BenchVu))
+            || matches!(
+                command,
+                Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. }
+            ))
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
     }
@@ -354,6 +375,17 @@ mod tests {
         assert!(parse_str("bios b.bin --debug-server 1 --interactive").is_err());
         assert!(parse_str("bios b.bin --debug-server 1 --trace 5").is_err());
         assert!(parse_str("bench --debug-server 1").is_err());
+    }
+
+    #[test]
+    fn mcp_attaches_to_a_debug_server() {
+        let args = parse_str("mcp").unwrap();
+        let attach = ps2_mcp::DEFAULT_ADDR.to_string();
+        assert_eq!(args.command, Command::Mcp { attach, readonly: false });
+        let args = parse_str("mcp --attach 10.0.0.2:9000 --readonly").unwrap();
+        assert_eq!(args.command, Command::Mcp { attach: "10.0.0.2:9000".into(), readonly: true });
+        assert!(parse_str("bios b.bin --readonly").is_err());
+        assert!(parse_str("mcp --window").is_err());
     }
 
     #[test]
