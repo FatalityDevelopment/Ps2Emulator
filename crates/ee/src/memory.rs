@@ -64,7 +64,75 @@ impl_access!(u32, read32, write32);
 impl_access!(u64, read64, write64);
 impl_access!(u128, read128, write128);
 
+/// Debugger accessors: typed reads and writes at virtual addresses.
+macro_rules! debug_access {
+    ($ty:ty, $read:ident, $write:ident) => {
+        #[doc = concat!(
+                    "Reads a `", stringify!($ty), "` at virtual `vaddr` for a debugger (PINE, ",
+                    "the REPL): no exception is raised and a misaligned address is read a ",
+                    "byte at a time. Reads of device registers have their usual side effects."
+                )]
+        pub fn $read<B: Bus>(&self, bus: &mut B, vaddr: u32) -> $ty {
+            if vaddr as usize % <$ty as Access>::SIZE == 0 {
+                return match self.translate(vaddr) {
+                    Target::Scratchpad(offset) => {
+                        <$ty>::from_le_slice(&self.scratchpad[offset..][..<$ty as Access>::SIZE])
+                    }
+                    Target::Physical(paddr) => <$ty as Access>::read(bus, paddr),
+                };
+            }
+            let mut bytes = [0u8; <$ty as Access>::SIZE];
+            for (k, byte) in bytes.iter_mut().enumerate() {
+                *byte = self.debug_read8(bus, vaddr.wrapping_add(k as u32));
+            }
+            <$ty>::from_le_bytes(bytes)
+        }
+
+        #[doc = concat!(
+                    "Writes a `", stringify!($ty), "` at virtual `vaddr` for a debugger: no ",
+                    "exception is raised and a misaligned address is written a byte at a time. ",
+                    "Code written this way is recompiled, as for guest stores."
+                )]
+        pub fn $write<B: Bus>(&mut self, bus: &mut B, vaddr: u32, value: $ty) {
+            if vaddr as usize % <$ty as Access>::SIZE == 0 {
+                match self.translate(vaddr) {
+                    Target::Scratchpad(offset) => value
+                        .write_le_slice(&mut self.scratchpad[offset..][..<$ty as Access>::SIZE]),
+                    Target::Physical(paddr) => <$ty as Access>::write(bus, paddr, value),
+                }
+                return;
+            }
+            for (k, byte) in value.to_le_bytes().into_iter().enumerate() {
+                self.debug_write8(bus, vaddr.wrapping_add(k as u32), byte);
+            }
+        }
+    };
+}
+
 impl Ee {
+    /// Reads a byte at virtual `vaddr` for a debugger (PINE, the REPL): no
+    /// exception is raised. Reads of device registers have their usual
+    /// side effects.
+    pub fn debug_read8<B: Bus>(&self, bus: &mut B, vaddr: u32) -> u8 {
+        match self.translate(vaddr) {
+            Target::Scratchpad(offset) => self.scratchpad[offset],
+            Target::Physical(paddr) => bus.read8(paddr),
+        }
+    }
+
+    /// Writes a byte at virtual `vaddr` for a debugger. Code written this
+    /// way is recompiled, as for guest stores.
+    pub fn debug_write8<B: Bus>(&mut self, bus: &mut B, vaddr: u32, value: u8) {
+        match self.translate(vaddr) {
+            Target::Scratchpad(offset) => self.scratchpad[offset] = value,
+            Target::Physical(paddr) => bus.write8(paddr, value),
+        }
+    }
+
+    debug_access!(u16, debug_read16, debug_write16);
+    debug_access!(u32, debug_read32, debug_write32);
+    debug_access!(u64, debug_read64, debug_write64);
+
     /// Translates a virtual address.
     ///
     /// The TLB is not consulted yet. Instead, the mapping the BIOS kernel
