@@ -13,6 +13,7 @@ ps2-gs = { path = "../gs" }
 ps2-iop = { path = "../iop" }
 ps2-ipu = { path = "../ipu" }
 ps2-cdvd = { path = "../cdvd" }
+ps2-dev9 = { path = "../dev9" }
 ps2-sio2 = { path = "../sio2" }
 ps2-spu2 = { path = "../spu2" }
 ps2-vu = { path = "../vu" }
