@@ -41,8 +41,10 @@ pub const IOP_SCRATCHPAD_SIZE: usize = 1024;
 
 const IO_BASE: u32 = 0x1000_0000;
 const IO_END: u32 = 0x1001_0000;
-const IOP_RAM_BASE: u32 = 0x1c00_0000;
-pub(crate) const BIOS_BASE: u32 = 0x1fc0_0000;
+/// Where the EE sees IOP RAM.
+pub const IOP_RAM_BASE: u32 = 0x1c00_0000;
+/// Where the boot ROM starts on the EE bus.
+pub const BIOS_BASE: u32 = 0x1fc0_0000;
 pub(crate) const BIOS_END: u32 = 0x2000_0000;
 /// GIF FIFO (PATH3 by direct stores).
 const GIF_FIFO: u32 = 0x1000_6000;
@@ -151,6 +153,11 @@ pub struct SystemBus {
 }
 
 impl SystemBus {
+    /// The boot ROM image, for debuggers (the ROM is read-only).
+    pub fn bios(&self) -> &[u8] {
+        self.bios.as_slice()
+    }
+
     /// Creates a bus with `bios` mapped at `0x1fc0_0000`. The MechaCon clock
     /// starts at `rtc_start`.
     pub fn new(bios: Bios, rtc_start: DateTime) -> Self {

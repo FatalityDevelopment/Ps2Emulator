@@ -1,0 +1,411 @@
+# Remote debugging and analysis for Code Designer — plan
+
+Status: **plan agreed in outline** (decisions in §7). Stage 1 (the
+engine, `crates/debug`) is implemented; nothing uses it yet. PINE
+(PR #61) is paused: Code Designer's UI and Bridge are being rebuilt
+against this plan instead.
+
+Stage 1 as built:
+- **EE only.** IOP breakpoints need a hook inside the IOP's catch-up
+  loop (`System::run_iop`), so they get their own benchmarked change.
+- **Watchpoints see EE loads and stores** on the bus. They do not see
+  the scratchpad (inside the core) or DMA.
+- **GS local memory and the boot ROM are read-only** in `space`.
+
+## Goal
+
+Ps2Emulator becomes the emulator behind Code Designer. It replaces the
+PCSX2 fork, PINE and Code Designer's own C# emulator. We are free to
+redesign both sides:
+
+- **Code Designer's Bridge** can be rewritten.
+- **The MCP server** behind the AI features can be rewritten.
+- **Earlier drafts**, including PINE and PR #61, don't constrain the
+  design.
+
+The question is what the best design is: which work belongs in the
+emulator, which in Code Designer, and what protocol connects them. Two
+constraints:
+
+- **Performance comes first.** The debugger is opt-in, and it costs
+  nothing when off.
+- **Every Code Designer ability keeps working.** Live disassembly,
+  breakpoints, watches, scans, labels, cheats, tracing, network,
+  game view and AI tools.
+
+## 1. What we learned from today's Code Designer
+
+Code Designer's emulator use goes through its Bridge
+(`F:\Projects\CodeDesigner\CodeDesigner.Ps2.Bridge`):
+- about 300 JSON commands on port 8765;
+- served by `PineClient` (PCSX2 fork) or `InternalEmulatorClient` (its
+  C# emulator);
+- plus a second bare emulator process that only holds a copy of memory
+  for the analyzer.
+
+The analysis itself is C# in the Bridge:
+- `MipsAnalyzer` (`CodeDesigner.Ps2.Common/Analyzer`);
+- `XrefIndexService`, `CodeAnalysisService`, `ReferenceScanner`;
+- `ValueScanService`, `StringScanner`;
+- snapshot diffing.
+
+All of it needs emulator data over a socket. Lessons:
+
+| Problem | Where it shows | Lesson for the new design |
+|---|---|---|
+| Analysis far from the data | 38 MB copied into a second process at every pause (`AnalysisStateService.cs`); every scan and xref build re-reads its range in 16 KiB packets (`PineClient.cs:131`, `MemoryService.cs`) | **Run analysis where the memory is.** Only results cross the wire |
+| Execution observed from outside | `TRACECALLS` steps one instruction per round trip (`WatchpointTraceService.cs`) | **Observation runs inside the emulator** and streams results |
+| Polling | UI timers at 500 ms and 3 s (`disassembler-logic.ts:21`, `gameContext.ts:15`, `disasmPanelProvider.ts:2177`), `RUNUNTILPC` every 10 ms | **The server pushes events and changes** |
+| No discovery, whole-packet failure | PINE's bare `IPC_FAIL`; colliding opcodes between backends (`InternalPineSocket.cs:60-89`) | **Typed schema, method discovery, per-request errors** |
+| One address space for everything | `AddressTranslator.cs` folds IOP RAM into `0xBC000000`, rewrites KSEG aliases, misses `0x30000000`; VU, GS and SPU2 memory are unreachable | **Explicit address spaces** |
+| Cheats by guest-code injection | `INJECTCHEATENGINE` writes a cheat engine into game RAM | **The emulator applies patches natively** at vblank |
+| Two hops for every UI update | Extension → Bridge (JSON) → PINE → emulator | **Live views talk to the emulator directly** |
+
+## 2. Where each ability should live
+
+The rule: **work that needs live machine state, execution observation or
+bulk memory goes in the emulator.** Work that needs the project database,
+domain knowledge, editing or UI stays in Code Designer. The emulator
+knows the machine; Code Designer knows the project.
+
+### In the emulator
+
+| Area | Abilities | Why here |
+|---|---|---|
+| **Execution control** | Pause, resume, step into/over/out, run to, frame advance, reset, speed limiter, EE and IOP | Only the emulator can |
+| **Breakpoints** | PC breakpoints with conditions, hit counts and actions (break / log / run a patch); EE and IOP | Conditions evaluated in-process: no stop and round trip per hit |
+| **Watchpoints** | Read/write ranges in any address space; break or log; value filters | Needs every memory access |
+| **State access** | All registers of EE, COP0, FPU, VU0/VU1, IOP and GS privileged; memory in every address space | — |
+| **Disassembly** | Structured rows: instruction, operands, branch target, symbol, xref count, data/code classification, and **state hints** | Hints need live registers and memory |
+| **State hints** (today's `MipsAnalyzer`) | For a paused CPU, run the **reference interpreter** forward from the current state on a scratch overlay bus (reads see guest memory, writes stay private, I/O refused). Report taken/not taken, resolved pointers, strings and call arguments | Uses the real instruction semantics instead of a second implementation in C# that can disagree. Possible because `Ee::step` is generic over `Bus` |
+| **Code index** | Functions, basic blocks, xrefs (calls, branches, `lui`+`addiu` pairs, loads, stores, pointers), jump and pointer tables, strings | Needs all of memory. Can merge **dynamic facts** (executed code, observed indirect-call targets), which a remote analyzer never sees |
+| **Searches** | Value scans as sessions (first scan, then next scan: changed/unchanged/greater/equal…), pattern, string and float search, **pointer-chain scan** | Candidate lists stay in the emulator; only counts and result pages cross the wire. Pointer scans are heavy compute, so Rust and threads |
+| **Memory snapshots** | Named in-memory snapshots, compressed; diff between snapshots or against live memory | Today this is 38 MB dumps to disk |
+| **Dynamic analysis** | Traces (calls, returns, branches, PCs, memory accesses), coverage and coverage diff, "who writes/reads X" logs, call graph from observed calls | Observation inside the run loop |
+| **OS views** | EE and IOP threads, IOP modules, semaphores and event flags, stack walk with symbols | Kernel structures in guest memory, read in place |
+| **Symbols** | A symbol and data-type map: from the ELF symbol table, map files, and **what Code Designer pushes** (its label sets and data formats) | Disassembly, stack walks and the code index need names and code/data boundaries where they are computed |
+| **Patches / cheats** | Raw code lists (GameShark/CodeBreaker types, joker button conditions, frame-loop writes) applied natively per vblank; enable and disable per list | Replaces guest-code injection |
+| **Save states** | Save and load to file; in-memory slots; later, rewind (periodic slots) | Only the emulator can serialise itself |
+| **Devices** | Pads (override and read), DEV9 network (status, capture, inject, filters, counters), audio mute, console output (EE/IOP), video frames, screenshots | Hardware |
+
+### In Code Designer
+
+| Area | Stays because |
+|---|---|
+| **Project database:** label sets, groups, structs, data formats, comments, notes, address history | Owned by the user, long-lived, shared across games and sessions. Pushed into the emulator's symbol map on attach and on edit |
+| **CDS language and assembler** (`CdsLanguage`, `AssemblerService`) | Authoring tools. Their output (code bytes, patch lists) is sent to the emulator |
+| **Cheat archive, porter, converter, joker builder** | Domain data and editing. Compiled lists go to the emulator's patch engine |
+| **Asset editors** (Zipper models, maps, animations) | Game-specific file formats |
+| **Media managers** (memory cards, HDD, ISO, compatibility list) | File tools; no live state needed |
+| **SOCOM online servers, Medius/DME dissection** | Game-protocol knowledge. The emulator gives raw frames and injection |
+| **Recompiler** (ELF → C++) | Offline tool |
+| **AI layer:** profiles, agents, orchestration, chat, memories | Coordination. It calls the emulator API and the workspace API |
+| **UI** | VS Code extension and webviews |
+
+Grey areas:
+
+- **Data formats:** the user's code/data overrides influence xref
+  analysis, so they are pushed to the emulator. Their rendering stays in
+  Code Designer.
+- **Medius dissection** could move later if it is wanted in the
+  emulator's own window. For now the emulator's dissector stops at
+  IP/TCP/UDP.
+
+## 3. Architecture
+
+```
+                      ┌──────────────── ps2 (emulator process) ─────────────────┐
+                      │                                                          │
+VS Code extension ────┼─▶ debug server (gRPC, opt-in) ─▶ debug engine ─▶ System  │
+  (TS, live views)    │        │                          │    ▲                 │
+                      │        │                          ▼    │ snapshots       │
+MCP server ───────────┼────────┤                     analysis workers           │
+  (AI tools)          │        │                     (code index, scans,        │
+                      │        │                      pointer scan, diff)       │
+Workspace service ────┼────────┘                                                │
+  (C#, was the Bridge)└──────────────────────────────────────────────────────────┘
+        │  project DB, CDS, cheats, assets, online servers
+        ▲
+VS Code extension and MCP server also call the workspace service for project data
+```
+
+- **Clients talk to the emulator directly** for live work: the
+  extension for its disassembler, memory views and game view; the MCP
+  server for AI debugging tools; scripts. No relay hop.
+- **The workspace service** replaces the Bridge's non-emulator half. It
+  owns the database and authoring tools, and pushes symbols, data
+  formats and patch lists to the emulator through the same API.
+- **Several clients at once.** The UI and several AI agents can be
+  connected together:
+  - events are broadcast to every client;
+  - breakpoints, watches, scans and traces belong to the client that
+    created them and can be listed by everyone;
+  - execution control is shared, and each pause event says which client
+    or which breakpoint caused it.
+
+### Emulator crates
+
+| Crate | Contents | Depends on |
+|---|---|---|
+| `crates/debug` | The engine: run modes, pause and step kinds, breakpoints, watchpoints, conditions, event bus, address spaces, register files, OS views, symbol map, patch engine, traces, coverage, state slots | `ps2-system` |
+| `crates/analysis` | Pure analysis over memory images: code index, xrefs, tables, strings, searches, pointer scan, snapshot diff, hint simulation over an overlay bus. No knowledge of sockets; tested on fixed images | `ps2-ee` (decode, interpreter) |
+| `crates/debug-server` | The protocol: schema, transport, sessions, subscriptions, mapping to engine calls. The only crate with networking dependencies | `debug`, `analysis` |
+| `crates/mcp` | The emulator MCP server (`ps2 mcp`): a gRPC client of `debug-server` whose tools are generated from the schema's annotations | the generated client |
+| `crates/frontend` | `--debug-server[=addr]` (and a toggle in the window); without it the debug crates are not even initialised | — |
+
+The window frontend can later build its own debugger panels on
+`crates/debug` directly, without a socket.
+
+### Threads
+
+- The **emulation thread** stays the only owner of `System`. The server
+  thread queues commands, and the emulation thread runs them at
+  run-slice boundaries.
+- While a command waits, slices are short (about 0.5 ms of emulated
+  time), so replies take about a millisecond, not a field. Without
+  waiting commands, slices are as long as today.
+- **Analysis runs on worker threads** over a **snapshot**: a copy of the
+  memory spaces taken at a slice boundary, about 38 MB of `memcpy`, a
+  few milliseconds. The game keeps running while an index builds or a
+  pointer scan runs. Results are tagged with the snapshot they came
+  from.
+- **Live subscriptions** (watch lists, registers on pause) are gathered
+  by the emulation thread at vblank or at the pause, and are small.
+
+## 4. Performance: opt-in, no cost when off
+
+| Mode | How | Cost |
+|---|---|---|
+| **Off** (default) | No flag | **None.** No server, no engine, no threads. The frontend loop calls `System::run` as today. Checked with `scripts/bench-ab.sh --icount` against `main` (identical counts) and wall-clock |
+| **Listening** | `--debug-server` | One relaxed atomic load per run slice. The JIT runs at full speed. Snapshot analysis runs on other cores |
+| **Observing** | A breakpoint, watchpoint, trace or coverage is armed | The engine runs the **interpreter** with a wrapping bus while anything is armed, and returns to `System::run` when the last is removed. `Ee::step<B: Bus>` is generic, so a watch bus or overlay bus is a separate monomorphised path; the normal path is unchanged |
+
+Rules:
+- Nothing in `crates/ee`, `crates/system` or `crates/jit` checks whether
+  debugging is on.
+- A hook those crates really need gets its own benchmarked change. Two
+  candidates:
+  - `System::step_with(bus wrapper)`, so devices stay in sync while
+    watching;
+  - a notification when the JIT invalidates a code page, so the code
+    index can be refreshed.
+- Debug memory (snapshots, candidate lists, coverage bitmaps, trace
+  buffers) is allocated on demand, bounded and freed with its owner.
+- A Cargo feature `debug-server` (on by default) can compile the
+  networking out entirely.
+- Later (optional): breakpoints inside recompiled code (blocks end at
+  armed addresses), so PC breakpoints stop forcing interpretation.
+  Benchmarked before it lands.
+
+## 5. Protocol
+
+### One API, several ways in
+
+There are several ways to connect, so the API is not tied to one wire
+format:
+- **One schema** (`proto/ps2debug.proto`) defines every request,
+  response and event.
+- **One implementation:** `crates/debug` implements it as plain Rust
+  calls on the generated types.
+- **Front ends only translate.** They map their wire format onto those
+  calls and contain no debugger logic.
+
+| Front end | For | Where |
+|---|---|---|
+| gRPC | Code Designer's new UI and workspace service, scripts, remote debuggers | `crates/debug-server` |
+| MCP over streamable HTTP | AI hosts that connect to a URL, remote agents | `crates/debug-server`, path `/mcp` on the same port, calling the engine in-process (no extra hop) |
+| MCP over stdio | AI hosts that launch a command (`ps2 mcp --attach addr`) | `crates/mcp`, a gRPC client |
+| GDB remote, DAP (later) | Ghidra, IDA, gdb, VS Code's own debugger | Their own small crates |
+
+### Decision: gRPC (Protocol Buffers over HTTP/2)
+
+The reasons, given that several front ends are needed:
+- **The HTTP stack is needed anyway.** MCP over HTTP needs an HTTP
+  server in the emulator. gRPC (`tonic`) and the MCP endpoint share one
+  stack (`tokio`/`hyper`) on one port. A hand-written binary protocol
+  would add a second server beside it, not replace one.
+- **Every client language is already covered:** C# (`Grpc.Net.Client`),
+  TypeScript in the VS Code extension (`@grpc/grpc-js`), Python and Rust.
+  A custom protocol needs a transport written and maintained in each.
+- **What the plan needs is built in:** streams for events and frames,
+  cancellation for long jobs, deadlines, several clients, typed status.
+
+The costs, and how they are contained:
+- **Dependencies and build time:** only `crates/debug-server` depends on
+  `tokio`/`tonic`, behind the `debug-server` Cargo feature.
+- **Runtime:** nothing starts without `--debug-server`. When it is on,
+  the runtime uses one or two threads that sleep while idle; the
+  emulation thread never runs async code.
+- **Per-call overhead:** loopback gRPC is typically tens to a little over
+  a hundred microseconds. It is measured in stage 2 against the gates
+  below. If it misses them, the fallback is a raw TCP front end for the
+  same schema: protobuf messages with a length prefix and request ids.
+  This is possible because the engine does not depend on gRPC.
+
+**Gates for stage 2** (direct connections are only kept if they hold):
+- **Latency:** median round trip for a small request (read 16 bytes) is
+  under 200 µs on loopback, with the game running. Measured with a
+  bench client in the repo.
+- **Bulk reads:** 32 MiB of EE RAM is read in under 100 ms.
+- **Idle cost:** with `--debug-server` on and no client, emulator speed
+  is within noise of the server off, and the server threads use no
+  measurable CPU.
+- **Off means off:** `bench-ab --icount` is identical to `main` with the
+  server off.
+
+### Comparison
+
+| Option | For | Against |
+|---|---|---|
+| **gRPC** (`tonic` in Rust) | One `.proto` schema; generated clients for C# (Bridge/MCP), TypeScript (extension) and Python (scripts); unary and streaming calls; per-call deadlines and cancellation; many clients per server; typed errors; `grpcurl` and reflection for poking at it by hand | Pulls `tokio`/`hyper`/`tonic` into one crate (compile time, binary size). Mitigated by the crate boundary and the Cargo feature |
+| Custom framing + protobuf over TCP | Small dependencies | Multiplexing, streaming, cancellation and a client per language written by hand: rebuilding gRPC, badly |
+| WebSocket + JSON-RPC (DevTools style) | Browser-friendly | JSON for megabytes of memory; schema by convention |
+| Debug Adapter Protocol | VS Code's built-in debugging UI | No scans, analysis, frames or patches. Good as an **adapter on top** later, not as the core |
+| GDB remote protocol | Ghidra, IDA and gdb could attach | Same: a later **adapter** |
+
+Loopback gRPC round trips are well under a millisecond. The slowness
+today comes from round-trip count and data volume, which the design
+removes, not from per-call overhead.
+
+### Shape
+
+- **Services** (one per area):
+  - `Session`: hello, capabilities, clients, events;
+  - `Execution`, `Breakpoints`, `Watchpoints`, `Memory`, `Registers`;
+  - `Code`: disassembly, hints;
+  - `Index`: functions, xrefs, tables, strings;
+  - `Search`: scan sessions, pointer scan;
+  - `Snapshots`, `Trace`: traces, coverage, logs;
+  - `Os`, `Symbols`, `Patches`, `State`;
+  - `Input`, `Network`, `Media`: frames, screenshots, audio, console.
+- **Addresses** are `(space, offset)`, with spaces `EeVirtual`, `EeRam`,
+  `Scratchpad`, `Bios`, `IopVirtual`, `IopRam`, `Vu0/1Code/Data`,
+  `GsLocal`, `Spu2Ram`, `EeIo`, `IopIo` and `GsPrivileged`.
+  - Register-space reads with side effects (FIFOs) need an explicit
+    flag.
+  - `Translate` gives the aliases of a location for display.
+  - PCs are reported exactly as executed.
+- **Errors:**
+  - per call, with gRPC status plus a detail message: `Unmapped{space,
+    offset}`, `NotPaused`, `Unavailable{reason}`, …;
+  - reads return partial data with valid ranges instead of failing;
+  - `Hello` lists services, spaces, limits and features, such as
+    "symbols loaded" or "network adapter present".
+- **Streams instead of polling:**
+  - `Events`: pause/resume with reason and client, breakpoint and watch
+    hits, exceptions, state loaded, reset, module loaded, code
+    invalidated;
+  - `Watch(list)`: values pushed on change, at most once per field;
+  - `Console`, `Frames(format, max fps)` (the slow subscriber drops
+    frames), `NetCapture(filter)`, `TraceRecords(id)`, and progress of
+    long jobs (index, pointer scan).
+- **Long jobs:** index builds, scans and pointer scans are jobs. The
+  client gets an id, a progress stream, a result in pages, and can
+  cancel.
+- **Bulk data:** `bytes` fields. Memory reads of any size stream in
+  1 MiB chunks. Paged results everywhere (functions, xrefs, scan
+  results).
+- **Remote use:** binds `127.0.0.1` by default. `--debug-server
+  0.0.0.0:port --token …` allows a debugger on another machine, with
+  TLS optional. Because analysis runs in the emulator, a remote client
+  over a LAN only moves results, not memory images.
+- **Versioning:** the schema lives in this repo (`proto/ps2debug.proto`)
+  and is published as a versioned artifact. Fields are only ever added.
+  `Hello` reports the version.
+
+### MCP: two servers
+
+The AI layer is split along the same line as the features:
+
+| Server | Lives in | Tools | Talks to |
+|---|---|---|---|
+| **Emulator MCP** | This repo, two transports with the same tools: stdio (`crates/mcp`, `ps2 mcp [--attach addr]`) and streamable HTTP (`/mcp` on the debug server's port) | Everything live: execution, breakpoints, memory, registers, disassembly with hints, index and xrefs, scans, pointer scan, snapshots, traces, coverage, OS views, symbols, patches, state, pads, network, screenshots | The emulator's gRPC API, as one more client |
+| **Code Designer MCP** | Code Designer (rewrite of `CodeDesigner.AI`) | Project database (labels, structs, data formats, notes), CDS compile and patch, cheat archive, porter and converter, assets, media managers, online servers, agent coordination, memories and orchestration | The workspace service and the database |
+
+Why split:
+- **The emulator MCP works without Code Designer.** Any MCP client can
+  debug a game with nothing but `ps2`. It also stays small (token
+  economy), and it is versioned with the schema it wraps, so tools can't
+  drift from the API.
+- **Code Designer's MCP stops carrying emulator plumbing.** It keeps
+  what is specific to Code Designer.
+
+How the emulator MCP works:
+- **Tools come from the schema.** Custom options in the `.proto` give
+  each method its tool name, a short description, a domain and a risk
+  level (read-only, writes memory, dangerous). The emulator MCP builds
+  its tool list from them.
+- **Profiles work as Code Designer's do.** Domains and a risk cap, the
+  idea of `ToolProfile`/`ToolRisk` (for example `--profile live-debug`,
+  `--readonly`).
+- **Long jobs** (index, scans, pointer scan, traces) return a job id the
+  agent awaits or checks.
+- **Two transports share one tool table** (built from the schema):
+  - **stdio** (`ps2 mcp`) is an ordinary gRPC client and adds nothing
+    to the emulator process;
+  - **HTTP** runs in the debug server and calls the engine directly.
+
+  Both are off unless asked for.
+
+How the two servers cooperate:
+- **Shared vocabulary.** Both use the same address notation (`space:offset`, e.g.
+  `ee:0x1234560`) and symbol names. An agent can find a function with
+  emulator tools and save a label with Code Designer tools.
+- **Labels reach the emulator through the workspace service.** When a
+  label is saved, the service pushes it to the emulator's symbol map,
+  so the emulator MCP's disassembly shows it at once. The agent does
+  not copy anything between the servers.
+- **Coordination stays in Code Designer's MCP.** Multi-agent sessions,
+  orchestration and memories stay there. Agents attach the emulator MCP
+  alongside it.
+
+Code Designer's skills (`cd-reverse-function`, `cd-cheat-port`, …) are
+rewritten to use both servers.
+
+## 6. Plan
+
+Each stage is a PR in Ps2Emulator. Code Designer gets the matching
+client work, tested with SOCOM II (`F:\Games`), and every Ps2Emulator
+PR reports benchmarks with the server off and listening. Stages 3–6 can
+proceed in parallel once Stage 2 is in.
+
+| Stage | Emulator | Code Designer | Done when |
+|---|---|---|---|
+| **1. Engine** | `crates/debug`: run modes, pause and step kinds, EE and IOP breakpoints with conditions, watchpoints through a wrapping bus, address spaces, register files, event bus. Unit tests against small programs (the `emulator-testing` helpers) | — | Engine tests pass; `bench-ab --icount` identical with it off |
+| **2. Protocol core** | `crates/debug-server` (tonic), schema v1: `Session`, `Execution`, `Breakpoints`, `Watchpoints`, `Memory`, `Registers`, `Code` (plain disassembly), `Events`, `Console`, `Frames`; `--debug-server` | Generated C# and TS clients. The extension's disassembler, memory view, registers, breakpoints, console and game view on the new API, direct | A paused game is browsable and steppable from VS Code with no Bridge involved; event latency measured |
+| **3. Symbols and code index** | `Symbols` (ELF symtab, map files, pushed labels and data formats); `crates/analysis` code index on snapshots with page-invalidation refresh; disassembly rows with symbols, xrefs and code/data | Workspace service (new Bridge) pushes label sets and formats; xref and function views on `Index` | Xrefs and function list for SOCOM II's main ELF match or beat today's Bridge output |
+| **4. State hints** | Hint simulation with the interpreter on an overlay bus; hints in `Code` rows | Disassembler comment column from the server | Hints match today's `MipsAnalyzer` on sample functions, with any differences explained (expected where the C# analyzer is wrong) |
+| **5. Search and memory tools** | Scan sessions, pattern/string/float search, pointer scan, snapshots and diff, `Watch` subscriptions | Scanner, memory diff, watch lists and pointer UI on the new API | A health-value scan, then a pointer chain to it, in SOCOM II without moving RAM to the client |
+| **6. Dynamic analysis and OS views** | Traces, coverage and diff, who-writes/reads logs, observed indirect calls fed into the index, threads, modules, stack walk | Trace, coverage and call-stack views | "What code runs when I fire" and "who writes the health value" in one run each |
+| **7. Patches and devices** | Patch engine; pads; DEV9 network (reusing the adapter and NAT from PR #61's branch); audio; `State` service wired to the save-state project once it lands (slots, rewind) | Cheat engine moves from guest injection to `Patches`; pad, network and save-state panels | A cheat list applies natively; pads and network work from the UI |
+| **8. Retire the old stack** | Emulator MCP complete (it grows from stage 2: each stage adds its tools) | Code Designer MCP rewritten for workspace tools only; skills use both servers; old Bridge, `PineClient`, `InternalEmulatorClient` and the C# emulator retired | Today's AI workflows (`cd-reverse-function`, `cd-cheat-port`, …) run on the two new servers |
+| **9. Adapters (optional)** | GDB remote stub (Ghidra/IDA), DAP adapter, breakpoints in recompiled code | — | — |
+
+**Save states are a separate project**, with their own design doc, and
+not a stage of this plan:
+- Every device crate has to serialise its state, versioned, with
+  round-trip tests ("save, load, run N cycles, compare with an unbroken
+  run").
+- They help emulator testing as much as debugging.
+- The debugger's `State` service (file, slots, rewind) is a thin layer
+  on top, added when the project lands.
+
+The emulator MCP (`crates/mcp`, `ps2 mcp`) starts in stage 2 with the
+core tools. Each later stage adds its own tools in the same PR, so AI
+debugging is usable early and stage 8 is about retiring the old stack.
+
+## 7. Decisions
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | PR #61 (PINE) | **Paused.** Code Designer's UI and Bridge are rebuilt against this plan. Parts of the branch worth reusing: the DEV9 adapter and user-mode NAT, the GS stream's frame encoding, and the debugger memory accessors on `Ee` |
+| 2 | Protocol | **gRPC**, behind a transport-neutral engine (§5). Kept only if the stage-2 latency and idle-cost gates hold; otherwise a raw TCP front end for the same schema |
+| 3 | Direct clients | **Yes**, under the same stage-2 gates. The cost to the emulator is the same whichever client connects; going direct removes the relay hop |
+| 4 | Code Designer's C# emulator | **Retired** in stage 8, with `PineClient` and `InternalEmulatorClient` |
+| 5 | Emulator MCP transport | **Both:** stdio (`ps2 mcp`) and streamable HTTP (`/mcp` on the debug server) |
+| 6 | Save states | **A project of their own**, outside these stages; `State` is wired up when it lands |
+
+Still open, to settle when the stage starts:
+- the port number;
+- the address notation used in tools (`ee:0x…`);
+- whether the GDB and DAP adapters are wanted at all.

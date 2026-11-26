@@ -504,6 +504,14 @@ name = "ps2-cdvd"
 version = "0.1.0"
 
 [[package]]
+name = "ps2-debug"
+version = "0.1.0"
+dependencies = [
+ "ps2-ee",
+ "ps2-system",
+]
+
+[[package]]
 name = "ps2-ee"
 version = "0.1.0"
 dependencies = [
