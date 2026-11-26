@@ -131,9 +131,9 @@ impl DeviceState {
             let before = pad.input;
             let mut input = before;
             input.buttons &= !hold.buttons;
-            for bit in 0..16 {
+            for (bit, pressure) in input.pressure.iter_mut().enumerate() {
                 if hold.buttons & (1 << bit) != 0 {
-                    input.pressure[bit] = 0xff;
+                    *pressure = 0xff;
                 }
             }
             if let Some([lx, ly, rx, ry]) = hold.sticks {
