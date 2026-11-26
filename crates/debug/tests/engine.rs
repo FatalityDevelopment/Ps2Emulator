@@ -1,8 +1,9 @@
 //! The debugger engine driving a small program in main RAM.
 
 use ps2_debug::{
-    AccessKind, Action, AddressSpace, BreakpointSpec, ClientId, Compare, Condition, Debugger,
-    EeRegisters, Event, MemoryError, Operand, Register, StopReason, WatchSpec, registers, space,
+    AccessKind, AccessRange, Action, AddressSpace, BreakpointSpec, ClientId, Compare, Condition,
+    Debugger, EeRegisters, Event, MemoryError, Operand, Record, Register, StopReason, TraceSpec,
+    WatchSpec, registers, space,
 };
 use ps2_system::{BIOS_SIZE, Bios, System};
 
@@ -344,4 +345,54 @@ fn registers_are_captured_and_edited() {
     assert_eq!(ee.pc, MAIN);
     assert_eq!(ee.vu0_vf[3], [1, 2, 3, 4]);
     assert_eq!(ps2_debug::IopRegisters::capture(&system).gpr[4], 0x55);
+}
+
+#[test]
+fn traces_record_calls_returns_accesses_and_coverage() {
+    let mut system = system();
+    let mut debugger = Debugger::new();
+    let spec = TraceSpec {
+        coverage: true,
+        calls: true,
+        accesses: vec![AccessRange { range: 0x2_0000..0x2_0004, reads: true, writes: true }],
+        ..TraceSpec::default()
+    };
+    let id = debugger.start_trace(spec, CLIENT);
+    assert!(debugger.armed());
+    debugger.run(&mut system, 40).unwrap();
+    let trace = debugger.stop_trace(id).unwrap();
+    assert!(!debugger.armed(), "back to full speed");
+    let sp = system.ee.gpr(29) as u32;
+    assert_eq!(
+        trace.records(),
+        [
+            Record::Call { from: MAIN + 4, to: FUNC, sp, args: [DATA, 0, 0, 0], indirect: false },
+            Record::Return { from: FUNC + 4, to: MAIN + 0xc },
+            Record::Access { pc: MAIN + 0x10, address: 0x2_0000, size: 4, write: true, value: 2 },
+            Record::Access { pc: MAIN + 0x14, address: 0x2_0000, size: 4, write: false, value: 2 },
+        ],
+        "no fetches, no branches (not asked for)"
+    );
+    let coverage = trace.coverage();
+    assert_eq!(
+        coverage.ranges(None),
+        [(0x1_0000, 0x20), (0x1_0100, 0xc)],
+        "the spin's delay slot too"
+    );
+    assert!(trace.instructions() >= 40);
+}
+
+#[test]
+fn traces_follow_branches_and_stop_with_their_client() {
+    let mut system = system();
+    let mut debugger = Debugger::new();
+    let spec = TraceSpec { branches: true, limit: 3, ..TraceSpec::default() };
+    let id = debugger.start_trace(spec, CLIENT);
+    debugger.run(&mut system, 100).unwrap();
+    let spin = Record::Branch { from: MAIN + 0x18, to: MAIN + 0x18, indirect: false };
+    let trace = debugger.trace(id).unwrap();
+    assert_eq!(trace.records(), [spin; 3], "the jal and jr are calls, not branches");
+    assert!(trace.dropped() > 0);
+    debugger.remove_owned(&system, CLIENT);
+    assert!(debugger.trace(id).is_none() && !debugger.armed());
 }

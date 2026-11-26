@@ -1,9 +1,15 @@
 # Remote debugging and analysis for Code Designer — plan
 
 Status: **plan agreed in outline** (decisions in §7). Stage 1 (the
-engine, `crates/debug`) is implemented; nothing uses it yet. PINE
-(PR #61) is paused: Code Designer's UI and Bridge are being rebuilt
-against this plan instead.
+engine, `crates/debug`) and stage 2 are implemented: the protocol core
+(`crates/debug-server`, `--debug-server`), the emulator MCP server on
+stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
+Designer's direct client (branch `ps2debug-direct` there). Stage 3's
+emulator side (symbols and the code index), stage 4 (state hints),
+stage 5 (search and memory tools), stage 6 (dynamic analysis and OS
+views) and stage 7's patches, pads and network are implemented. PINE (PR #61)
+is paused: Code Designer's UI and Bridge are being rebuilt against this
+plan instead.
 
 Stage 1 as built:
 - **EE only.** IOP breakpoints need a hook inside the IOP's catch-up
@@ -11,6 +17,346 @@ Stage 1 as built:
 - **Watchpoints see EE loads and stores** on the bus. They do not see
   the scratchpad (inside the core) or DMA.
 - **GS local memory and the boot ROM are read-only** in `space`.
+
+Stage 2 as built (protocol core):
+- **Schema:** `proto/ps2debug.proto` v1 defines the `Session`,
+  `Execution`, `Breakpoints`, `Memory`, `Registers`, `Code` and `Media`
+  services.
+- **Server:** `crates/debug-server`, tonic on a single-threaded Tokio
+  runtime.
+- **Frontend:** `ps2 bios|elf … --debug-server <port | addr:port>`,
+  headless or with `--window`.
+- **Emulator MCP server:** `crates/mcp`, a client of the debug server
+  with 16 tools:
+  - status;
+  - pause, resume, step, run to, and waiting for a pause;
+  - memory: hex dumps, batched value reads, writes;
+  - registers, read and written;
+  - disassembly;
+  - breakpoints and watchpoints, listed and removed.
+
+  Two transports share the tool table:
+  - **stdio:** `ps2 mcp [--attach addr] [--readonly]`, a gRPC client of
+    a running emulator;
+  - **streamable HTTP:** `ps2 bios|elf … --debug-server <addr> --mcp
+    [--readonly]` serves `http://<addr>/mcp` on the gRPC port. Its tools
+    call the gRPC services in-process (a `Transport` over the server's
+    own routes), so there is no second network hop. It accepts loopback
+    `Host` names (and the bound address when it is a specific one) and
+    no browser `Origin`, against DNS rebinding.
+
+  `--readonly` leaves out the tools that write memory or registers.
+  Tools are written by hand for now; generating them from schema
+  annotations, as planned, can come once the schema settles.
+- **Cargo feature:** `debug-server` (on by default) in `crates/frontend`.
+  Built with `--no-default-features`, `ps2` has no networking code, and
+  `--debug-server` and `ps2 mcp` say so at run time.
+- **`Code.Disassemble` with `words`:** disassembles instruction words
+  the client already holds (a file, a buffer) as if at an address,
+  without a job on the emulation thread.
+- **Code Designer** (branch `ps2debug-direct`, `client/vscode`):
+  - `src/ps2debug/ps2DebugClient.ts`: a TypeScript client
+    (`@grpc/grpc-js`, schema parsed at run time from a vendored copy of
+    the `.proto`), following `Events` instead of polling;
+  - `BridgeClient` hands its live calls (memory, batched reads, writes,
+    registers, pause/resume/step, run-to, breakpoints, disassembly) to it
+    while it is attached. The views are unchanged;
+  - **CodeDesigner: Connect to Ps2Emulator** (setting
+    `codedesigner.ps2Emulator.debugServer`, default `127.0.0.1:28100`)
+    attaches it; no Bridge is needed to browse, step and break.
+  - Without the Bridge: no labels, data-format overrides or analyzer
+    comments in disassembly (stage 3, workspace service), and no VU0
+    Q/P/I/flags or GS privileged registers (not in schema v1).
+- **Not yet:**
+  - the C# client, for the workspace service that pushes labels
+    (stage 3);
+  - the extension's console and game view on `Media` (the views read
+    console text and frames through the Bridge today).
+- **Adaptive slicing:** while a client is active (a request in the last
+  250 ms), fields run in 1024 slices so requests are served promptly.
+  Otherwise a field runs in one slice, as without a server. Slicing
+  continuously cost about 34% of gameplay speed, which is why it is
+  adaptive.
+
+Stage 2 gates, measured on the development machine (Windows, i7 with
+Intel UHD 630), SOCOM II booting under `ps2 bios … --debug-server`:
+
+| Gate | Target | Measured | |
+|---|---|---|---|
+| Small read round trip, game running | < 200 µs | median 238–330 µs across runs | missed |
+| 256 small reads in one `ReadMany`, game running | — | median 549 µs per call, 2.1 µs per read | |
+| Small read round trip, paused | — | median 174 µs | |
+| 32 MiB main RAM read | < 100 ms | 114 ms (89 ms against a spin loop) | just over |
+| Listening, no client | within noise | 30 G cycles: 55.9 s vs 58.4 s without the server | passes |
+| Server off | identical | the run path is unchanged (`--icount` needs valgrind, not on this machine) | |
+
+For comparison, a raw TCP echo round trip on the same machine is 74 µs.
+About 100 µs goes to gRPC (HTTP/2, Tokio) and the hand-off to the
+emulation thread.
+
+Decision: batch instead of shaving the single round trip.
+- `Memory.ReadMany` serves many reads in one round trip, all from the
+  same moment of emulation.
+- Memory views, watch lists and structure dumps use it, so their cost is
+  one round trip per refresh, not one per value.
+- A raw TCP front end stays possible: the schema and engine do not depend
+  on gRPC.
+
+Stage 3 as built (symbols and code index):
+- **`crates/analysis`:** the code index, a port of the Bridge's
+  `XrefIndexService` (calls, jumps, branches, `lui`+`addiu`/`ori`
+  addresses and the loads and stores through them, pointers, switch
+  cases; functions; jump, pointer and float tables), with its own
+  instruction classifier (`usage`, after `GprUsage`). Its tests are the
+  Bridge's `TestXrefIndex` cases.
+- **Matches the Bridge exactly** on SOCOM II's main RAM (field 2636, in
+  game code): 909,153 references, 15,312 functions and 201 tables, none
+  different. Built in 434 ms, against 1,637 ms for the C# reference scan
+  alone.
+- **Symbols:** `crates/debug` `SymbolMap` (one name per address and
+  source; a client's wins over the ELF's) and an ELF `.symtab` reader.
+- **Schema additions** (fields only added): `Symbols` (`Set`, `Remove`,
+  `LoadElf`, `Lookup`, `List`), `Index` (`Build`, `Status`, `RefsTo`,
+  `Functions`, `Tables`), and `Line` gains `label`, `code_refs`,
+  `data_refs`, `function_start`, `target_label` and `table`.
+- **Off the emulation thread:** symbols and built indexes live with the
+  server; only the snapshot copy (32 MiB) is a job, and the index builds
+  on a thread of its own while the game runs.
+- **MCP tools:** `ps2_build_index`, `ps2_xrefs`, `ps2_functions`,
+  `ps2_symbols`, `ps2_set_labels`, `ps2_load_elf`; addresses can be
+  symbol names, and disassembly shows labels, reference counts and branch
+  targets' names.
+- **Not yet:**
+  - refreshing the index when the JIT invalidates code pages (its own
+    benchmarked hook in `crates/jit`); rebuild by hand for now;
+  - data-format overrides pushed from Code Designer influencing the
+    index;
+  - the workspace service (C#) pushing label sets on save.
+
+Stage 4 as built (state hints):
+- **`crates/analysis` `hints`:** what each instruction of a stretch of EE
+  code does with the values it sees, for the disassembler's comment
+  column. The rows run one at a time on the **EE interpreter itself**, on
+  a private copy of the CPU, over an overlay bus: loads read real memory
+  and see the copy's own stores, which never leave it. A value is shown
+  only when the simulation knows it (set by an instruction it ran from
+  known inputs, or taken from the paused CPU); stores of unknown values
+  make that memory unknown, device registers keep nothing that is stored
+  to them, and code reached by a jump or at a function's entry starts
+  over (`gp` aside). The wording is Code Designer's (`MipsAnalyzer`,
+  `CpuHelpers`), so its comment column reads the same either way: values,
+  built addresses, loads with their value and the string or pointer
+  chain there, calls with their arguments (the delay slot run first),
+  stack frames, syscalls by name, device registers by name, labels in
+  place of the addresses they name, and `[TAKEN]`/`[NOT TAKEN]` from the
+  paused PC to the next branch. Levels `full`, `addresses`, `off`, as in
+  Code Designer.
+- **Seeding, as the Bridge does:** while paused, the CPU's registers
+  apply fully from the PC on; before it, `gp` everywhere and `sp`, `fp`,
+  `s0`–`s7` in the PC's function. The simulation starts at the entry of
+  the function the lines are in (index permitting, at most 16 KiB back;
+  else 128 bytes), and resets at every function entry it meets.
+- **Protocol** (fields only added): `DisassembleRequest.hints`
+  (`HintLevel`, none by default) and `Line.hint`. Hints are computed in
+  the same job that reads the lines, on the emulation thread: 256 lines
+  take 9.9 ms with hints against 4.3 ms without, 24 lines when paused
+  2.2 ms (SOCOM II in game).
+- **MCP:** `ps2_disassemble` shows hints (`hints`: `full` by default,
+  `addresses`, `none`).
+- **Code Designer:** the direct client asks for hints at the
+  disassembler's level (`disasm.hintLevel`, kept locally without the
+  Bridge) and shows them in the comment column.
+- **Compared with `MipsAnalyzer`** on SOCOM II's main RAM (the stage 3
+  dump), every function the index finds hinted from a blank state, the
+  Bridge's way (7.4 million rows: 2.8 s here, 11.6 s in C#). Of the 2.11
+  million rows where both say something, after the differences below,
+  **98.7 % read identically**. Every sampled remaining row is one of
+  those cases (mostly values the C# analyzer took from loads it could
+  not do). The differences, and why:
+  - *C# shows values it never had.* Its analysis state is zeros where
+    it knows nothing, and several hints read that state without asking
+    whether it is known: `HI`/`LO` (`mfhi`, `mflo`, `mthi`, `div`), `SA`,
+    the FPU condition (`bc1f`/`bc1t` print `CC=False`), FPU registers
+    (`swc1` prints `$f0 = 0x00000000 (0)`), COP0 (`eret` returns to `PC =
+    0`), traps, `cache`, VU0 and most MMI operations (283,606 rows, plus
+    28,517 for FPU registers). Ps2Emulator tracks `HI`/`LO`, `SA`, the
+    condition, the accumulator and every FPR, so `mult` then `mfhi` shows
+    the real high word, and says nothing it does not know.
+  - *C# repeats a value.* After a load's value or a store it appends the
+    word memory holds there (`v1 ← [0x80018E80] = 0x00000003 =
+    0x00000003`, or after a store the destination's old contents, which
+    read like the stored value). Left out (28,692 rows).
+  - *Data words.* Function ranges include data, which decodes to
+    instructions writing `zero`; C# describes them, Ps2Emulator does not
+    (376,215 rows).
+  - *Loads C# cannot do.* Its bus reads unaligned, unmapped and
+    unbacked addresses (IOP RAM, `0x4000_0000` and up) as 0 and then
+    treats the result as known. Ps2Emulator follows its own address
+    translation and leaves a failed load unknown.
+  - *Device registers through KSEG1.* C# names only physical addresses
+    (`0x1000F000`); Ps2Emulator names `0xB000F000` too, and a load from
+    one has no value (memory has none) (650 rows).
+  - *Its decoder is stricter.* `mfc1`/`cfc1`/`mtc1`/`ctc1` with low bits
+    set, and branches with reserved `rt`, are data to both and get no
+    hint.
+- **Not yet:** IOP code (the hints are the EE's); hints for client-held
+  words use memory for loads and the lead-in, as if the words were
+  there.
+
+Stage 5 as built (search and memory tools):
+- **`crates/analysis` `scan`:** value scans as Code Designer's scanner
+  (`ValueScanEngine`, after Cheat Engine) does them: exact, not, greater,
+  less, between and unknown first scans; changed, unchanged, increased,
+  decreased, increased/decreased by next scans; integers of 1–8 bytes,
+  signed or not, floats and doubles (equal when they round to the value
+  as typed), Latin-1 strings and byte patterns with `??`. A set keeps a
+  copy of the region and a bit per slot while it is large, offsets and
+  values once at most a million candidates are left. `scan::diff`
+  compares two copies in words.
+- **`crates/analysis` `pointers`:** pointer chains from base addresses
+  to a target, searched backwards level by level from a snapshot (each
+  location once, at its shortest depth), and `resolve` to follow a chain
+  in memory now. Pointer values fold their aliases and must be
+  word-aligned (objects are; the offset after one need not be).
+- **Protocol** (only additions): `Search` (`NewScan`, `NextScan`,
+  `UndoScan`, `ScanResults`, `EndScan`, `ListScans`, `FindPointers`,
+  `CheckPointers`), `Snapshots` (`Take`, `List`, `Drop`, `Diff`,
+  `History`) and `Memory.Watch` (items' bytes as they change, sampled
+  every 16 ms or more). Sessions (at most 8), snapshots (at most 8) and
+  the copies they compare with stay in the emulator: a job copies memory,
+  the comparing runs on the blocking pool, and clients page through
+  results.
+- **MCP:** `ps2_scan` (first and next scans), `ps2_scan_results`,
+  `ps2_undo_scan`, `ps2_end_scan`, `ps2_find_pointers`,
+  `ps2_check_pointers`, `ps2_snapshot`, `ps2_diff`.
+- **Code Designer:** with Ps2Emulator connected directly, the Cheat
+  Scanner's sessions run in the emulator (first and next scans, undo,
+  paging); two commands find pointer chains to an address and check them
+  again later.
+- **On SOCOM II** (intro running, through Code Designer's client): an
+  unknown scan of main RAM from 0x100000 (8.1 million candidates, 10 ms),
+  then five rounds of frame-advancing and scanning *increased*, then
+  *unchanged* while paused, left the game's two frame counters
+  (`0x0044f1bc`, `0x0044f23c`); the first narrowing took 200 ms, the
+  rest 1–2 ms. A pointer scan to one found 1000+ chains in 51 ms (into
+  the static block that holds it), and after three more seconds of play
+  999 of them still led to it. Nothing but results crossed to the client.
+- **Not yet:**
+  - the plan's health value: taking damage needs pad input (stage 7);
+  - Code Designer's memory diff and watch list views on `Snapshots` and
+    `Watch` (its snapshot manager still writes files);
+  - a smarter default for pointer bases (the main ELF's data), which
+    needs the ELF's segments.
+
+Stage 6 as built (dynamic analysis and OS views):
+- **`crates/debug` `trace`:** traces recorded inside the run loop:
+  coverage (a bit per RAM word), calls with the arguments the callee got
+  (after the delay slot) and returns, taken branches and jumps, every
+  instruction, and loads and stores to chosen ranges ("who writes this",
+  without the instruction's own fetch). Records are bounded (65536 by
+  default, 4 million at most), later ones counted. A trace arms the
+  debugger like a breakpoint does: interpreted while it runs (about 5.7
+  million instructions a second on SOCOM II in a release build), full
+  speed again when the last one stops. Nothing in `ee`, `system` or
+  `jit` changed.
+- **`crates/debug` `os`:** EE threads (the kernel's table, found from the
+  code that addresses it), IOP threads (`thbase`'s list, from its export
+  table) and IOP modules (`loadcore`'s list), read in place with
+  PCSX2's layouts. **`crates/analysis` `stack`:** stack walks from a PC,
+  `ra` and `sp` (PCSX2's `MipsStackWalk`), with function starts from the
+  EE index.
+- **Protocol** (only additions): `Trace` (`Start` with a field count to
+  stop by itself, `Stop`, `Status`, `List`, `Records`, `Coverage` with
+  an optional trace to leave out, `CallGraph`, `Drop`), `Os`
+  (`EeThreads`, `IopThreads`, `IopModules`, `StackWalk`), and the
+  `REF_OBSERVED` reference kind: when a trace stops, the calls and jumps
+  through registers it saw join `Index.RefsTo`.
+- **MCP:** `ps2_trace_start`, `ps2_trace_stop`, `ps2_trace_records`,
+  `ps2_coverage`, `ps2_call_graph`, `ps2_threads`, `ps2_modules`,
+  `ps2_stack`; `ps2_xrefs` knows kind `observed`.
+- **Code Designer:** with Ps2Emulator connected directly, the
+  disassembler's Threads and Modules tabs read the emulator's OS views
+  and its Call Stack tab shows the emulator's walk (its guess from the
+  stack bytes stays without one); commands trace who writes an address
+  and record coverage to show what ran only the second time.
+- **On SOCOM II** (intro running, through Code Designer's client):
+  - writes to a 4 KiB block of game data over 10 fields found
+    `0x0044f240` written by `swc1 $f12` at `0x002da974`; the frame counter
+    stage 5 found (`0x0044f1bc`) is not written by EE code (DMA);
+  - two 30-field coverage traces, 3 s apart: 12,171 and 12,183 distinct
+    instructions, 12 only in the second;
+  - 5 EE threads, 29 IOP threads, 38 IOP modules; a stack walk from the
+    PC eight frames deep, through the index's functions;
+  - a 10-field calls trace: 39,858 records, 465 calls through registers
+    (now observed references) and a 347-edge call graph.
+- **Not yet:**
+  - the plan's "what code runs when I fire": firing needs pad input
+    (stage 7); the coverage diff it needs works;
+  - DMA writes in access logs (DMA moves data without the EE);
+  - IOP traces and IOP stack walks;
+  - Code Designer views for trace records and the call graph (commands
+    and MCP for now).
+
+Stage 7 as built so far (patches and pads):
+- **`crates/debug` `patch`:** raw (decrypted) PS2 cheat codes, translated
+  and run as Code Designer's cheat engine does (its `RawCodeTranslator`
+  and the MIPS engine it injects): constant writes (0, 1, 2), increments
+  and decrements (3), serial writes (4), the timer (B) and compares that
+  guard the lines after them (C, D, E, unsigned); hook and master codes
+  (9, F) are not needed and ignored. The emulator applies enabled patches
+  at the start of every field through the bus (so patched code is
+  recompiled), with nothing injected into or hooked in the game.
+- **Pads:** clients hold buttons and sticks on a port, or press them for
+  some fields, on top of the frontend's own controller (a button held by
+  either is held). Applied at the start of each field; the override comes
+  off by itself when released, whether or not the frontend sets the
+  input every field.
+- **Protocol** (only additions): `Patches` (`Set`, `List`, `Enable`,
+  `Remove`) and `Pads` (`Hold`, `Press`, `Release`, `Get`).
+- **MCP:** `ps2_set_patch`, `ps2_patches`, `ps2_enable_patch`,
+  `ps2_remove_patch`, `ps2_press`, `ps2_hold`, `ps2_release` (setting
+  patches and holding buttons are left out read-only).
+- **Code Designer:** with Ps2Emulator connected directly, its cheat
+  engine (inject, update, remove, status) is a patch the emulator applies
+  itself, so no hook address is needed; one-shot "apply cheats" is a
+  patch removed after its first field; its virtual controller (PINE pad
+  calls) holds buttons and sticks through `Pads`.
+- **On SOCOM II, through Code Designer's client and nothing else:** pad
+  presses took the game from the memory card prompt through the menus
+  (rank, controller configuration, the mission briefing) into the first
+  mission. There, a scan for the ammo count (exact 27; fire with R1;
+  *decreased*; *unchanged*) went from 569 candidates to one,
+  `0x0170dd24`, the HUD's count; a pointer scan to it found 200+ chains in
+  170 ms; and the patch `2170dd24 0000001E` held it at 30 while firing,
+  the HUD showing 30/30.
+
+Stage 7's network part:
+- **`crates/dev9`, `crates/net`** (from PR #61's branch, without PINE):
+  the expansion-bay network adapter (SPEED, SMAP, EEPROM, a capture queue
+  and a dissector) and a user-mode NAT behind it (ARP, DHCP, DNS, UDP and
+  TCP through host sockets), attached with `--network`.
+- **Protocol** (only additions): `Network` (`Status`, `SetCapture`,
+  `SetFilter`, `TakeCaptured`, `Inject`). Captured frames carry their
+  bytes and the dissector's line per layer; injected frames go out of the
+  PS2 to the NAT or into the PS2 as if received.
+- **MCP:** `ps2_network` (adapter, addresses, counters) and
+  `ps2_capture` (capture for some seconds, a line per frame).
+- **Code Designer:** with Ps2Emulator connected directly, its network
+  panel's status, counters, capture (start, stop, filters, draining into
+  the packet table) and plain injection go through `Network`; the table's
+  rows are built from the dissector's lines. Payload rewrites and TCP
+  continuation before injecting, the SCERT/Medius dissector and the
+  message catalog stay with the Bridge.
+- **On SOCOM II, with `--network`, through Code Designer's client:** an
+  ARP request and a DNS query (`example.com`) sent out of the PS2 were
+  answered by the NAT's gateway (`192.0.2.1`), the query resolved by the
+  host; all four frames came back as packet table rows (`TX UDP
+  192.0.2.100:49152 -> 192.0.2.1:53`, ...), and an ARP-only filter kept
+  only the ARP frames.
+- **Audio is deferred:** the SPU2 does not synthesise sound yet, so there
+  is nothing to stream or mute.
+- **Not yet:** the `State` service (with the save-state project) and
+  Code Designer's save-state panel; audio once the SPU2 makes sound.
 
 ## Goal
 
