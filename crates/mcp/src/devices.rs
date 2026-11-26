@@ -170,9 +170,8 @@ fn capture_filter(args: &CaptureArgs) -> Result<CaptureFilter, String> {
 
 #[tool_router(router = devices_router, vis = "pub(crate)")]
 impl Ps2Tools {
-    #[tool(
-        description = "The network adapter (DEV9, attached with --network): MAC, the PS2's         address, traffic counters."
-    )]
+    #[tool(description = "The network adapter (DEV9, attached with --network): MAC, the PS2's \
+        address, traffic counters.")]
     async fn ps2_network(&self) -> ToolResult {
         let s = tri!(self, NetworkClient::new(self.channel.clone()).status(Empty {}).await)
             .into_inner();
@@ -191,9 +190,8 @@ impl Ps2Tools {
         ))
     }
 
-    #[tool(
-        description = "Capture the network traffic for a few seconds of play and list it, a         line per frame (direction, then each layer: Ethernet, ARP/IPv4, TCP/UDP, DNS/DHCP)."
-    )]
+    #[tool(description = "Capture the network traffic for a few seconds of play and list it, a \
+        line per frame (direction, then each layer: Ethernet, ARP/IPv4, TCP/UDP, DNS/DHCP).")]
     async fn ps2_capture(&self, Parameters(args): Parameters<CaptureArgs>) -> ToolResult {
         let filter = tri!(self, capture_filter(&args));
         let direction = match args.direction.as_deref().unwrap_or("both") {
@@ -227,10 +225,7 @@ impl Ps2Tools {
                 format!("{way} {} bytes  {}", f.data.len(), layers.join("  "))
             })
             .collect();
-        ok(lines.join(
-            "
-",
-        ))
+        ok(lines.join("\n"))
     }
 
     #[tool(description = "Apply cheat codes natively: raw (decrypted) PS2 codes the emulator \
