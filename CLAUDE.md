@@ -7,7 +7,9 @@ A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
 (Graphics Synthesizer), `crates/vu` (vector units, VIF), `crates/ipu`
 (MPEG decoder), `crates/jit` (native code backend), `crates/gpu` (Vulkan
 compute backend for the GS, see `docs/gpu-renderer.md`), `crates/debug`
-(debugger engine for remote debuggers, see `docs/codedesigner-analysis.md`)
+(debugger engine for remote debuggers, see `docs/codedesigner-analysis.md`),
+`crates/debug-server` (its opt-in gRPC server, `proto/ps2debug.proto`),
+`crates/mcp` (the emulator MCP server, `ps2 mcp`, a client of that server)
 and `crates/frontend` (`ps2` CLI). Only two crates may use `unsafe`, each
 confined to one module behind a safe API: `crates/jit` in its `memory.rs`
 and `crates/gpu` in its `vk.rs`.

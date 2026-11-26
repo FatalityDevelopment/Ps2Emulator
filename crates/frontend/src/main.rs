@@ -6,13 +6,18 @@ mod bench_gs;
 mod bench_vu;
 mod console;
 mod controller;
+mod debugging;
 mod input;
 mod repl;
 mod window;
 
-use std::{collections::VecDeque, path::Path, process::ExitCode, time::Instant};
+use std::{
+    collections::VecDeque, io::Write, path::Path, process::ExitCode, sync::atomic::AtomicBool,
+    time::Instant,
+};
 
 use args::{Args, Command};
+use debugging::Session;
 use ps2_cdvd::Disc;
 use ps2_ee::{Bus, Instruction, disassemble};
 use ps2_gs::renderer::Renderer;
@@ -48,6 +53,10 @@ fn run(args: &Args) -> Result<(), String> {
         bench_vu(args.steps);
         return Ok(());
     }
+    // Standard output belongs to the MCP protocol: print nothing else.
+    if let Command::Mcp { attach, readonly } = &args.command {
+        return debugging::run_mcp(attach, *readonly);
+    }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
         Command::Elf { path, bios } => {
@@ -62,7 +71,9 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
-        Command::BenchGs { .. } | Command::BenchVu => unreachable!("handled above"),
+        Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
+            unreachable!("handled above")
+        }
     };
     if args.interpreter {
         system.set_recompiler(false);
@@ -120,16 +131,31 @@ fn run(args: &Args) -> Result<(), String> {
         );
         system.bus.cdvd.insert_disc(disc);
     }
+    let session = match args.debug_server {
+        Some(addr) => Some(debugging::start(addr, args.mcp_http)?),
+        None => None,
+    };
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs { .. } | Command::BenchVu => None,
+            Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
+                None
+            }
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let outcome = window::run(system, args.steps, &name)?;
+        let outcome = window::run(system, args.steps, &name, session)?;
         system = outcome.system;
         report(&mut system, outcome.executed, outcome.seconds, &VecDeque::new());
         if let Err(error) = outcome.result {
+            println!("stopped: {error}");
+        }
+    } else if let Some(mut session) = session {
+        let started = Instant::now();
+        let start_cycles = system.ee.cycles();
+        let result = run_debugged(&mut system, args.steps, &mut session);
+        let executed = system.ee.cycles() - start_cycles;
+        report(&mut system, executed, started.elapsed().as_secs_f64(), &VecDeque::new());
+        if let Err(error) = result {
             println!("stopped: {error}");
         }
     } else {
@@ -317,6 +343,33 @@ fn execute(system: &mut System, args: &Args) {
     }
     if let Err(error) = result {
         println!("stopped: {error}");
+    }
+}
+
+/// Runs field by field under a debug session for up to `steps` EE cycles,
+/// printing console text as it comes (and sending it to subscribers).
+fn run_debugged(
+    system: &mut System,
+    steps: u64,
+    session: &mut Session,
+) -> Result<(), ps2_ee::EeError> {
+    let field = system.timing().field_cycles;
+    let start = system.ee.cycles();
+    let never = AtomicBool::new(false);
+    loop {
+        let executed = system.ee.cycles() - start;
+        if executed >= steps {
+            return Ok(());
+        }
+        session.run_field(system, field.min(steps - executed), &never)?;
+        let (ee, iop) = (system.bus.take_console_output(), system.bus.iop_console.take());
+        if !ee.is_empty() || !iop.is_empty() {
+            let mut out = std::io::stdout().lock();
+            // Console output is best effort: a closed stdout must not stop emulation.
+            let _ =
+                out.write_all(&ee).and_then(|()| out.write_all(&iop)).and_then(|()| out.flush());
+            session.console(&ee, &iop);
+        }
     }
 }
 

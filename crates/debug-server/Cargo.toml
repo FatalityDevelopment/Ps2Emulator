@@ -1,0 +1,27 @@
+[package]
+name = "ps2-debug-server"
+description = "The PS2 emulator's opt-in debug server: the ps2debug gRPC protocol over the debugger engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-debug = { path = "../debug" }
+ps2-ee = { path = "../ee" }
+ps2-system = { path = "../system" }
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[lints]
+workspace = true
