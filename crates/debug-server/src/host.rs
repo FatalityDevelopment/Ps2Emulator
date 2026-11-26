@@ -16,7 +16,7 @@ use ps2_system::System;
 use tokio::sync::{broadcast, oneshot, watch};
 use tonic::Status;
 
-use crate::{analysis::AnalysisState, proto};
+use crate::{analysis::AnalysisState, proto, search::SearchState};
 
 /// Work for the emulation thread.
 pub(crate) type Job = Box<dyn FnOnce(&mut System, &mut Debugger) + Send>;
@@ -32,6 +32,8 @@ pub(crate) struct Shared {
     pub(crate) fields: AtomicU64,
     /// Symbols and code indexes (no emulation state).
     pub(crate) analysis: AnalysisState,
+    /// Scan sessions and snapshots.
+    pub(crate) search: SearchState,
 }
 
 impl Shared {
@@ -44,6 +46,7 @@ impl Shared {
             next_client: AtomicU32::new(1),
             fields: AtomicU64::new(0),
             analysis: AnalysisState::new(),
+            search: SearchState::default(),
         }
     }
 }
