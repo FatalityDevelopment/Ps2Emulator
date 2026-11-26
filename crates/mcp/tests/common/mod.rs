@@ -30,6 +30,11 @@ impl Emulator {
 
     /// Like [`Emulator::start`], serving `extra` routes beside gRPC.
     pub fn start_with(extra: Option<ExtraRoutes>) -> Self {
+        Self::start_setup(extra, |_| {})
+    }
+
+    /// Like [`Emulator::start_with`], with `setup` run on the system first.
+    pub fn start_setup(extra: Option<ExtraRoutes>, setup: impl FnOnce(&mut System)) -> Self {
         let mut system = System::new(Bios::new(vec![0; BIOS_SIZE]).unwrap());
         for (k, word) in PROGRAM.iter().enumerate() {
             let at = (MAIN & 0x1fff_ffff) as usize + 4 * k;
@@ -37,6 +42,7 @@ impl Emulator {
         }
         system.ee.cop0_mut().write(12, 0x7000_0000);
         system.ee.set_pc(MAIN);
+        setup(&mut system);
         let mut session = Session::start_with("127.0.0.1:0".parse().unwrap(), extra).unwrap();
         let addr = session.server.local_addr().to_string();
         let stop = Arc::new(AtomicBool::new(false));

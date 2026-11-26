@@ -282,3 +282,39 @@ async fn patch_and_pad_tools() {
     assert!(error && text.contains("one of protocol, port or ip"), "{text}");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_tools() {
+    let blank = Emulator::start();
+    let blank_client = client(&blank.addr, false).await;
+    let (text, error) = call(&blank_client, "ps2_screenshot", json!({})).await;
+    assert!(error && text.contains("nothing is displayed"), "{text}");
+    blank_client.cancel().await.unwrap();
+
+    // Circuit 1 on: 64x32 pixels of the background colour.
+    let emulator = Emulator::start_setup(None, |system| {
+        system.bus.gs.write64(0x00, 1);
+        system.bus.gs.write64(0x70, 10 << 9);
+        system.bus.gs.write64(0x80, (63 << 32) | (31 << 44));
+        system.bus.gs.write64(0xe0, 0x30_20_10);
+    });
+    let client = client(&emulator.addr, false).await;
+    let (text, error) = call(&client, "ps2_console", json!({})).await;
+    assert!(!error && text == "no console output", "{text}");
+    let (text, error) = call(&client, "ps2_console", json!({ "source": "spu" })).await;
+    assert!(error && text.contains("ee, iop or both"), "{text}");
+
+    let (text, error) = call(&client, "ps2_frame_advance", json!({ "fields": 2 })).await;
+    assert!(!error && text.starts_with("frame advance done"), "{text}");
+    let Value::Object(args) = json!({ "half": true }) else { unreachable!() };
+    let result = client
+        .call_tool(CallToolRequestParams::new("ps2_screenshot").with_arguments(args))
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+    assert!(result.content[0].as_text().unwrap().text.starts_with("32×16"));
+    let image = result.content[1].as_image().expect("an image");
+    assert_eq!(image.mime_type, "image/png");
+    assert!(image.data.starts_with("iVBORw0KGgo"), "PNG data in base64");
+    client.cancel().await.unwrap();
+}

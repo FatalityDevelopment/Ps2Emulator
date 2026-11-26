@@ -1,7 +1,11 @@
 //! The gRPC services: each request is checked, run on the emulation thread
 //! as a job, and its result converted back.
 
-use std::{pin::Pin, sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Arc, PoisonError, atomic::Ordering},
+    time::Duration,
+};
 
 use ps2_debug::{
     AddressSpace, BreakpointSpec, ClientId, EeRegisters, IopRegisters, MemoryError, PointId,
@@ -510,10 +514,37 @@ fn read_lines(system: &mut ps2_system::System, address: u32, count: u32) -> Vec<
 impl Media for Service {
     type ConsoleStream = Streamed<proto::ConsoleText>;
 
-    async fn console(&self, _: Request<proto::ConsoleRequest>) -> Reply<Self::ConsoleStream> {
-        let text = BroadcastStream::new(self.shared.console.subscribe())
-            .filter_map(|text| text.ok().map(Ok));
+    async fn console(&self, request: Request<proto::ConsoleRequest>) -> Reply<Self::ConsoleStream> {
+        let (backlog, receiver) = {
+            // Text is sent with the history held: none is missed or repeated.
+            let history =
+                self.shared.console_history.lock().unwrap_or_else(PoisonError::into_inner);
+            let backlog: Vec<_> = if request.into_inner().backlog {
+                history.texts().cloned().map(Ok).collect()
+            } else {
+                Vec::new()
+            };
+            (backlog, self.shared.console.subscribe())
+        };
+        let text = tokio_stream::iter(backlog)
+            .chain(BroadcastStream::new(receiver).filter_map(|text| text.ok().map(Ok)));
         Ok(Response::new(Box::pin(text)))
+    }
+
+    async fn screenshot(&self, _: Request<Empty>) -> Reply<proto::FrameImage> {
+        let shared = Arc::clone(&self.shared);
+        let image = self
+            .host
+            .call(move |system, _| {
+                system.bus.gs.frame().map(|frame| proto::FrameImage {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: frame.rgba,
+                    field: shared.fields.load(Ordering::Relaxed),
+                })
+            })
+            .await?;
+        image.map(Response::new).ok_or_else(|| Status::failed_precondition("nothing is displayed"))
     }
 
     type FramesStream = Streamed<proto::FrameImage>;

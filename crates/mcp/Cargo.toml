@@ -17,6 +17,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 tokio-stream = "0.1"
 tonic = "0.14"
+png = "0.18"
+base64 = "0.22"
 
 [dev-dependencies]
 ps2-system = { path = "../system" }

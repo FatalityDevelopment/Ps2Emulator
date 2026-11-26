@@ -5,7 +5,7 @@ use std::{
     io,
     net::{SocketAddr, TcpListener},
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicUsize, Ordering},
         mpsc::{Receiver, RecvTimeoutError, channel},
     },
@@ -174,14 +174,20 @@ impl Server {
         }
     }
 
-    /// Sends console text to `Console` subscribers.
+    /// Sends console text to `Console` subscribers, and keeps the recent
+    /// text for later ones.
     pub fn console(&self, iop: bool, text: &[u8]) {
-        if text.is_empty() || self.shared.console.receiver_count() == 0 {
+        if text.is_empty() {
             return;
         }
         let source = if iop { Source::Iop } else { Source::Ee };
         let text = proto::ConsoleText { source: source.into(), text: text.to_vec() };
-        let _ = self.shared.console.send(text);
+        let mut history =
+            self.shared.console_history.lock().unwrap_or_else(PoisonError::into_inner);
+        history.push(&text);
+        if self.shared.console.receiver_count() != 0 {
+            let _ = self.shared.console.send(text);
+        }
     }
 
     /// Applies what clients set up for every field (held pad input,
