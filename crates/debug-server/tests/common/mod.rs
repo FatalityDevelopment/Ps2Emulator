@@ -30,6 +30,11 @@ impl Emulator {
     /// Runs the test program (or the BIOS at `PS2_BIOS`, if `bios` and
     /// set) under a session on a free port.
     pub(crate) fn start(bios: bool) -> Self {
+        Self::start_with(bios, |_| {})
+    }
+
+    /// [`Emulator::start`], with `setup` run on the system first.
+    pub(crate) fn start_with(bios: bool, setup: impl FnOnce(&mut System)) -> Self {
         let image = bios
             .then(|| std::env::var_os("PS2_BIOS"))
             .flatten()
@@ -45,6 +50,7 @@ impl Emulator {
             system.ee.cop0_mut().write(12, 0x7000_0000);
             system.ee.set_pc(MAIN);
         }
+        setup(&mut system);
         let mut session = Session::start("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = session.server.local_addr();
         let stop = Arc::new(AtomicBool::new(false));
