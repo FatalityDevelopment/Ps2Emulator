@@ -28,12 +28,14 @@ use crate::{
         index_server::IndexServer,
         media_server::{Media, MediaServer},
         memory_server::{Memory, MemoryServer},
+        os_server::OsServer,
         registers_server::{Registers, RegistersServer},
         search_server::SearchServer,
         session_server::{Session, SessionServer},
         snapshots_server::SnapshotsServer,
         step_request::Kind,
         symbols_server::SymbolsServer,
+        trace_server::TraceServer,
     },
 };
 
@@ -71,6 +73,8 @@ impl Service {
             .add_service(limited!(IndexServer, self.clone()))
             .add_service(limited!(SearchServer, self.clone()))
             .add_service(limited!(SnapshotsServer, self.clone()))
+            .add_service(limited!(TraceServer, self.clone()))
+            .add_service(limited!(OsServer, self.clone()))
             .add_service(limited!(MediaServer, self))
             .clone()
             .routes()
@@ -78,7 +82,7 @@ impl Service {
 }
 
 /// Fully qualified names of the services, for `Hello`.
-const SERVICES: [&str; 11] = [
+const SERVICES: [&str; 13] = [
     "ps2debug.v1.Session",
     "ps2debug.v1.Execution",
     "ps2debug.v1.Breakpoints",
@@ -90,6 +94,8 @@ const SERVICES: [&str; 11] = [
     "ps2debug.v1.Index",
     "ps2debug.v1.Search",
     "ps2debug.v1.Snapshots",
+    "ps2debug.v1.Trace",
+    "ps2debug.v1.Os",
 ];
 
 fn space_name(space: AddressSpace) -> &'static str {

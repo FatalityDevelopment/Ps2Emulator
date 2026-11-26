@@ -26,6 +26,7 @@ mod search;
 mod server;
 mod service;
 mod session;
+mod trace;
 mod transport;
 
 /// Types and services generated from `proto/ps2debug.proto`.

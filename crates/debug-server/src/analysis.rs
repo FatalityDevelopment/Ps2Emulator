@@ -8,6 +8,7 @@
 //! thread of its own while the game keeps running.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -75,6 +76,9 @@ impl IndexSlot {
 pub(crate) struct AnalysisState {
     pub(crate) symbols: RwLock<SymbolMap>,
     pub(crate) indexes: [IndexSlot; 2],
+    /// Calls and jumps through registers that traces saw: target to the
+    /// instructions that went there (folded addresses).
+    pub(crate) observed: RwLock<BTreeMap<u32, BTreeSet<u32>>>,
 }
 
 impl AnalysisState {
@@ -82,7 +86,24 @@ impl AnalysisState {
         Self {
             symbols: RwLock::new(SymbolMap::new()),
             indexes: [IndexSlot::new(), IndexSlot::new()],
+            observed: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Adds `from -> to` edges a trace saw.
+    pub(crate) fn observe(&self, edges: impl IntoIterator<Item = (u32, u32)>) {
+        let mut observed = self.observed.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (from, to) in edges {
+            observed
+                .entry(address::normalize(to, false))
+                .or_default()
+                .insert(address::normalize(from, false));
+        }
+    }
+
+    /// The EE index, when built.
+    pub(crate) fn ee_index(&self) -> Option<Arc<Built>> {
+        self.indexes[proto::IndexRegion::IndexEeRam as usize].ready()
     }
 
     pub(crate) fn symbols(&self) -> std::sync::RwLockReadGuard<'_, SymbolMap> {
@@ -394,23 +415,51 @@ impl Index for Service {
         let analysis = &self.shared.analysis;
         let mut found = Vec::new();
         let target = address::normalize(request.address, false);
+        let wanted = |kind: proto::RefKind| kinds.is_empty() || kinds.contains(&(kind as i32));
         for built in analysis.ready() {
             let Some(at) = query(&built.index, target) else { continue };
             for r in built.index.refs_to(at) {
                 let kind = ref_kind_to_wire(r.kind);
-                if kinds.is_empty() || kinds.contains(&(kind as i32)) {
-                    found.push((Arc::clone(&built), *r, kind));
+                if wanted(kind) {
+                    found.push((r.from, Some((Arc::clone(&built), *r)), kind));
                 }
             }
         }
-        found.sort_by_key(|(_, r, _)| r.from);
+        if wanted(proto::RefKind::RefObserved) {
+            let observed =
+                analysis.observed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &from in observed.get(&target).into_iter().flatten() {
+                found.push((from, None, proto::RefKind::RefObserved));
+            }
+        }
+        found.sort_by_key(|(from, _, _)| *from);
         let total = found.len() as u32;
         let symbols = analysis.symbols();
+        let ee = analysis.ee_index();
         let refs = found
             .into_iter()
             .skip(request.offset as usize)
             .take(page_limit(request.limit))
-            .map(|(built, r, kind)| {
+            .map(|(from, indexed, kind)| {
+                let Some((built, r)) = indexed else {
+                    // Seen by a trace: described from the EE index, if built.
+                    let index = ee.as_ref().map(|b| &b.index);
+                    let word = index.and_then(|i| i.word(from)).unwrap_or(0);
+                    let function = index.and_then(|i| i.function_at(from)).map(|f| f.start);
+                    let function_name = function
+                        .and_then(|f| symbols.at(f))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    let text = ps2_ee::disassemble(Instruction(word), from);
+                    return proto::Ref {
+                        from,
+                        kind: kind.into(),
+                        word,
+                        text,
+                        function,
+                        function_name,
+                    };
+                };
                 let index = &built.index;
                 let word = index.word(r.from).unwrap_or(0);
                 let pc =

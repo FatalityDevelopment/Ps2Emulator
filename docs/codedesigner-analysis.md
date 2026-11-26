@@ -5,8 +5,9 @@ engine, `crates/debug`) and stage 2 are implemented: the protocol core
 (`crates/debug-server`, `--debug-server`), the emulator MCP server on
 stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
 Designer's direct client (branch `ps2debug-direct` there). Stage 3's
-emulator side (symbols and the code index), stage 4 (state hints) and
-stage 5 (search and memory tools) are implemented. PINE (PR #61)
+emulator side (symbols and the code index), stage 4 (state hints),
+stage 5 (search and memory tools) and stage 6 (dynamic analysis and OS
+views) are implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -246,6 +247,55 @@ Stage 5 as built (search and memory tools):
     `Watch` (its snapshot manager still writes files);
   - a smarter default for pointer bases (the main ELF's data), which
     needs the ELF's segments.
+
+Stage 6 as built (dynamic analysis and OS views):
+- **`crates/debug` `trace`:** traces recorded inside the run loop:
+  coverage (a bit per RAM word), calls with the arguments the callee got
+  (after the delay slot) and returns, taken branches and jumps, every
+  instruction, and loads and stores to chosen ranges ("who writes this",
+  without the instruction's own fetch). Records are bounded (65536 by
+  default, 4 million at most), later ones counted. A trace arms the
+  debugger like a breakpoint does: interpreted while it runs (about 5.7
+  million instructions a second on SOCOM II in a release build), full
+  speed again when the last one stops. Nothing in `ee`, `system` or
+  `jit` changed.
+- **`crates/debug` `os`:** EE threads (the kernel's table, found from the
+  code that addresses it), IOP threads (`thbase`'s list, from its export
+  table) and IOP modules (`loadcore`'s list), read in place with
+  PCSX2's layouts. **`crates/analysis` `stack`:** stack walks from a PC,
+  `ra` and `sp` (PCSX2's `MipsStackWalk`), with function starts from the
+  EE index.
+- **Protocol** (only additions): `Trace` (`Start` with a field count to
+  stop by itself, `Stop`, `Status`, `List`, `Records`, `Coverage` with
+  an optional trace to leave out, `CallGraph`, `Drop`), `Os`
+  (`EeThreads`, `IopThreads`, `IopModules`, `StackWalk`), and the
+  `REF_OBSERVED` reference kind: when a trace stops, the calls and jumps
+  through registers it saw join `Index.RefsTo`.
+- **MCP:** `ps2_trace_start`, `ps2_trace_stop`, `ps2_trace_records`,
+  `ps2_coverage`, `ps2_call_graph`, `ps2_threads`, `ps2_modules`,
+  `ps2_stack`; `ps2_xrefs` knows kind `observed`.
+- **Code Designer:** with Ps2Emulator connected directly, the
+  disassembler's Threads and Modules tabs read the emulator's OS views
+  and its Call Stack tab shows the emulator's walk (its guess from the
+  stack bytes stays without one); commands trace who writes an address
+  and record coverage to show what ran only the second time.
+- **On SOCOM II** (intro running, through Code Designer's client):
+  - writes to a 4 KiB block of game data over 10 fields found
+    `0x0044f240` written by `swc1 $f12` at `0x002da974`; the frame counter
+    stage 5 found (`0x0044f1bc`) is not written by EE code (DMA);
+  - two 30-field coverage traces, 3 s apart: 12,171 and 12,183 distinct
+    instructions, 12 only in the second;
+  - 5 EE threads, 29 IOP threads, 38 IOP modules; a stack walk from the
+    PC eight frames deep, through the index's functions;
+  - a 10-field calls trace: 39,858 records, 465 calls through registers
+    (now observed references) and a 347-edge call graph.
+- **Not yet:**
+  - the plan's "what code runs when I fire": firing needs pad input
+    (stage 7); the coverage diff it needs works;
+  - DMA writes in access logs (DMA moves data without the EE);
+  - IOP traces and IOP stack walks;
+  - Code Designer views for trace records and the call graph (commands
+    and MCP for now).
 
 ## Goal
 
