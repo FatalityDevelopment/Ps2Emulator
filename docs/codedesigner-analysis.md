@@ -4,7 +4,8 @@ Status: **plan agreed in outline** (decisions in §7). Stage 1 (the
 engine, `crates/debug`) and stage 2 are implemented: the protocol core
 (`crates/debug-server`, `--debug-server`), the emulator MCP server on
 stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
-Designer's direct client (branch `ps2debug-direct` there). PINE (PR #61)
+Designer's direct client (branch `ps2debug-direct` there). Stage 3's
+emulator side (symbols and the code index) is implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -98,6 +99,37 @@ Decision: batch instead of shaving the single round trip.
   one round trip per refresh, not one per value.
 - A raw TCP front end stays possible: the schema and engine do not depend
   on gRPC.
+
+Stage 3 as built (symbols and code index):
+- **`crates/analysis`:** the code index, a port of the Bridge's
+  `XrefIndexService` (calls, jumps, branches, `lui`+`addiu`/`ori`
+  addresses and the loads and stores through them, pointers, switch
+  cases; functions; jump, pointer and float tables), with its own
+  instruction classifier (`usage`, after `GprUsage`). Its tests are the
+  Bridge's `TestXrefIndex` cases.
+- **Matches the Bridge exactly** on SOCOM II's main RAM (field 2636, in
+  game code): 909,153 references, 15,312 functions and 201 tables, none
+  different. Built in 434 ms, against 1,637 ms for the C# reference scan
+  alone.
+- **Symbols:** `crates/debug` `SymbolMap` (one name per address and
+  source; a client's wins over the ELF's) and an ELF `.symtab` reader.
+- **Schema additions** (fields only added): `Symbols` (`Set`, `Remove`,
+  `LoadElf`, `Lookup`, `List`), `Index` (`Build`, `Status`, `RefsTo`,
+  `Functions`, `Tables`), and `Line` gains `label`, `code_refs`,
+  `data_refs`, `function_start`, `target_label` and `table`.
+- **Off the emulation thread:** symbols and built indexes live with the
+  server; only the snapshot copy (32 MiB) is a job, and the index builds
+  on a thread of its own while the game runs.
+- **MCP tools:** `ps2_build_index`, `ps2_xrefs`, `ps2_functions`,
+  `ps2_symbols`, `ps2_set_labels`, `ps2_load_elf`; addresses can be
+  symbol names, and disassembly shows labels, reference counts and branch
+  targets' names.
+- **Not yet:**
+  - refreshing the index when the JIT invalidates code pages (its own
+    benchmarked hook in `crates/jit`); rebuild by hand for now;
+  - data-format overrides pushed from Code Designer influencing the
+    index;
+  - the workspace service (C#) pushing label sets on save.
 
 ## Goal
 

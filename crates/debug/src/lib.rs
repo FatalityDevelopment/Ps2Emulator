@@ -10,6 +10,8 @@
 //! - [`space`] reads and writes memory by [`AddressSpace`], explicitly,
 //!   without side effects on reads.
 //! - [`registers`] captures and edits the EE, VU0 and IOP register files.
+//! - [`symbols`] names addresses: ELF symbol tables and labels clients
+//!   push, for disassembly and lookups.
 //! - [`Event`]s tell clients what happened, in order, through an
 //!   [`EventQueue`].
 //!
@@ -21,6 +23,7 @@ mod debugger;
 mod event;
 pub mod registers;
 pub mod space;
+pub mod symbols;
 mod watch;
 
 pub use breakpoint::{Action, Breakpoint, BreakpointSpec, Compare, Condition, Operand, PointId};
@@ -28,6 +31,7 @@ pub use debugger::{DebugError, Debugger};
 pub use event::{Event, EventQueue, Numbered, StopReason};
 pub use registers::{EeRegisters, IopRegisters, NoSuchRegister, Register};
 pub use space::{AddressSpace, MemoryError};
+pub use symbols::{Symbol, SymbolKind, SymbolMap};
 pub use watch::{AccessKind, WatchHit, WatchSpec, Watchpoint};
 
 /// Identifies a client of the debugger, so its breakpoints and watchpoints

@@ -24,11 +24,13 @@ use crate::{
         breakpoints_server::{Breakpoints, BreakpointsServer},
         code_server::{Code, CodeServer},
         execution_server::{Execution, ExecutionServer},
+        index_server::IndexServer,
         media_server::{Media, MediaServer},
         memory_server::{Memory, MemoryServer},
         registers_server::{Registers, RegistersServer},
         session_server::{Session, SessionServer},
         step_request::Kind,
+        symbols_server::SymbolsServer,
     },
 };
 
@@ -62,6 +64,8 @@ impl Service {
             .add_service(limited!(MemoryServer, self.clone()))
             .add_service(limited!(RegistersServer, self.clone()))
             .add_service(limited!(CodeServer, self.clone()))
+            .add_service(limited!(SymbolsServer, self.clone()))
+            .add_service(limited!(IndexServer, self.clone()))
             .add_service(limited!(MediaServer, self))
             .clone()
             .routes()
@@ -69,7 +73,7 @@ impl Service {
 }
 
 /// Fully qualified names of the services, for `Hello`.
-const SERVICES: [&str; 7] = [
+const SERVICES: [&str; 9] = [
     "ps2debug.v1.Session",
     "ps2debug.v1.Execution",
     "ps2debug.v1.Breakpoints",
@@ -77,6 +81,8 @@ const SERVICES: [&str; 7] = [
     "ps2debug.v1.Registers",
     "ps2debug.v1.Code",
     "ps2debug.v1.Media",
+    "ps2debug.v1.Symbols",
+    "ps2debug.v1.Index",
 ];
 
 fn space_name(space: AddressSpace) -> &'static str {
@@ -393,6 +399,16 @@ impl Registers for Service {
     }
 }
 
+impl Service {
+    /// A disassembled line, annotated from the symbols and indexes.
+    fn line(&self, address: u32, word: u32) -> proto::Line {
+        let text = ps2_ee::disassemble(Instruction(word), address);
+        let mut line = proto::Line { address, word, text, ..Default::default() };
+        self.shared.analysis.annotate(&mut line);
+        line
+    }
+}
+
 #[tonic::async_trait]
 impl Code for Service {
     async fn disassemble(
@@ -407,11 +423,7 @@ impl Code for Service {
                 .iter()
                 .take(MAX_LINES as usize)
                 .zip((0..).map(|k: u32| request.address.wrapping_add(4 * k)))
-                .map(|(&word, address)| proto::Line {
-                    address,
-                    word,
-                    text: ps2_ee::disassemble(Instruction(word), address),
-                })
+                .map(|(&word, address)| self.line(address, word))
                 .collect();
             return Ok(Response::new(proto::DisassembleReply { lines }));
         }
@@ -427,13 +439,12 @@ impl Code for Service {
                     if space::read(system, AddressSpace::EeVirtual, at, &mut word).is_err() {
                         break;
                     }
-                    let word = u32::from_le_bytes(word);
-                    let text = ps2_ee::disassemble(Instruction(word), address);
-                    lines.push(proto::Line { address, word, text });
+                    lines.push((address, u32::from_le_bytes(word)));
                 }
                 lines
             })
             .await?;
+        let lines = lines.into_iter().map(|(address, word)| self.line(address, word)).collect();
         Ok(Response::new(proto::DisassembleReply { lines }))
     }
 }
