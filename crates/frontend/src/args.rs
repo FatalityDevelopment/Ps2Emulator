@@ -1,6 +1,6 @@
 //! Command-line parsing.
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use crate::input::Press;
 
@@ -8,8 +8,11 @@ pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
+            [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
+            [--debug-server <port | address:port> [--mcp [--readonly]]]
+  ps2 mcp   [--attach <address:port>] [--readonly]
   ps2 bench [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
@@ -39,7 +42,18 @@ options:
                      GPU is preferred, or set PS2_GPU_DEVICE to part of a device's
                      name to pick it
   --interpreter      interpret every EE instruction (no native code)
-  --gs-inline        run the GS renderer on the emulation's thread instead of its own";
+  --gs-inline        run the GS renderer on the emulation's thread instead of its own
+  --attach <address:port>  for `mcp`: the debug server to drive (default 127.0.0.1:28100)
+  --readonly         for `mcp` and --mcp: leave out the tools that write memory or registers
+  --debug-server <port | address:port>
+                     serve the ps2debug protocol (proto/ps2debug.proto) to remote
+                     debuggers; a bare port listens on 127.0.0.1. Runs until stopped
+                     (or N steps). Off by default: without it nothing is served
+  --mcp              with --debug-server: also serve the MCP tools over streamable HTTP
+                     at http://<address:port>/mcp, for MCP hosts that connect to a URL
+  --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
+                     gives the PS2 192.0.2.100, DNS and the internet are reached through
+                     host sockets, and the gateway 192.0.2.1 is the host's loopback";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -58,6 +72,11 @@ pub(crate) enum Command {
     },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
+    /// An MCP server on stdio, driving the debug server at `attach`.
+    Mcp {
+        attach: String,
+        readonly: bool,
+    },
 }
 
 /// Which GS renderer `--renderer` asks for.
@@ -92,6 +111,12 @@ pub(crate) struct Args {
     pub(crate) gs_inline: bool,
     /// `--renderer`.
     pub(crate) renderer: RendererChoice,
+    /// `--debug-server`: where to serve the debug protocol.
+    pub(crate) debug_server: Option<SocketAddr>,
+    /// `--mcp`: serve the MCP tools over HTTP too; `Some(readonly)`.
+    pub(crate) mcp_http: Option<bool>,
+    /// `--network`: attach the network adapter.
+    pub(crate) network: bool,
 }
 
 impl Args {
@@ -121,6 +146,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut renderer = RendererChoice::Default;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
+    let mut debug_server = None;
+    let (mut attach, mut readonly, mut mcp) = (None, false, false);
+    let mut network = false;
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -144,6 +172,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interactive" => interactive = true,
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
+            "--network" => network = true,
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
@@ -151,6 +180,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
                     other => return Err(format!("--renderer is cpu or gpu, not `{other}`")),
                 }
             }
+            "--attach" => attach = Some(value("--attach")?),
+            "--readonly" => readonly = true,
+            "--mcp" => mcp = true,
+            "--debug-server" => debug_server = Some(server_address(&value("--debug-server")?)?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -167,11 +200,28 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             (Command::BenchGs { trace }, steps)
         }
         "bench-vu" => (Command::BenchVu, 2000),
+        "mcp" => {
+            let attach = attach.take().unwrap_or_else(|| crate::debugging::DEFAULT_ATTACH.into());
+            (Command::Mcp { attach, readonly }, 0)
+        }
         other => return Err(format!("unknown command `{other}`")),
     };
+    let is_mcp = matches!(command, Command::Mcp { .. });
+    if attach.is_some() && !is_mcp {
+        return Err("--attach works with `mcp`".into());
+    }
+    if mcp && debug_server.is_none() {
+        return Err("--mcp works with --debug-server".into());
+    }
+    if readonly && !is_mcp && !mcp {
+        return Err("--readonly works with `mcp` and --mcp".into());
+    }
     if window
         && (trace > 0
-            || matches!(command, Command::Bench | Command::BenchGs { .. } | Command::BenchVu))
+            || matches!(
+                command,
+                Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. }
+            ))
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
     }
@@ -190,11 +240,22 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if interactive && (scripted || !matches!(command, Command::Bios { .. } | Command::Elf { .. })) {
         return Err("--interactive works with `bios` and `elf`, on its own".into());
     }
+    if debug_server.is_some()
+        && (scripted && !window
+            || interactive
+            || !matches!(command, Command::Bios { .. } | Command::Elf { .. }))
+    {
+        return Err("--debug-server works with `bios` and `elf`, alone or with --window".into());
+    }
+    if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--network works with `bios` and `elf`".into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
-    // A window runs until it is closed unless a step count is given.
-    let steps = steps.unwrap_or(if window { u64::MAX } else { default_steps });
+    // A window or a debug server runs until stopped unless a step count is given.
+    let until_stopped = window || debug_server.is_some();
+    let steps = steps.unwrap_or(if until_stopped { u64::MAX } else { default_steps });
     Ok(Args {
         command,
         steps,
@@ -210,7 +271,19 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         interpreter,
         gs_inline,
         renderer,
+        debug_server,
+        mcp_http: mcp.then_some(readonly),
+        network,
     })
+}
+
+/// `--debug-server`'s value: a port on the loopback interface, or a full
+/// address.
+fn server_address(text: &str) -> Result<SocketAddr, String> {
+    if let Ok(port) = text.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    text.parse().map_err(|_| format!("--debug-server takes a port or address:port, not `{text}`"))
 }
 
 /// A count; `_` separators and the suffixes `k`, `m` and `g` (thousands,
@@ -258,6 +331,9 @@ mod tests {
                 interpreter: false,
                 gs_inline: false,
                 renderer: RendererChoice::Default,
+                debug_server: None,
+                mcp_http: None,
+                network: false,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -293,6 +369,13 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_network_option() {
+        assert!(!parse_str("bios b.bin").unwrap().network);
+        assert!(parse_str("bios b.bin --network").unwrap().network);
+        assert!(parse_str("bench --network").is_err());
+    }
+
+    #[test]
     fn parses_scripted_input_and_number_suffixes() {
         let args = parse_str("bios b.bin --steps 2g --press cross@1500m,start@3k").unwrap();
         assert_eq!(args.steps, 2_000_000_000);
@@ -312,6 +395,41 @@ mod tests {
         assert!(!parse_str("bench-gs t.gstrace").unwrap().wants_gpu());
         assert!(!parse_str("bench").unwrap().wants_gpu());
         assert!(!parse_str("bench-vu").unwrap().wants_gpu());
+    }
+
+    #[test]
+    fn debug_servers_listen_where_asked_until_stopped() {
+        let args = parse_str("bios b.bin --debug-server 28100").unwrap();
+        assert_eq!(args.debug_server, Some("127.0.0.1:28100".parse().unwrap()));
+        assert_eq!(args.steps, u64::MAX);
+        let args = parse_str("elf g.elf --window --debug-server 0.0.0.0:9000").unwrap();
+        assert_eq!(args.debug_server, Some("0.0.0.0:9000".parse().unwrap()));
+        assert!(parse_str("bios b.bin --debug-server nowhere").is_err());
+        assert!(parse_str("bios b.bin --debug-server 1 --interactive").is_err());
+        assert!(parse_str("bios b.bin --debug-server 1 --trace 5").is_err());
+        assert!(parse_str("bench --debug-server 1").is_err());
+        assert_eq!(args.mcp_http, None);
+    }
+
+    #[test]
+    fn debug_servers_serve_mcp_over_http_when_asked() {
+        assert_eq!(parse_str("bios b.bin --debug-server 1 --mcp").unwrap().mcp_http, Some(false));
+        let args = parse_str("bios b.bin --debug-server 1 --mcp --readonly").unwrap();
+        assert_eq!(args.mcp_http, Some(true));
+        assert!(parse_str("bios b.bin --mcp").is_err());
+        assert!(parse_str("bios b.bin --debug-server 1 --readonly").is_err());
+        assert!(parse_str("bios b.bin --debug-server 1 --attach 1.2.3.4:5").is_err());
+    }
+
+    #[test]
+    fn mcp_attaches_to_a_debug_server() {
+        let args = parse_str("mcp").unwrap();
+        let attach = crate::debugging::DEFAULT_ATTACH.to_string();
+        assert_eq!(args.command, Command::Mcp { attach, readonly: false });
+        let args = parse_str("mcp --attach 10.0.0.2:9000 --readonly").unwrap();
+        assert_eq!(args.command, Command::Mcp { attach: "10.0.0.2:9000".into(), readonly: true });
+        assert!(parse_str("bios b.bin --readonly").is_err());
+        assert!(parse_str("mcp --window").is_err());
     }
 
     #[test]

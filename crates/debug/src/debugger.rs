@@ -4,8 +4,9 @@
 //! With nothing armed (no breakpoint, watchpoint or run-to address),
 //! [`Debugger::run`] is [`System::run`]: compiled code, full speed. While
 //! something is armed it interprets one instruction at a time, checking
-//! breakpoints before each and watching its bus accesses while
-//! watchpoints exist, and goes back to full speed when the last is gone.
+//! breakpoints before each, watching its bus accesses while watchpoints
+//! exist and recording it for traces, and goes back to full speed when
+//! the last is gone.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +18,7 @@ use crate::{
     WatchSpec, Watchpoint,
     breakpoint::{Action, is_call},
     space,
+    trace::{Trace, TraceId, TraceObserver, TraceSpec},
     watch::WatchObserver,
 };
 
@@ -65,6 +67,8 @@ pub struct Debugger {
     events: EventQueue,
     /// Reused buffer for one instruction's watch hits.
     hits: Vec<WatchHit>,
+    /// Armed traces and the clients that own them.
+    traces: BTreeMap<TraceId, (ClientId, Trace)>,
 }
 
 impl Default for Debugger {
@@ -94,6 +98,7 @@ impl Debugger {
             next_id: 1,
             events: EventQueue::default(),
             hits: Vec::new(),
+            traces: BTreeMap::new(),
         }
     }
 
@@ -104,7 +109,33 @@ impl Debugger {
 
     /// Whether anything forces instruction-at-a-time execution.
     pub fn armed(&self) -> bool {
-        !self.by_address.is_empty() || !self.run_to.is_empty() || !self.watches.is_empty()
+        !self.by_address.is_empty()
+            || !self.run_to.is_empty()
+            || !self.watches.is_empty()
+            || !self.traces.is_empty()
+    }
+
+    /// Arms a trace owned by `owner`.
+    pub fn start_trace(&mut self, spec: TraceSpec, owner: ClientId) -> TraceId {
+        let id = TraceId(self.next_id);
+        self.next_id += 1;
+        self.traces.insert(id, (owner, Trace::new(spec)));
+        id
+    }
+
+    /// An armed trace, as far as it got.
+    pub fn trace(&self, id: TraceId) -> Option<&Trace> {
+        self.traces.get(&id).map(|(_, t)| t)
+    }
+
+    /// Disarms a trace and hands over what it recorded.
+    pub fn stop_trace(&mut self, id: TraceId) -> Option<Trace> {
+        self.traces.remove(&id).map(|(_, t)| t)
+    }
+
+    /// Armed traces' ids.
+    pub fn traces(&self) -> impl Iterator<Item = TraceId> + '_ {
+        self.traces.keys().copied()
     }
 
     /// Events waiting for clients.
@@ -199,6 +230,9 @@ impl Debugger {
     /// exist. Logged hits become events; the first breaking hit is
     /// returned.
     fn step_one(&mut self, system: &mut System) -> Result<Option<StopReason>, EeError> {
+        if !self.traces.is_empty() {
+            return self.step_traced(system);
+        }
         if self.watches.is_empty() {
             return system.step().map(|()| None);
         }
@@ -206,6 +240,13 @@ impl Debugger {
         let mut observer =
             WatchObserver { watches: &mut self.watches, pc: system.ee.pc(), hits: &mut hits };
         let result = system.step_observed(&mut observer);
+        let stop = self.take_hits(&mut hits);
+        self.hits = hits;
+        result.map(|()| stop)
+    }
+
+    /// Turns watch hits into events; the first breaking one is returned.
+    fn take_hits(&mut self, hits: &mut Vec<WatchHit>) -> Option<StopReason> {
         let mut stop = None;
         for hit in hits.drain(..) {
             match hit.action {
@@ -213,7 +254,37 @@ impl Debugger {
                 Action::Log => self.events.push(Event::WatchLogged(hit)),
             }
         }
+        stop
+    }
+
+    /// [`Debugger::step_one`] with traces armed: each sees the instruction
+    /// before it runs, the accesses it logs, and where execution went.
+    fn step_traced(&mut self, system: &mut System) -> Result<Option<StopReason>, EeError> {
+        let pc = system.ee.pc();
+        let key = code_key(system, pc);
+        let word = system.ee.debug_read32(&mut system.bus, pc);
+        for (_, trace) in self.traces.values_mut() {
+            trace.before(pc, key);
+        }
+        let observe =
+            !self.watches.is_empty() || self.traces.values().any(|(_, t)| t.watches_accesses());
+        let mut hits = std::mem::take(&mut self.hits);
+        let result = if observe {
+            let inner = WatchObserver { watches: &mut self.watches, pc, hits: &mut hits };
+            let traces =
+                self.traces.values_mut().map(|(_, t)| t).filter(|t| t.watches_accesses()).collect();
+            let fetch = system.ee.physical_address(pc);
+            let mut observer = TraceObserver { traces, pc, fetch, inner };
+            system.step_observed(&mut observer)
+        } else {
+            system.step()
+        };
+        let stop = self.take_hits(&mut hits);
         self.hits = hits;
+        let (taken, now) = (system.ee.in_branch_delay(), system.ee.pc());
+        for (_, trace) in self.traces.values_mut() {
+            trace.after(pc, word, taken, now, |r| system.ee.gpr(r) as u32);
+        }
         result.map(|()| stop)
     }
 
@@ -373,6 +444,7 @@ impl Debugger {
         for id in owned {
             self.remove(system, id).expect("listed points exist");
         }
+        self.traces.retain(|_, (o, _)| *o != owner);
     }
 
     /// Every breakpoint, by id.

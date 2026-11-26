@@ -1,0 +1,14 @@
+[package]
+name = "ps2-net"
+description = "Network backends for the PS2 emulator's DEV9 adapter (user-mode NAT over host sockets)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-dev9 = { path = "../dev9" }
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "ps2-mcp"
+description = "The PS2 emulator's MCP server: debugger tools for AI assistants, over the debug protocol"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-debug-server = { path = "../debug-server" }
+rmcp = { version = "3.11", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+tokio-stream = "0.1"
+tonic = "0.14"
+
+[dev-dependencies]
+ps2-system = { path = "../system" }
+rmcp = { version = "3.11", default-features = false, features = ["client", "server", "macros", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util"] }
+
+[lints]
+workspace = true

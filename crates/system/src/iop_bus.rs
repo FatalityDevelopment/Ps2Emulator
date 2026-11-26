@@ -7,6 +7,7 @@
 //! are evaluated at the IOP's own time, carried in [`IopBus::now`].
 
 use ps2_cdvd::{CDVD_BASE, CDVD_END};
+use ps2_dev9::{DEV9_BASE, DEV9_END, DEV9_R_REV};
 use ps2_iop::Bus;
 use ps2_sio2::{SIO2_BASE, SIO2_END};
 use ps2_spu2::{SPU2_BASE, SPU2_END};
@@ -24,6 +25,8 @@ const SCRATCHPAD_BASE: u32 = 0x1f80_0000;
 const SCRATCHPAD_END: u32 = 0x1f80_0400;
 /// KSEG2 cache control register.
 const CACHE_CONTROL: u32 = 0xfffe_0130;
+/// The word holding `DEV9_R_REV`.
+const DEV9_REV_WORD: u32 = DEV9_R_REV & !3;
 
 /// The IOP bus for one instruction.
 pub struct IopBus<'a> {
@@ -55,6 +58,9 @@ impl IopBus<'_> {
             SCRATCHPAD_BASE..SCRATCHPAD_END => self.bus.iop_scratchpad.read(addr - SCRATCHPAD_BASE),
             CDVD_BASE..CDVD_END => std::array::from_fn(|k| self.cdvd_read(addr + k as u32)),
             SPU2_BASE..SPU2_END => self.spu2_read(addr),
+            DEV9_BASE..DEV9_END => {
+                self.bus.dev9.read(addr, N).to_le_bytes()[..N].try_into().expect("N <= 4")
+            }
             _ => {
                 let word = self.io_read32(addr & !3).to_le_bytes();
                 let start = (addr & 3) as usize;
@@ -77,6 +83,11 @@ impl IopBus<'_> {
                 }
             }
             SPU2_BASE..SPU2_END => self.spu2_write(addr, bytes),
+            DEV9_BASE..DEV9_END => {
+                let mut word = [0u8; 4];
+                word[..N].copy_from_slice(&bytes);
+                self.bus.dev9.write(addr, u32::from_le_bytes(word), N);
+            }
             _ => {
                 let mut word = [0u8; 4];
                 word[..N].copy_from_slice(&bytes);
@@ -163,6 +174,8 @@ impl IopBus<'_> {
             }
             sif::IOP_BASE..sif::IOP_END => bus.sif.iop_read(addr),
             CACHE_CONTROL => Some(bus.iop_cache_control),
+            // DEV9_R_REV is the upper half of this word.
+            DEV9_REV_WORD if bus.dev9.enabled() => Some(bus.dev9.read(DEV9_R_REV, 2) << 16),
             _ if is_dma_register(addr) => bus.iop_dma.read(addr),
             SIO2_BASE..SIO2_END => bus.sio2.read(addr - SIO2_BASE),
             _ => bus.ssbus.read(addr),

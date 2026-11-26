@@ -1,0 +1,284 @@
+//! The MCP tools, called by an MCP client over an in-memory pipe, driving
+//! a running emulator through its debug server.
+
+mod common;
+
+use common::Emulator;
+use ps2_mcp::Ps2Tools;
+use rmcp::{
+    ServiceExt,
+    model::CallToolRequestParams,
+    service::{RoleClient, RunningService},
+};
+use serde_json::{Value, json};
+
+async fn client(addr: &str, readonly: bool) -> RunningService<RoleClient, ()> {
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    let tools = Ps2Tools::new(addr, readonly).unwrap();
+    tokio::spawn(async move {
+        let running = tools.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    ().serve(client_io).await.unwrap()
+}
+
+/// Calls `tool`; returns its text and whether it reported an error.
+async fn call(client: &RunningService<RoleClient, ()>, tool: &str, args: Value) -> (String, bool) {
+    let Value::Object(args) = args else { panic!("arguments are an object") };
+    let result = client
+        .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args))
+        .await
+        .unwrap();
+    let text = result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect();
+    (text, result.is_error == Some(true))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_drive_the_emulator() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+
+    let names: Vec<String> =
+        client.list_all_tools().await.unwrap().into_iter().map(|t| t.name.into_owned()).collect();
+    for name in ["ps2_status", "ps2_read_memory", "ps2_write_memory", "ps2_set_breakpoint"] {
+        assert!(names.iter().any(|n| n == name), "{name} listed");
+    }
+
+    let (status, _) = call(&client, "ps2_status", json!({})).await;
+    assert!(status.starts_with("running"), "{status}");
+
+    let (text, error) =
+        call(&client, "ps2_disassemble", json!({ "address": "0x80010000", "count": 2 })).await;
+    assert!(!error && text.contains("80010000: 25080001  addiu"), "{text}");
+
+    let (text, error) = call(
+        &client,
+        "ps2_write_memory",
+        json!({ "space": "ee_ram", "address": "0x30000", "hex": "50 53 32 00" }),
+    )
+    .await;
+    assert!(!error, "{text}");
+    let (dump, _) =
+        call(&client, "ps2_read_memory", json!({ "address": "0xa0030000", "length": 4 })).await;
+    assert!(dump.contains("50 53 32 00") && dump.contains("|PS2.|"), "{dump}");
+    let (values, _) = call(
+        &client,
+        "ps2_read_values",
+        json!({ "space": "ee_ram", "addresses": ["0x30000", "0x1fffffe"], "size": 4 }),
+    )
+    .await;
+    assert!(
+        values.contains("00030000: 00325350") && values.contains("01fffffe: unmapped"),
+        "{values}"
+    );
+
+    let (text, _) = call(&client, "ps2_set_breakpoint", json!({ "address": "0x80010000" })).await;
+    assert!(text.starts_with("breakpoint "), "{text}");
+    let (stop, _) = call(&client, "ps2_wait_for_pause", json!({})).await;
+    assert!(stop.contains("pc 80010000"), "{stop}");
+    let (text, _) = call(&client, "ps2_disassemble", json!({ "count": 2 })).await;
+    assert!(text.contains("; → 0x80010000 [TAKEN] [loop]"), "hints from the paused CPU: {text}");
+    let (text, _) = call(&client, "ps2_disassemble", json!({ "count": 2, "hints": "none" })).await;
+    assert!(!text.contains("TAKEN"), "{text}");
+
+    let (regs, _) = call(&client, "ps2_registers", json!({})).await;
+    assert!(regs.starts_with("pc 80010000") && regs.contains("  t0 "), "{regs}");
+    let (text, error) =
+        call(&client, "ps2_set_register", json!({ "register": "t0", "value": "41" })).await;
+    assert!(!error, "{text}");
+    let (stepped, _) = call(&client, "ps2_step", json!({ "kind": "into" })).await;
+    assert!(stepped.starts_with("stepped; pc 80010004"), "{stepped}");
+    let (regs, _) = call(&client, "ps2_registers", json!({})).await;
+    assert!(regs.contains("  t0 000000000000002a"), "t0 counted from 41: {regs}");
+
+    let (list, _) = call(&client, "ps2_list_points", json!({})).await;
+    let id: u32 = list.split_whitespace().nth(1).unwrap().parse().unwrap();
+    call(&client, "ps2_remove_point", json!({ "id": id })).await;
+    let (list, _) = call(&client, "ps2_list_points", json!({})).await;
+    assert_eq!(list, "no breakpoints or watchpoints");
+    call(&client, "ps2_resume", json!({})).await;
+
+    let (text, error) = call(&client, "ps2_read_memory", json!({ "address": "nowhere" })).await;
+    assert!(error && text.contains("not a number"), "bad arguments are tool errors: {text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readonly_leaves_out_writes() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, true).await;
+    let names: Vec<String> =
+        client.list_all_tools().await.unwrap().into_iter().map(|t| t.name.into_owned()).collect();
+    assert!(names.iter().any(|n| n == "ps2_read_memory"));
+    assert!(!names.iter().any(|n| n == "ps2_write_memory" || n == "ps2_set_register"));
+    assert!(!names.iter().any(|n| n == "ps2_set_patch" || n == "ps2_press"));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_emulator_is_explained() {
+    let client = client("127.0.0.1:1", false).await;
+    let (text, error) = call(&client, "ps2_status", json!({})).await;
+    assert!(error && text.contains("--debug-server"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_and_symbol_tools() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, true).await;
+
+    let (text, error) = call(&client, "ps2_xrefs", json!({ "address": "0x80010000" })).await;
+    assert!(error && text.contains("ps2_build_index"), "{text}");
+
+    let (text, error) = call(
+        &client,
+        "ps2_set_labels",
+        json!({ "labels": [{ "address": "0x80010000", "name": "count_loop", "kind": "function" }] }),
+    )
+    .await;
+    assert!(!error, "labels are allowed read-only: {text}");
+    let (text, _) = call(&client, "ps2_build_index", json!({})).await;
+    assert!(text.starts_with("indexed 0x2000000 bytes"), "{text}");
+
+    let (text, _) = call(&client, "ps2_xrefs", json!({ "address": "count_loop" })).await;
+    assert!(
+        text.starts_with("1 references to 00010000") && text.contains("00010004 jump"),
+        "{text}"
+    );
+    let (text, _) =
+        call(&client, "ps2_disassemble", json!({ "address": "count_loop", "count": 2 })).await;
+    assert!(text.starts_with("count_loop:\n00010000"), "names resolve normalized: {text}");
+    assert!(text.contains("-> count_loop"), "{text}");
+    let (text, _) =
+        call(&client, "ps2_symbols", json!({ "addresses": ["0x80010004"], "names": ["nope"] }))
+            .await;
+    assert_eq!(text, "80010004: no symbol\nnope: not found");
+    let (text, _) = call(&client, "ps2_functions", json!({ "containing": "0x80010004" })).await;
+    assert_eq!(text, "no function holds 80010004", "a loop nobody calls is no function");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_tools_find_a_value_and_a_chain_to_it() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+    let write =
+        |address: &str, hex: &str| json!({ "space": "ee_ram", "address": address, "hex": hex });
+    call(&client, "ps2_write_memory", write("0x30000", "64 00 00 00")).await;
+    call(&client, "ps2_write_memory", write("0x30100", "64 00 00 00")).await;
+    let (text, error) = call(
+        &client,
+        "ps2_scan",
+        json!({ "value": "100", "start": "0x80030000", "end": "0x80031000" }),
+    )
+    .await;
+    assert!(!error && text.contains(": 2 candidates after 1 scan "), "{text}");
+    let id: u32 = text.split([' ', ':']).nth(1).unwrap().parse().unwrap();
+
+    call(&client, "ps2_write_memory", write("0x30000", "5a 00 00 00")).await;
+    let (text, _) =
+        call(&client, "ps2_scan", json!({ "scan": id, "compare": "decreased_by", "value": "10" }))
+            .await;
+    assert!(text.contains("1 candidates after 2 scans") && text.contains("00030000  90"), "{text}");
+    let (text, _) = call(&client, "ps2_undo_scan", json!({ "scan": id })).await;
+    assert!(text.contains("2 candidates"), "{text}");
+    call(&client, "ps2_end_scan", json!({ "scan": id })).await;
+
+    call(&client, "ps2_write_memory", write("0x100010", "00 00 18 80")).await;
+    call(&client, "ps2_write_memory", write("0x180020", "00 00 19 00")).await;
+    let (text, _) = call(
+        &client,
+        "ps2_find_pointers",
+        json!({ "target": "0x80190008", "base_start": "0x100000", "base_end": "0x110000" }),
+    )
+    .await;
+    assert!(
+        text.ends_with(
+            "
+00100010 +20 +8"
+        ),
+        "{text}"
+    );
+    let (text, _) = call(
+        &client,
+        "ps2_check_pointers",
+        json!({ "chains": ["00100010 +20 +8"], "target": "0x190008" }),
+    )
+    .await;
+    assert_eq!(text, "00100010 +20 +8 -> 00190008");
+
+    let (text, _) = call(&client, "ps2_snapshot", json!({ "name": "before" })).await;
+    assert!(text.starts_with("snapshot "), "{text}");
+    let before: u32 = text.split(' ').nth(1).unwrap().parse().unwrap();
+    call(&client, "ps2_write_memory", write("0x30000", "01 00 00 00")).await;
+    let (text, _) =
+        call(&client, "ps2_diff", json!({ "before": before, "from": "0x30000", "limit": 1 })).await;
+    assert!(text.starts_with("00030000 +4    5a 00 00 00 -> 01 00 00 00"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trace_and_os_tools() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, true).await;
+    let (text, error) =
+        call(&client, "ps2_trace_start", json!({ "branches": true, "limit": 2 })).await;
+    assert!(!error && text.contains(": running"), "traces are allowed read-only: {text}");
+    let id: u32 = text.split([' ', ':']).nth(1).unwrap().parse().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (text, _) = call(&client, "ps2_trace_stop", json!({ "trace": id })).await;
+    assert!(
+        text.contains(": stopped")
+            && text.contains(
+                "
+branch 80010004 -> 80010000"
+            ),
+        "{text}"
+    );
+    let (text, _) = call(&client, "ps2_coverage", json!({ "trace": id })).await;
+    assert!(
+        text.starts_with("3 instructions in 1 ranges") && text.ends_with("00010000-00010008"),
+        "{text}"
+    );
+    let (text, _) = call(&client, "ps2_threads", json!({})).await;
+    assert_eq!(text, "no threads (is the kernel up?)");
+    let (text, _) = call(&client, "ps2_stack", json!({})).await;
+    assert!(text.starts_with("#0  8001000"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_and_pad_tools() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+    let (text, error) = call(
+        &client,
+        "ps2_set_patch",
+        json!({ "name": "health", "codes": "20030000 000003E7
+90000000 00000000" }),
+    )
+    .await;
+    assert!(!error && text.starts_with("patch \"health\": on, 1 rows"), "{text}");
+    assert!(text.contains("ignored: line 2"), "{text}");
+    let (text, _) = call(&client, "ps2_patches", json!({})).await;
+    assert!(text.starts_with("patch \"health\""), "{text}");
+    call(&client, "ps2_remove_patch", json!({ "name": "health" })).await;
+    let (text, _) = call(&client, "ps2_patches", json!({})).await;
+    assert_eq!(text, "no patches");
+
+    let (text, _) = call(&client, "ps2_hold", json!({ "buttons": ["cross", "R1"] })).await;
+    assert_eq!(text, "port 0: r1 + cross");
+    let (text, _) = call(&client, "ps2_press", json!({ "buttons": ["start"], "fields": 3 })).await;
+    assert_eq!(text, "port 0: start for 3 more fields");
+    let (text, _) = call(&client, "ps2_release", json!({})).await;
+    assert_eq!(text, "port 0: nothing held");
+    let (text, error) = call(&client, "ps2_press", json!({ "buttons": ["turbo"] })).await;
+    assert!(error && text.contains("no button"), "{text}");
+    let (text, _) = call(&client, "ps2_network", json!({})).await;
+    assert_eq!(text, "no network adapter (start the emulator with --network)");
+    let (text, error) =
+        call(&client, "ps2_capture", json!({ "port": 53, "protocol": "udp" })).await;
+    assert!(error && text.contains("one of protocol, port or ip"), "{text}");
+    client.cancel().await.unwrap();
+}

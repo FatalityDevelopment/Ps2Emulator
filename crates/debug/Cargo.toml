@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ps2-analysis = { path = "../analysis" }
 ps2-ee = { path = "../ee" }
 ps2-system = { path = "../system" }
 
