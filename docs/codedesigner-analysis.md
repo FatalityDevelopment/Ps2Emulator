@@ -6,8 +6,8 @@ engine, `crates/debug`) and stage 2 are implemented: the protocol core
 stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
 Designer's direct client (branch `ps2debug-direct` there). Stage 3's
 emulator side (symbols and the code index), stage 4 (state hints),
-stage 5 (search and memory tools) and stage 6 (dynamic analysis and OS
-views) are implemented. PINE (PR #61)
+stage 5 (search and memory tools), stage 6 (dynamic analysis and OS
+views) and stage 7's patches and pads are implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -296,6 +296,42 @@ Stage 6 as built (dynamic analysis and OS views):
   - IOP traces and IOP stack walks;
   - Code Designer views for trace records and the call graph (commands
     and MCP for now).
+
+Stage 7 as built so far (patches and pads):
+- **`crates/debug` `patch`:** raw (decrypted) PS2 cheat codes, translated
+  and run as Code Designer's cheat engine does (its `RawCodeTranslator`
+  and the MIPS engine it injects): constant writes (0, 1, 2), increments
+  and decrements (3), serial writes (4), the timer (B) and compares that
+  guard the lines after them (C, D, E, unsigned); hook and master codes
+  (9, F) are not needed and ignored. The emulator applies enabled patches
+  at the start of every field through the bus (so patched code is
+  recompiled), with nothing injected into or hooked in the game.
+- **Pads:** clients hold buttons and sticks on a port, or press them for
+  some fields, on top of the frontend's own controller (a button held by
+  either is held). Applied at the start of each field; the override comes
+  off by itself when released, whether or not the frontend sets the
+  input every field.
+- **Protocol** (only additions): `Patches` (`Set`, `List`, `Enable`,
+  `Remove`) and `Pads` (`Hold`, `Press`, `Release`, `Get`).
+- **MCP:** `ps2_set_patch`, `ps2_patches`, `ps2_enable_patch`,
+  `ps2_remove_patch`, `ps2_press`, `ps2_hold`, `ps2_release` (setting
+  patches and holding buttons are left out read-only).
+- **Code Designer:** with Ps2Emulator connected directly, its cheat
+  engine (inject, update, remove, status) is a patch the emulator applies
+  itself, so no hook address is needed; one-shot "apply cheats" is a
+  patch removed after its first field; its virtual controller (PINE pad
+  calls) holds buttons and sticks through `Pads`.
+- **On SOCOM II, through Code Designer's client and nothing else:** pad
+  presses took the game from the memory card prompt through the menus
+  (rank, controller configuration, the mission briefing) into the first
+  mission. There, a scan for the ammo count (exact 27; fire with R1;
+  *decreased*; *unchanged*) went from 569 candidates to one,
+  `0x0170dd24`, the HUD's count; a pointer scan to it found 200+ chains in
+  170 ms; and the patch `2170dd24 0000001E` held it at 30 while firing,
+  the HUD showing 30/30.
+- **Not yet:** the rest of stage 7: the DEV9 network adapter (to reuse
+  from PR #61's branch), audio, and the `State` service (with the
+  save-state project); Code Designer's network and save-state panels.
 
 ## Goal
 

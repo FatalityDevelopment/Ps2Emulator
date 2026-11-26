@@ -20,6 +20,7 @@
 
 mod analysis;
 mod convert;
+mod devices;
 mod hints;
 mod host;
 mod search;

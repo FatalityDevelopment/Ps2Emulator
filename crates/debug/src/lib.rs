@@ -22,6 +22,7 @@ mod breakpoint;
 mod debugger;
 mod event;
 pub mod os;
+pub mod patch;
 pub mod registers;
 pub mod space;
 pub mod symbols;
