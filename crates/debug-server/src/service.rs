@@ -29,7 +29,9 @@ use crate::{
         media_server::{Media, MediaServer},
         memory_server::{Memory, MemoryServer},
         registers_server::{Registers, RegistersServer},
+        search_server::SearchServer,
         session_server::{Session, SessionServer},
+        snapshots_server::SnapshotsServer,
         step_request::Kind,
         symbols_server::SymbolsServer,
     },
@@ -67,6 +69,8 @@ impl Service {
             .add_service(limited!(CodeServer, self.clone()))
             .add_service(limited!(SymbolsServer, self.clone()))
             .add_service(limited!(IndexServer, self.clone()))
+            .add_service(limited!(SearchServer, self.clone()))
+            .add_service(limited!(SnapshotsServer, self.clone()))
             .add_service(limited!(MediaServer, self))
             .clone()
             .routes()
@@ -74,7 +78,7 @@ impl Service {
 }
 
 /// Fully qualified names of the services, for `Hello`.
-const SERVICES: [&str; 9] = [
+const SERVICES: [&str; 11] = [
     "ps2debug.v1.Session",
     "ps2debug.v1.Execution",
     "ps2debug.v1.Breakpoints",
@@ -84,6 +88,8 @@ const SERVICES: [&str; 9] = [
     "ps2debug.v1.Media",
     "ps2debug.v1.Symbols",
     "ps2debug.v1.Index",
+    "ps2debug.v1.Search",
+    "ps2debug.v1.Snapshots",
 ];
 
 fn space_name(space: AddressSpace) -> &'static str {
@@ -293,6 +299,13 @@ fn read(
 
 #[tonic::async_trait]
 impl Memory for Service {
+    type WatchStream = Streamed<proto::WatchUpdate>;
+
+    async fn watch(&self, request: Request<proto::WatchRequest>) -> Reply<Self::WatchStream> {
+        let stream = crate::search::watch(self, request.into_inner())?;
+        Ok(Response::new(Box::pin(stream)))
+    }
+
     async fn read(&self, request: Request<proto::ReadRequest>) -> Reply<proto::ReadReply> {
         let request = request.into_inner();
         let space = convert::space_from_wire(request.space)?;
