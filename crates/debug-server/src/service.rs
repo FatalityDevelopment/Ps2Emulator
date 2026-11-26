@@ -18,6 +18,7 @@ use tonic::{Request, Response, Status, service::Routes};
 use crate::{
     MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
     convert::{self, debug_error, u128_from_wire, u128_to_wire, vector},
+    hints,
     host::{Host, Shared},
     proto::{
         self, Empty,
@@ -401,9 +402,9 @@ impl Registers for Service {
 
 impl Service {
     /// A disassembled line, annotated from the symbols and indexes.
-    fn line(&self, address: u32, word: u32) -> proto::Line {
+    fn line(&self, address: u32, word: u32, hint: String) -> proto::Line {
         let text = ps2_ee::disassemble(Instruction(word), address);
-        let mut line = proto::Line { address, word, text, ..Default::default() };
+        let mut line = proto::Line { address, word, text, hint, ..Default::default() };
         self.shared.analysis.annotate(&mut line);
         line
     }
@@ -416,37 +417,65 @@ impl Code for Service {
         request: Request<proto::DisassembleRequest>,
     ) -> Reply<proto::DisassembleReply> {
         let request = request.into_inner();
-        if !request.words.is_empty() {
+        let level = hints::level_from_wire(request.hints);
+        let given: Vec<(u32, u32)> = request
+            .words
+            .iter()
+            .take(MAX_LINES as usize)
+            .zip((0..).map(|k: u32| request.address.wrapping_add(4 * k)))
+            .map(|(&word, address)| (address, word))
+            .collect();
+        if !given.is_empty() && level.is_none() {
             // Given words need no machine state: no job for the emulator.
-            let lines = request
-                .words
-                .iter()
-                .take(MAX_LINES as usize)
-                .zip((0..).map(|k: u32| request.address.wrapping_add(4 * k)))
-                .map(|(&word, address)| self.line(address, word))
-                .collect();
+            let lines = given.into_iter().map(|(a, w)| self.line(a, w, String::new())).collect();
             return Ok(Response::new(proto::DisassembleReply { lines }));
         }
         let count = request.count.min(MAX_LINES);
-        let lines = self
+        let shared = Arc::clone(&self.shared);
+        let index = shared.analysis.indexes[proto::IndexRegion::IndexEeRam as usize].ready();
+        let (lines, hints) = self
             .host
-            .call(move |system, _| {
-                let mut lines = Vec::with_capacity(count as usize);
-                for k in 0..count {
-                    let address = request.address.wrapping_add(4 * k);
-                    let mut word = [0; 4];
-                    let at = u64::from(address);
-                    if space::read(system, AddressSpace::EeVirtual, at, &mut word).is_err() {
-                        break;
-                    }
-                    lines.push((address, u32::from_le_bytes(word)));
-                }
-                lines
+            .call(move |system, debugger| {
+                let lines = if given.is_empty() {
+                    read_lines(system, request.address, count)
+                } else {
+                    given
+                };
+                let hints = match level {
+                    Some(level) => hints::hint(
+                        system,
+                        debugger,
+                        &lines,
+                        level,
+                        &shared.analysis,
+                        index.as_ref(),
+                    ),
+                    None => Vec::new(),
+                };
+                (lines, hints)
             })
             .await?;
-        let lines = lines.into_iter().map(|(address, word)| self.line(address, word)).collect();
+        let mut hints = hints.into_iter();
+        let lines = lines
+            .into_iter()
+            .map(|(address, word)| self.line(address, word, hints.next().unwrap_or_default()))
+            .collect();
         Ok(Response::new(proto::DisassembleReply { lines }))
     }
+}
+
+/// `count` instruction words from EE `address`, up to unmapped memory.
+fn read_lines(system: &mut ps2_system::System, address: u32, count: u32) -> Vec<(u32, u32)> {
+    let mut lines = Vec::with_capacity(count as usize);
+    for k in 0..count {
+        let at = address.wrapping_add(4 * k);
+        let mut word = [0; 4];
+        if space::read(system, AddressSpace::EeVirtual, u64::from(at), &mut word).is_err() {
+            break;
+        }
+        lines.push((at, u32::from_le_bytes(word)));
+    }
+    lines
 }
 
 #[tonic::async_trait]

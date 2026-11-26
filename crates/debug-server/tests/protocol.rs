@@ -174,7 +174,11 @@ fn breakpoints_watchpoints_and_disassembly() {
         );
 
         let lines = code
-            .disassemble(proto::DisassembleRequest { address: MAIN, count: 3, words: vec![] })
+            .disassemble(proto::DisassembleRequest {
+                address: MAIN,
+                count: 3,
+                ..Default::default()
+            })
             .await
             .unwrap()
             .into_inner()
@@ -186,7 +190,7 @@ fn breakpoints_watchpoints_and_disassembly() {
             .disassemble(proto::DisassembleRequest {
                 address: 0xb000_0000,
                 count: 4,
-                words: vec![],
+                ..Default::default()
             })
             .await;
         assert!(device.unwrap().into_inner().lines.is_empty(), "stops at unmapped memory");
@@ -196,6 +200,7 @@ fn breakpoints_watchpoints_and_disassembly() {
             address: 0xb000_0000,
             count: 0,
             words: vec![common::PROGRAM[0], common::PROGRAM[1]],
+            ..Default::default()
         };
         let lines = code.disassemble(given).await.unwrap().into_inner().lines;
         assert_eq!(lines.len(), 2);
