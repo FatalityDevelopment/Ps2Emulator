@@ -76,6 +76,10 @@ async fn tools_drive_the_emulator() {
     assert!(text.starts_with("breakpoint "), "{text}");
     let (stop, _) = call(&client, "ps2_wait_for_pause", json!({})).await;
     assert!(stop.contains("pc 80010000"), "{stop}");
+    let (text, _) = call(&client, "ps2_disassemble", json!({ "count": 2 })).await;
+    assert!(text.contains("; → 0x80010000 [TAKEN] [loop]"), "hints from the paused CPU: {text}");
+    let (text, _) = call(&client, "ps2_disassemble", json!({ "count": 2, "hints": "none" })).await;
+    assert!(!text.contains("TAKEN"), "{text}");
 
     let (regs, _) = call(&client, "ps2_registers", json!({})).await;
     assert!(regs.starts_with("pc 80010000") && regs.contains("  t0 "), "{regs}");

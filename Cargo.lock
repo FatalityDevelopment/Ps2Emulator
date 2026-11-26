@@ -1167,6 +1167,9 @@ dependencies = [
 [[package]]
 name = "ps2-analysis"
 version = "0.1.0"
+dependencies = [
+ "ps2-ee",
+]
 
 [[package]]
 name = "ps2-cdvd"

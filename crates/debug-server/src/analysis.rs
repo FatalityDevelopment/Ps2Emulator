@@ -85,7 +85,7 @@ impl AnalysisState {
         }
     }
 
-    fn symbols(&self) -> std::sync::RwLockReadGuard<'_, SymbolMap> {
+    pub(crate) fn symbols(&self) -> std::sync::RwLockReadGuard<'_, SymbolMap> {
         self.symbols.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

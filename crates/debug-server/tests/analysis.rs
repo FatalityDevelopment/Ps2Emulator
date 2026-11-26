@@ -4,11 +4,15 @@
 mod common;
 
 use common::{Emulator, MAIN};
+use std::time::Duration;
+
 use ps2_debug_server::proto::{
-    self, AddressSpace, IndexRegion, RefKind, SymbolKind, code_client::CodeClient,
+    self, AddressSpace, HintLevel, IndexRegion, RefKind, SymbolKind,
+    breakpoints_client::BreakpointsClient, code_client::CodeClient, event,
     index_client::IndexClient, load_elf_request::File, memory_client::MemoryClient,
-    symbols_client::SymbolsClient,
+    session_client::SessionClient, symbols_client::SymbolsClient,
 };
+use tokio_stream::StreamExt;
 use tonic::Code;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -58,7 +62,7 @@ fn symbols_name_addresses_and_annotate_disassembly() {
         assert!(found.symbols[1].symbol.is_none(), "past its size");
         assert_eq!(found.names[0].addresses, [0x0001_0000]);
 
-        let request = proto::DisassembleRequest { address: MAIN, count: 2, words: vec![] };
+        let request = proto::DisassembleRequest { address: MAIN, count: 2, ..Default::default() };
         let lines = code.disassemble(request).await.unwrap().into_inner().lines;
         assert_eq!(lines[0].label, "main_loop");
         assert_eq!(lines[1].target_label, "main_loop", "the branch back names its target");
@@ -136,7 +140,7 @@ fn the_index_finds_references_and_functions() {
         let found = index.functions(holding).await.unwrap().into_inner().functions;
         assert_eq!((found[0].start, found[0].callers), (0x0001_0000, 1));
 
-        let request = proto::DisassembleRequest { address: MAIN, count: 1, words: vec![] };
+        let request = proto::DisassembleRequest { address: MAIN, count: 1, ..Default::default() };
         let line = code.disassemble(request).await.unwrap().into_inner().lines.remove(0);
         assert_eq!((line.code_refs, line.data_refs, line.function_start), (2, 0, true));
 
@@ -147,5 +151,71 @@ fn the_index_finds_references_and_functions() {
         assert_eq!(refs.await.unwrap().into_inner().total, 2);
         let status = index.status(proto::IndexStatusRequest {}).await.unwrap().into_inner();
         assert!(status.regions.iter().all(|r| r.ready));
+    });
+}
+
+fn lui(rt: u32, imm: u32) -> u32 {
+    (0x0f << 26) | (rt << 16) | imm
+}
+
+fn addiu(rt: u32, rs: u32, imm: u32) -> u32 {
+    (0x09 << 26) | (rs << 21) | (rt << 16) | imm
+}
+
+#[test]
+fn disassembly_hints_come_from_simulating_the_code() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let channel =
+            tonic::transport::Endpoint::new(emulator.url()).unwrap().connect().await.unwrap();
+        let code = CodeClient::new(channel.clone());
+        let mut session = SessionClient::new(channel.clone());
+        let mut points = BreakpointsClient::new(channel.clone());
+        let hints = |request: proto::DisassembleRequest| {
+            let mut code = code.clone();
+            async move {
+                let lines = code.disassemble(request).await.unwrap().into_inner().lines;
+                lines.into_iter().map(|l| l.hint).collect::<Vec<_>>()
+            }
+        };
+        let program = proto::DisassembleRequest {
+            address: MAIN,
+            count: 2,
+            hints: HintLevel::HintsFull.into(),
+            ..Default::default()
+        };
+
+        let none = proto::DisassembleRequest { hints: 0, ..program.clone() };
+        assert_eq!(hints(none).await, ["", ""], "hints only when asked");
+        assert_eq!(
+            hints(program.clone()).await,
+            ["", "→ 0x80010000"],
+            "running: t0 is not known, nor which way the branch goes"
+        );
+        let given = proto::DisassembleRequest {
+            address: CALLER,
+            words: vec![lui(4, 0x30), addiu(4, 4, 0x1234)],
+            hints: HintLevel::HintsFull.into(),
+            ..Default::default()
+        };
+        assert_eq!(hints(given).await, ["a0 = 0x00300000", "a0 = 0x00301234"]);
+
+        let mut events = session.events(proto::EventsRequest {}).await.unwrap().into_inner();
+        let breakpoint =
+            proto::SetBreakpointRequest { client: 1, address: MAIN, ..Default::default() };
+        points.set_breakpoint(breakpoint).await.unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+                .await
+                .expect("a pause within 10 s")
+                .unwrap()
+                .unwrap();
+            if matches!(event.kind, Some(event::Kind::Paused(_))) {
+                break;
+            }
+        }
+        let paused = hints(program).await;
+        assert!(paused[0].starts_with("t0 = 0x"), "the paused CPU's t0: {paused:?}");
+        assert_eq!(paused[1], "→ 0x80010000 [TAKEN] [loop]");
     });
 }
