@@ -32,13 +32,13 @@ use std::{
 };
 
 use minifb::{Key, ScaleMode, Window, WindowOptions};
-use ps2_debug_server::Session;
 use ps2_ee::EeError;
 use ps2_system::System;
 
 use crate::{
     console::{ConsoleWindow, Source},
     controller::{self, Controller},
+    debugging::Session,
     input::{STICKS_CENTERED, SharedPad},
 };
 

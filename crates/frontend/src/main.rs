@@ -6,6 +6,7 @@ mod bench_gs;
 mod bench_vu;
 mod console;
 mod controller;
+mod debugging;
 mod input;
 mod repl;
 mod window;
@@ -16,8 +17,8 @@ use std::{
 };
 
 use args::{Args, Command};
+use debugging::Session;
 use ps2_cdvd::Disc;
-use ps2_debug_server::Session;
 use ps2_ee::{Bus, Instruction, disassemble};
 use ps2_gs::renderer::Renderer;
 use ps2_sio2::MemoryCard;
@@ -54,7 +55,7 @@ fn run(args: &Args) -> Result<(), String> {
     }
     // Standard output belongs to the MCP protocol: print nothing else.
     if let Command::Mcp { attach, readonly } = &args.command {
-        return ps2_mcp::run_stdio(attach, *readonly);
+        return debugging::run_mcp(attach, *readonly);
     }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
@@ -131,12 +132,7 @@ fn run(args: &Args) -> Result<(), String> {
         system.bus.cdvd.insert_disc(disc);
     }
     let session = match args.debug_server {
-        Some(addr) => {
-            let session =
-                Session::start(addr).map_err(|e| format!("debug server on {addr}: {e}"))?;
-            println!("debug server: listening on {}", session.server.local_addr());
-            Some(session)
-        }
+        Some(addr) => Some(debugging::start(addr, args.mcp_http)?),
         None => None,
     };
     if args.window {

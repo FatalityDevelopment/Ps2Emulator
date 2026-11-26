@@ -1,11 +1,12 @@
 # Remote debugging and analysis for Code Designer — plan
 
 Status: **plan agreed in outline** (decisions in §7). Stage 1 (the
-engine, `crates/debug`) and stage 2's protocol core (`crates/debug-server`,
-`--debug-server`) and stdio emulator MCP server (`crates/mcp`, `ps2 mcp`)
-are implemented. PINE
-(PR #61) is paused: Code Designer's UI and Bridge are being rebuilt
-against this plan instead.
+engine, `crates/debug`) and stage 2 are implemented: the protocol core
+(`crates/debug-server`, `--debug-server`), the emulator MCP server on
+stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
+Designer's direct client (branch `ps2debug-direct` there). PINE (PR #61)
+is paused: Code Designer's UI and Bridge are being rebuilt against this
+plan instead.
 
 Stage 1 as built:
 - **EE only.** IOP breakpoints need a hook inside the IOP's catch-up
@@ -22,9 +23,8 @@ Stage 2 as built (protocol core):
   runtime.
 - **Frontend:** `ps2 bios|elf … --debug-server <port | addr:port>`,
   headless or with `--window`.
-- **Emulator MCP server:** `crates/mcp`, `ps2 mcp [--attach addr]
-  [--readonly]`, on stdio. It is a gRPC client of the debug server. Its
-  16 tools cover:
+- **Emulator MCP server:** `crates/mcp`, a client of the debug server
+  with 16 tools:
   - status;
   - pause, resume, step, run to, and waiting for a pause;
   - memory: hex dumps, batched value reads, writes;
@@ -32,13 +32,43 @@ Stage 2 as built (protocol core):
   - disassembly;
   - breakpoints and watchpoints, listed and removed.
 
+  Two transports share the tool table:
+  - **stdio:** `ps2 mcp [--attach addr] [--readonly]`, a gRPC client of
+    a running emulator;
+  - **streamable HTTP:** `ps2 bios|elf … --debug-server <addr> --mcp
+    [--readonly]` serves `http://<addr>/mcp` on the gRPC port. Its tools
+    call the gRPC services in-process (a `Transport` over the server's
+    own routes), so there is no second network hop. It accepts loopback
+    `Host` names (and the bound address when it is a specific one) and
+    no browser `Origin`, against DNS rebinding.
+
   `--readonly` leaves out the tools that write memory or registers.
   Tools are written by hand for now; generating them from schema
   annotations, as planned, can come once the schema settles.
+- **Cargo feature:** `debug-server` (on by default) in `crates/frontend`.
+  Built with `--no-default-features`, `ps2` has no networking code, and
+  `--debug-server` and `ps2 mcp` say so at run time.
+- **`Code.Disassemble` with `words`:** disassembles instruction words
+  the client already holds (a file, a buffer) as if at an address,
+  without a job on the emulation thread.
+- **Code Designer** (branch `ps2debug-direct`, `client/vscode`):
+  - `src/ps2debug/ps2DebugClient.ts`: a TypeScript client
+    (`@grpc/grpc-js`, schema parsed at run time from a vendored copy of
+    the `.proto`), following `Events` instead of polling;
+  - `BridgeClient` hands its live calls (memory, batched reads, writes,
+    registers, pause/resume/step, run-to, breakpoints, disassembly) to it
+    while it is attached. The views are unchanged;
+  - **CodeDesigner: Connect to Ps2Emulator** (setting
+    `codedesigner.ps2Emulator.debugServer`, default `127.0.0.1:28100`)
+    attaches it; no Bridge is needed to browse, step and break.
+  - Without the Bridge: no labels, data-format overrides or analyzer
+    comments in disassembly (stage 3, workspace service), and no VU0
+    Q/P/I/flags or GS privileged registers (not in schema v1).
 - **Not yet:**
-  - MCP over HTTP (`/mcp` on the debug server);
-  - the C# and TS clients (Code Designer side);
-  - a Cargo feature to compile the server out.
+  - the C# client, for the workspace service that pushes labels
+    (stage 3);
+  - the extension's console and game view on `Media` (the views read
+    console text and frames through the Bridge today).
 - **Adaptive slicing:** while a client is active (a request in the last
   250 ms), fields run in 1024 slices so requests are served promptly.
   Otherwise a field runs in one slice, as without a server. Slicing

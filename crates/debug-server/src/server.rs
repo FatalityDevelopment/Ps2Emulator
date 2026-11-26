@@ -16,13 +16,14 @@ use std::{
 use ps2_debug::Debugger;
 use ps2_system::System;
 use tokio::sync::oneshot;
-use tonic::transport::server::TcpIncoming;
+use tonic::{service::Routes, transport::server::TcpIncoming};
 
 use crate::{
     convert,
     host::{Host, Job, Shared},
     proto::{self, console_text::Source},
     service::Service,
+    transport::{self, ExtraRoutes},
 };
 
 /// Protocol version reported by `Hello`.
@@ -54,6 +55,13 @@ impl Server {
     /// Starts serving on `addr` (port 0 picks a free port; see
     /// [`Server::local_addr`]). Fails if the address cannot be bound.
     pub fn start(addr: SocketAddr) -> io::Result<Self> {
+        Self::start_with(addr, None)
+    }
+
+    /// Like [`Server::start`], also serving the HTTP routes `extra` builds
+    /// (the MCP endpoint) on the same port. With them, HTTP/1.1 is accepted
+    /// besides gRPC's HTTP/2.
+    pub fn start_with(addr: SocketAddr, extra: Option<ExtraRoutes>) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -76,11 +84,21 @@ impl Server {
                     }
                 };
                 let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+                let grpc = service.routes();
+                let http1 = extra.is_some();
+                let routes = match extra {
+                    Some(extra) => {
+                        let local = transport::in_process(grpc.clone());
+                        Routes::from(grpc.into_axum_router().merge(extra(local, addr)))
+                    }
+                    None => grpc,
+                };
                 let (finish, finished) = oneshot::channel::<()>();
-                let served =
-                    tokio::spawn(service.router().serve_with_incoming_shutdown(incoming, async {
-                        let _ = finished.await;
-                    }));
+                let router =
+                    tonic::transport::Server::builder().accept_http1(http1).add_routes(routes);
+                let served = tokio::spawn(router.serve_with_incoming_shutdown(incoming, async {
+                    let _ = finished.await;
+                }));
                 let _ = stop.await;
                 let _ = finish.send(());
                 // Open streams (events, frames) would keep a graceful

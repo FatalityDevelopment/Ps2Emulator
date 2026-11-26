@@ -408,7 +408,12 @@ service Code {
 message DisassembleRequest {
   // EE virtual address of the first instruction.
   uint32 address = 1;
+  // Instructions to read from memory. Ignored when `words` is set.
   uint32 count = 2;
+  // When set, these instruction words are disassembled as if they were at
+  // `address` onwards, instead of reading memory (a file, or bytes the
+  // client already holds). At most 4096, like `count`.
+  repeated uint32 words = 3;
 }
 
 message Line {
