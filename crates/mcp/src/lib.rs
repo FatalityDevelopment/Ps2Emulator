@@ -250,11 +250,20 @@ impl Ps2Tools {
     where
         F: std::future::Future<Output = Result<(), tonic::Status>>,
     {
-        let mut events = SessionClient::new(self.channel.clone())
+        let events = SessionClient::new(self.channel.clone())
             .events(proto::EventsRequest {})
             .await?
             .into_inner();
         start.await?;
+        self.next_pause(events, wait_ms).await
+    }
+
+    /// The next pause `events` (subscribed already) report, within `wait_ms`.
+    async fn next_pause(
+        &self,
+        mut events: tonic::Streaming<proto::Event>,
+        wait_ms: Option<u64>,
+    ) -> Result<String, Problem> {
         let wait = Duration::from_millis(wait_ms.unwrap_or(DEFAULT_WAIT_MS));
         let paused = tokio::time::timeout(wait, async {
             while let Some(event) = events.next().await {
@@ -693,11 +702,13 @@ impl Ps2Tools {
         firing) and say why it stopped.")]
     async fn ps2_wait_for_pause(&self, Parameters(args): Parameters<WaitArgs>) -> ToolResult {
         let mut session = SessionClient::new(self.channel.clone());
+        // Subscribe before looking: a pause in between is then an event.
+        let events = tri!(self, session.events(proto::EventsRequest {}).await).into_inner();
         let status = tri!(self, session.status(proto::StatusRequest {}).await).into_inner();
         if status.paused {
             return ok(format!("already paused; pc {:08x}", status.ee_pc));
         }
-        ok(tri!(self, self.run_until_paused(args.wait_ms, async { Ok(()) }).await))
+        ok(tri!(self, self.next_pause(events, args.wait_ms).await))
     }
 
     #[tool(description = "Hex dump of memory (with ASCII). Address spaces: ee (EE virtual, \
