@@ -216,3 +216,33 @@ async fn search_tools_find_a_value_and_a_chain_to_it() {
     assert!(text.starts_with("00030000 +4    5a 00 00 00 -> 01 00 00 00"), "{text}");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trace_and_os_tools() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, true).await;
+    let (text, error) =
+        call(&client, "ps2_trace_start", json!({ "branches": true, "limit": 2 })).await;
+    assert!(!error && text.contains(": running"), "traces are allowed read-only: {text}");
+    let id: u32 = text.split([' ', ':']).nth(1).unwrap().parse().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (text, _) = call(&client, "ps2_trace_stop", json!({ "trace": id })).await;
+    assert!(
+        text.contains(": stopped")
+            && text.contains(
+                "
+branch 80010004 -> 80010000"
+            ),
+        "{text}"
+    );
+    let (text, _) = call(&client, "ps2_coverage", json!({ "trace": id })).await;
+    assert!(
+        text.starts_with("3 instructions in 1 ranges") && text.ends_with("00010000-00010008"),
+        "{text}"
+    );
+    let (text, _) = call(&client, "ps2_threads", json!({})).await;
+    assert_eq!(text, "no threads (is the kernel up?)");
+    let (text, _) = call(&client, "ps2_stack", json!({})).await;
+    assert!(text.starts_with("#0  8001000"), "{text}");
+    client.cancel().await.unwrap();
+}
