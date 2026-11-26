@@ -23,9 +23,10 @@ use ps2_debug_server::{
     ExtraRoutes, MAX_MESSAGE_BYTES, Transport,
     proto::{
         self, Empty, breakpoints_client::BreakpointsClient, code_client::CodeClient, event,
-        execution_client::ExecutionClient, memory_client::MemoryClient, paused::Reason,
-        registers_client::RegistersClient, session_client::SessionClient,
-        set_register_request::File, step_request::Kind,
+        execution_client::ExecutionClient, index_client::IndexClient, load_elf_request,
+        memory_client::MemoryClient, paused::Reason, registers_client::RegistersClient,
+        session_client::SessionClient, set_register_request::File, step_request::Kind,
+        symbols_client::SymbolsClient,
     },
 };
 use rmcp::{
@@ -209,6 +210,26 @@ impl Ps2Tools {
             .copied()
     }
 
+    /// An address given as a number or as a symbol name.
+    async fn resolve(&self, text: &str) -> Result<u32, Problem> {
+        if let Ok(address) = text::address(text) {
+            return Ok(address);
+        }
+        let lookup = proto::LookupRequest { addresses: Vec::new(), names: vec![text.into()] };
+        let reply = SymbolsClient::new(self.channel.clone()).lookup(lookup).await?.into_inner();
+        match reply.names.first().map(|n| n.addresses.as_slice()) {
+            Some([address]) => Ok(*address),
+            Some([]) | None => {
+                Err(Problem::Argument(format!("`{text}` is neither a number nor a symbol")))
+            }
+            Some(many) => Err(Problem::Argument(format!(
+                "`{text}` names {} addresses: {}",
+                many.len(),
+                many.iter().map(|a| format!("{a:08x}")).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
     /// Subscribes to events, runs `start`, then waits up to `wait` for the
     /// emulator to pause; describes where it stopped.
     async fn run_until_paused<F>(&self, wait_ms: Option<u64>, start: F) -> Result<String, Problem>
@@ -237,6 +258,81 @@ impl Ps2Tools {
             Err(_) => Ok(format!("still running after {} ms", wait.as_millis())),
         }
     }
+}
+
+fn region(name: Option<&str>) -> Result<proto::IndexRegion, String> {
+    match name.unwrap_or("ee") {
+        "ee" | "ee_ram" => Ok(proto::IndexRegion::IndexEeRam),
+        "iop" | "iop_ram" => Ok(proto::IndexRegion::IndexIopRam),
+        other => Err(format!("unknown region `{other}`: ee or iop")),
+    }
+}
+
+fn ref_kind(name: &str) -> Result<proto::RefKind, String> {
+    use proto::RefKind as K;
+    Ok(match name {
+        "call" => K::RefCall,
+        "jump" => K::RefJump,
+        "branch" => K::RefBranch,
+        "register_jump" => K::RefRegisterJump,
+        "address" => K::RefAddress,
+        "load" => K::RefLoad,
+        "store" => K::RefStore,
+        "pointer" => K::RefPointer,
+        "case" => K::RefCase,
+        other => return Err(format!("unknown reference kind `{other}`")),
+    })
+}
+
+fn ref_kind_name(kind: i32) -> &'static str {
+    use proto::RefKind as K;
+    match K::try_from(kind) {
+        Ok(K::RefCall) => "call",
+        Ok(K::RefJump) => "jump",
+        Ok(K::RefBranch) => "branch",
+        Ok(K::RefRegisterJump) => "jr",
+        Ok(K::RefAddress) => "address",
+        Ok(K::RefLoad) => "load",
+        Ok(K::RefStore) => "store",
+        Ok(K::RefPointer) => "pointer",
+        Ok(K::RefCase) => "case",
+        Err(_) => "?",
+    }
+}
+
+fn symbol_kind(name: Option<&str>) -> Result<proto::SymbolKind, String> {
+    match name.unwrap_or("label") {
+        "label" => Ok(proto::SymbolKind::SymbolLabel),
+        "function" => Ok(proto::SymbolKind::SymbolFunction),
+        "object" => Ok(proto::SymbolKind::SymbolObject),
+        other => Err(format!("unknown symbol kind `{other}`: function, object or label")),
+    }
+}
+
+/// A disassembled line with its label, references and target's name.
+fn line_text(l: &proto::Line) -> String {
+    let mut text = String::new();
+    if !l.label.is_empty() {
+        text.push_str(&format!("{}:\n", l.label));
+    }
+    text.push_str(&format!("{:08x}: {:08x}  {}", l.address, l.word, l.text));
+    let mut notes = Vec::new();
+    if !l.target_label.is_empty() {
+        notes.push(format!("-> {}", l.target_label));
+    }
+    if l.function_start {
+        notes.push("function".into());
+    }
+    if l.code_refs + l.data_refs > 0 {
+        notes.push(format!("{} code / {} data refs", l.code_refs, l.data_refs));
+    }
+    if l.table.is_some() {
+        notes.push("in a data table".into());
+    }
+    if !notes.is_empty() {
+        text.push_str(&format!("    ; {}", notes.join(", ")));
+    }
+    text
 }
 
 fn describe_pause(paused: &proto::Paused) -> String {
@@ -346,7 +442,8 @@ pub struct SetRegisterArgs {
 /// `ps2_disassemble`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DisassembleArgs {
-    /// EE virtual address of the first instruction; default the PC.
+    /// EE virtual address (or symbol name) of the first instruction;
+    /// default the PC.
     pub address: Option<String>,
     /// Instructions to show (at most 512, default 32).
     pub count: Option<u32>,
@@ -384,6 +481,85 @@ pub struct WatchArgs {
     pub value: Option<String>,
     /// Record each hit as an event and keep running instead of stopping.
     pub log: Option<bool>,
+}
+
+/// `ps2_build_index`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BuildIndexArgs {
+    /// `ee` (main RAM, the default) or `iop` (IOP RAM).
+    pub region: Option<String>,
+    /// Wait until it is built (default true).
+    pub wait: Option<bool>,
+}
+
+/// `ps2_xrefs`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct XrefsArgs {
+    /// The address (`0x...` or decimal) or symbol name referred to.
+    pub address: String,
+    /// Only these kinds: call, jump, branch, register_jump, address, load,
+    /// store, pointer, case.
+    pub kinds: Option<Vec<String>>,
+    /// Most to show (default 100).
+    pub limit: Option<u32>,
+}
+
+/// `ps2_functions`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FunctionsArgs {
+    /// `ee` (default) or `iop`.
+    pub region: Option<String>,
+    /// Only the function holding this address (or symbol).
+    pub containing: Option<String>,
+    /// First start address to list from (default 0).
+    pub from: Option<String>,
+    /// Most to list (default 100).
+    pub limit: Option<u32>,
+}
+
+/// `ps2_symbols`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SymbolsArgs {
+    /// Addresses to name (the symbol at or covering each).
+    pub addresses: Option<Vec<String>>,
+    /// Names to find.
+    pub names: Option<Vec<String>>,
+    /// Instead: list symbols whose names contain this (ignoring case).
+    pub contains: Option<String>,
+    /// Most to list (default 100).
+    pub limit: Option<u32>,
+}
+
+/// One label for `ps2_set_labels`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LabelArg {
+    /// Its address.
+    pub address: String,
+    /// Its name.
+    pub name: String,
+    /// `function`, `object` or `label` (default).
+    pub kind: Option<String>,
+    /// Bytes it covers (default 0: the address alone).
+    pub size: Option<u32>,
+}
+
+/// `ps2_set_labels`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetLabelsArgs {
+    /// The labels.
+    pub labels: Vec<LabelArg>,
+    /// Who names them (default `mcp`); removing or replacing works per
+    /// source.
+    pub source: Option<String>,
+    /// Clear the source's labels first.
+    pub replace: Option<bool>,
+}
+
+/// `ps2_load_elf`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LoadElfArgs {
+    /// Path of the ELF on the emulator's machine.
+    pub path: String,
 }
 
 /// `ps2_remove_point`.
@@ -615,7 +791,7 @@ impl Ps2Tools {
         PC.")]
     async fn ps2_disassemble(&self, Parameters(args): Parameters<DisassembleArgs>) -> ToolResult {
         let address = match args.address.as_deref() {
-            Some(text) => tri!(self, text::address(text)),
+            Some(text) => tri!(self, self.resolve(text).await),
             None => {
                 let mut session = SessionClient::new(self.channel.clone());
                 tri!(self, session.status(proto::StatusRequest {}).await).into_inner().ee_pc
@@ -629,11 +805,200 @@ impl Ps2Tools {
         if lines.is_empty() {
             return fail(format!("nothing mapped at {address:08x}"));
         }
-        let text: Vec<String> = lines
-            .iter()
-            .map(|l| format!("{:08x}: {:08x}  {}", l.address, l.word, l.text))
-            .collect();
+        let text: Vec<String> = lines.iter().map(line_text).collect();
         ok(text.join("\n"))
+    }
+
+    #[tool(description = "Index a region's code from a snapshot of memory: every call, jump, \
+        branch, built address, load, store and pointer to each address, functions and data \
+        tables. Needed by ps2_xrefs and ps2_functions; rebuild after the game loads code.")]
+    async fn ps2_build_index(&self, Parameters(args): Parameters<BuildIndexArgs>) -> ToolResult {
+        let region = tri!(self, region(args.region.as_deref()));
+        let request =
+            proto::BuildIndexRequest { region: region.into(), wait: args.wait.unwrap_or(true) };
+        let info =
+            tri!(self, IndexClient::new(self.channel.clone()).build(request).await).into_inner();
+        if !info.ready {
+            return ok("building; call again with wait to see the result");
+        }
+        ok(format!(
+            "indexed {:#x} bytes at {:08x} (field {}) in {} ms: {} references, {} functions, {} data tables{}",
+            info.size,
+            info.base,
+            info.field,
+            info.build_millis,
+            info.refs,
+            info.functions,
+            info.tables,
+            if info.building { "; a newer build is running" } else { "" }
+        ))
+    }
+
+    #[tool(description = "Who refers to an address or symbol: calls, jumps, branches, built \
+        addresses, loads, stores, pointers and switch cases, with the referring instruction and \
+        its function. Needs ps2_build_index.")]
+    async fn ps2_xrefs(&self, Parameters(args): Parameters<XrefsArgs>) -> ToolResult {
+        let address = tri!(self, self.resolve(&args.address).await);
+        let kinds = tri!(
+            self,
+            args.kinds
+                .iter()
+                .flatten()
+                .map(|k| ref_kind(k).map(i32::from))
+                .collect::<Result<Vec<_>, _>>()
+        );
+        let request =
+            proto::RefsToRequest { address, kinds, offset: 0, limit: args.limit.unwrap_or(100) };
+        let reply =
+            tri!(self, IndexClient::new(self.channel.clone()).refs_to(request).await).into_inner();
+        let mut lines = vec![format!("{} references to {:08x}", reply.total, reply.target)];
+        for r in &reply.refs {
+            let within = match (r.function, r.function_name.as_str()) {
+                (Some(_), name) if !name.is_empty() => format!("  in {name}"),
+                (Some(start), _) => format!("  in fn_{start:08x}"),
+                (None, _) => String::new(),
+            };
+            lines.push(format!("{:08x} {:<8} {}{within}", r.from, ref_kind_name(r.kind), r.text));
+        }
+        if reply.total == 0 {
+            let status = tri!(
+                self,
+                IndexClient::new(self.channel.clone()).status(proto::IndexStatusRequest {}).await
+            );
+            if !status.into_inner().regions.iter().any(|r| r.ready) {
+                return fail("no index is built: call ps2_build_index first");
+            }
+        }
+        ok(lines.join("\n"))
+    }
+
+    #[tool(description = "Functions the index found (start, end, name, callers), or the one \
+        holding an address. Needs ps2_build_index.")]
+    async fn ps2_functions(&self, Parameters(args): Parameters<FunctionsArgs>) -> ToolResult {
+        let region = tri!(self, region(args.region.as_deref()));
+        let containing = match args.containing.as_deref() {
+            Some(text) => Some(tri!(self, self.resolve(text).await)),
+            None => None,
+        };
+        let from = match args.from.as_deref() {
+            Some(text) => tri!(self, self.resolve(text).await),
+            None => 0,
+        };
+        let request = proto::FunctionsRequest {
+            region: region.into(),
+            from,
+            limit: args.limit.unwrap_or(100),
+            containing,
+        };
+        let reply = tri!(self, IndexClient::new(self.channel.clone()).functions(request).await)
+            .into_inner();
+        if reply.functions.is_empty() {
+            return ok(match containing {
+                Some(address) => format!("no function holds {address:08x}"),
+                None => "no functions there".into(),
+            });
+        }
+        let mut lines: Vec<String> = reply
+            .functions
+            .iter()
+            .map(|f| {
+                let name =
+                    if f.name.is_empty() { format!("fn_{:08x}", f.start) } else { f.name.clone() };
+                format!("{:08x}-{:08x} {name} ({} callers)", f.start, f.end, f.callers)
+            })
+            .collect();
+        if let Some(next) = reply.next {
+            lines.push(format!(
+                "... {} functions in all; continue with from {next:#010x}",
+                reply.total
+            ));
+        }
+        ok(lines.join("\n"))
+    }
+
+    #[tool(description = "Symbols: name addresses, find names' addresses, or list symbols \
+        whose names contain some text.")]
+    async fn ps2_symbols(&self, Parameters(args): Parameters<SymbolsArgs>) -> ToolResult {
+        let mut symbols = SymbolsClient::new(self.channel.clone());
+        if let Some(needle) = args.contains {
+            let request = proto::ListSymbolsRequest {
+                from: 0,
+                limit: args.limit.unwrap_or(100),
+                contains: needle,
+            };
+            let page = tri!(self, symbols.list(request).await).into_inner();
+            let mut lines: Vec<String> = page
+                .symbols
+                .iter()
+                .map(|s| format!("{:08x} {} ({})", s.address, s.name, s.source))
+                .collect();
+            if page.next.is_some() {
+                lines.push("... more".into());
+            }
+            return ok(if lines.is_empty() { "no symbols match".into() } else { lines.join("\n") });
+        }
+        let addresses = tri!(
+            self,
+            args.addresses
+                .iter()
+                .flatten()
+                .map(|a| text::address(a))
+                .collect::<Result<Vec<_>, _>>()
+        );
+        let request = proto::LookupRequest { addresses, names: args.names.unwrap_or_default() };
+        let reply = tri!(self, symbols.lookup(request).await).into_inner();
+        let mut lines = Vec::new();
+        for hit in &reply.symbols {
+            lines.push(match &hit.symbol {
+                Some(s) if hit.offset == 0 => format!("{:08x}: {}", hit.address, s.name),
+                Some(s) => format!("{:08x}: {}+{:#x}", hit.address, s.name, hit.offset),
+                None => format!("{:08x}: no symbol", hit.address),
+            });
+        }
+        for name in &reply.names {
+            let at: Vec<String> = name.addresses.iter().map(|a| format!("{a:08x}")).collect();
+            lines.push(if at.is_empty() {
+                format!("{}: not found", name.name)
+            } else {
+                format!("{}: {}", name.name, at.join(", "))
+            });
+        }
+        if lines.is_empty() {
+            return fail("give addresses, names or contains");
+        }
+        ok(lines.join("\n"))
+    }
+
+    #[tool(description = "Name addresses: labels shown in disassembly, xrefs and function \
+        lists. They change no game state.")]
+    async fn ps2_set_labels(&self, Parameters(args): Parameters<SetLabelsArgs>) -> ToolResult {
+        let mut symbols = Vec::new();
+        for label in &args.labels {
+            symbols.push(proto::SymbolInfo {
+                address: tri!(self, text::address(&label.address)),
+                name: label.name.clone(),
+                size: label.size.unwrap_or(0),
+                kind: tri!(self, symbol_kind(label.kind.as_deref())).into(),
+                source: String::new(),
+            });
+        }
+        let request = proto::SetSymbolsRequest {
+            source: args.source.unwrap_or_else(|| "mcp".into()),
+            replace: args.replace.unwrap_or(false),
+            symbols,
+        };
+        let count =
+            tri!(self, SymbolsClient::new(self.channel.clone()).set(request).await).into_inner();
+        ok(format!("set {} labels ({} addresses named in all)", count.changed, count.total))
+    }
+
+    #[tool(description = "Load an ELF's symbol table (from a path on the emulator's machine) \
+        as symbols. Retail games are usually stripped and have none.")]
+    async fn ps2_load_elf(&self, Parameters(args): Parameters<LoadElfArgs>) -> ToolResult {
+        let request = proto::LoadElfRequest { file: Some(load_elf_request::File::Path(args.path)) };
+        let count = tri!(self, SymbolsClient::new(self.channel.clone()).load_elf(request).await)
+            .into_inner();
+        ok(format!("loaded {} ELF symbols ({} addresses named in all)", count.changed, count.total))
     }
 
     #[tool(description = "Set an EE breakpoint, optionally conditional on a GPR, from the nth \

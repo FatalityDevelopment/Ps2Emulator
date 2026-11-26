@@ -1165,6 +1165,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps2-analysis"
+version = "0.1.0"
+
+[[package]]
 name = "ps2-cdvd"
 version = "0.1.0"
 
@@ -1172,6 +1176,7 @@ version = "0.1.0"
 name = "ps2-debug"
 version = "0.1.0"
 dependencies = [
+ "ps2-analysis",
  "ps2-ee",
  "ps2-system",
 ]
@@ -1183,6 +1188,7 @@ dependencies = [
  "axum",
  "prost",
  "protox",
+ "ps2-analysis",
  "ps2-debug",
  "ps2-ee",
  "ps2-system",

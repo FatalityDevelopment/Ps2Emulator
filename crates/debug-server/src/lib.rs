@@ -18,6 +18,7 @@
 //! console text in order, frames latest-only (a slow viewer gets fewer
 //! frames, emulation never waits for it).
 
+mod analysis;
 mod convert;
 mod host;
 mod server;
