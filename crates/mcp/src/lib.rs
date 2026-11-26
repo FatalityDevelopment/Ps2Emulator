@@ -146,6 +146,7 @@ macro_rules! tri {
 }
 
 mod search;
+mod trace;
 
 /// Something a tool call can fail with.
 enum Problem {
@@ -176,7 +177,7 @@ impl Ps2Tools {
     /// Tools calling the debug server through `channel` (`addr` names it in
     /// error messages; `None` for an in-process transport).
     fn with_transport(channel: Transport, addr: Option<String>, readonly: bool) -> Self {
-        let mut tool_router = Self::tool_router() + Self::search_router();
+        let mut tool_router = Self::tool_router() + Self::search_router() + Self::trace_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);
@@ -282,6 +283,7 @@ fn ref_kind(name: &str) -> Result<proto::RefKind, String> {
         "store" => K::RefStore,
         "pointer" => K::RefPointer,
         "case" => K::RefCase,
+        "observed" => K::RefObserved,
         other => return Err(format!("unknown reference kind `{other}`")),
     })
 }
@@ -298,6 +300,7 @@ fn ref_kind_name(kind: i32) -> &'static str {
         Ok(K::RefStore) => "store",
         Ok(K::RefPointer) => "pointer",
         Ok(K::RefCase) => "case",
+        Ok(K::RefObserved) => "observed",
         Err(_) => "?",
     }
 }
@@ -507,7 +510,7 @@ pub struct XrefsArgs {
     /// The address (`0x...` or decimal) or symbol name referred to.
     pub address: String,
     /// Only these kinds: call, jump, branch, register_jump, address, load,
-    /// store, pointer, case.
+    /// store, pointer, case, observed (traced calls through registers).
     pub kinds: Option<Vec<String>>,
     /// Most to show (default 100).
     pub limit: Option<u32>,

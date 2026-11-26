@@ -1,0 +1,107 @@
+//! The Trace and Os services over a real socket, on the test program (a
+//! loop counting `t0` up).
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Emulator, MAIN};
+use ps2_debug_server::proto::{
+    self, Empty, os_client::OsClient, trace_client::TraceClient, trace_record::Kind,
+};
+use tonic::Code;
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+#[test]
+fn traces_record_the_loop_and_stop_by_themselves() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let channel =
+            tonic::transport::Endpoint::new(emulator.url()).unwrap().connect().await.unwrap();
+        let mut trace = TraceClient::new(channel.clone());
+
+        let start = proto::StartTraceRequest {
+            client: 1,
+            coverage: true,
+            branches: true,
+            limit: 4,
+            ..Default::default()
+        };
+        let started = trace.start(start).await.unwrap().into_inner();
+        assert!(started.running);
+        let early =
+            trace.records(proto::TraceRecordsRequest { id: started.id, ..Default::default() });
+        assert_eq!(early.await.unwrap_err().code(), Code::FailedPrecondition);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stopped = trace.stop(proto::TraceRef { id: started.id }).await.unwrap().into_inner();
+        assert!(!stopped.running && stopped.instructions > 100 && stopped.dropped > 0);
+        assert_eq!((stopped.records, stopped.covered), (4, 3));
+
+        let page = proto::TraceRecordsRequest { id: started.id, ..Default::default() };
+        let records = trace.records(page).await.unwrap().into_inner().records;
+        let branch = proto::BranchRecord { from: MAIN + 4, to: MAIN, indirect: false };
+        for record in &records {
+            assert_eq!(record.kind, Some(Kind::Branch(branch)));
+        }
+        let coverage = proto::CoverageRequest { id: started.id, without: None };
+        let coverage = trace.coverage(coverage).await.unwrap().into_inner();
+        let range = proto::CoverageRange { start: MAIN & 0x1fff_ffff, length: 12 };
+        assert_eq!((coverage.ranges, coverage.instructions), (vec![range], 3));
+        assert!(
+            trace
+                .call_graph(proto::TraceRef { id: started.id })
+                .await
+                .unwrap()
+                .into_inner()
+                .edges
+                .is_empty()
+        );
+
+        // A trace for a field stops by itself (interpreted, a field can take
+        // seconds in a debug build).
+        let short =
+            proto::StartTraceRequest { client: 1, coverage: true, fields: 1, ..Default::default() };
+        let short = trace.start(short).await.unwrap().into_inner();
+        let mut info = short;
+        for _ in 0..3000 {
+            info = trace.status(proto::TraceRef { id: short.id }).await.unwrap().into_inner();
+            if !info.running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!info.running && info.end_field > info.start_field, "{info:?}");
+        // Less what the first saw, the second saw nothing new.
+        let diff = proto::CoverageRequest { id: short.id, without: Some(started.id) };
+        assert!(trace.coverage(diff).await.unwrap().into_inner().ranges.is_empty());
+
+        assert_eq!(trace.list(Empty {}).await.unwrap().into_inner().traces.len(), 2);
+        trace.drop(proto::TraceRef { id: started.id }).await.unwrap();
+        let gone = trace.status(proto::TraceRef { id: started.id }).await;
+        assert_eq!(gone.unwrap_err().code(), Code::NotFound);
+    });
+}
+
+#[test]
+fn os_views_without_a_kernel_are_empty_and_the_stack_has_the_pc() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut os = OsClient::connect(emulator.url()).await.unwrap();
+        assert!(os.ee_threads(Empty {}).await.unwrap().into_inner().threads.is_empty());
+        assert!(os.iop_threads(Empty {}).await.unwrap().into_inner().threads.is_empty());
+        assert!(os.iop_modules(Empty {}).await.unwrap().into_inner().modules.is_empty());
+        let frames = os
+            .stack_walk(proto::StackWalkRequest { thread: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .frames;
+        assert!(!frames.is_empty());
+        assert!((MAIN..MAIN + 12).contains(&frames[0].pc), "{frames:?}");
+        let missing = os.stack_walk(proto::StackWalkRequest { thread: Some(3) }).await;
+        assert_eq!(missing.unwrap_err().code(), Code::NotFound);
+    });
+}
