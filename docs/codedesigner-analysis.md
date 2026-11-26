@@ -5,7 +5,8 @@ engine, `crates/debug`) and stage 2 are implemented: the protocol core
 (`crates/debug-server`, `--debug-server`), the emulator MCP server on
 stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
 Designer's direct client (branch `ps2debug-direct` there). Stage 3's
-emulator side (symbols and the code index) is implemented. PINE (PR #61)
+emulator side (symbols and the code index) and stage 4 (state hints) are
+implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -130,6 +131,76 @@ Stage 3 as built (symbols and code index):
   - data-format overrides pushed from Code Designer influencing the
     index;
   - the workspace service (C#) pushing label sets on save.
+
+Stage 4 as built (state hints):
+- **`crates/analysis` `hints`:** what each instruction of a stretch of EE
+  code does with the values it sees, for the disassembler's comment
+  column. The rows run one at a time on the **EE interpreter itself**, on
+  a private copy of the CPU, over an overlay bus: loads read real memory
+  and see the copy's own stores, which never leave it. A value is shown
+  only when the simulation knows it (set by an instruction it ran from
+  known inputs, or taken from the paused CPU); stores of unknown values
+  make that memory unknown, device registers keep nothing that is stored
+  to them, and code reached by a jump or at a function's entry starts
+  over (`gp` aside). The wording is Code Designer's (`MipsAnalyzer`,
+  `CpuHelpers`), so its comment column reads the same either way: values,
+  built addresses, loads with their value and the string or pointer
+  chain there, calls with their arguments (the delay slot run first),
+  stack frames, syscalls by name, device registers by name, labels in
+  place of the addresses they name, and `[TAKEN]`/`[NOT TAKEN]` from the
+  paused PC to the next branch. Levels `full`, `addresses`, `off`, as in
+  Code Designer.
+- **Seeding, as the Bridge does:** while paused, the CPU's registers
+  apply fully from the PC on; before it, `gp` everywhere and `sp`, `fp`,
+  `s0`–`s7` in the PC's function. The simulation starts at the entry of
+  the function the lines are in (index permitting, at most 16 KiB back;
+  else 128 bytes), and resets at every function entry it meets.
+- **Protocol** (fields only added): `DisassembleRequest.hints`
+  (`HintLevel`, none by default) and `Line.hint`. Hints are computed in
+  the same job that reads the lines, on the emulation thread: 256 lines
+  take 9.9 ms with hints against 4.3 ms without, 24 lines when paused
+  2.2 ms (SOCOM II in game).
+- **MCP:** `ps2_disassemble` shows hints (`hints`: `full` by default,
+  `addresses`, `none`).
+- **Code Designer:** the direct client asks for hints at the
+  disassembler's level (`disasm.hintLevel`, kept locally without the
+  Bridge) and shows them in the comment column.
+- **Compared with `MipsAnalyzer`** on SOCOM II's main RAM (the stage 3
+  dump), every function the index finds hinted from a blank state, the
+  Bridge's way (7.4 million rows: 2.8 s here, 11.6 s in C#). Of the 2.11
+  million rows where both say something, after the differences below,
+  **98.7 % read identically**. Every sampled remaining row is one of
+  those cases (mostly values the C# analyzer took from loads it could
+  not do). The differences, and why:
+  - *C# shows values it never had.* Its analysis state is zeros where
+    it knows nothing, and several hints read that state without asking
+    whether it is known: `HI`/`LO` (`mfhi`, `mflo`, `mthi`, `div`), `SA`,
+    the FPU condition (`bc1f`/`bc1t` print `CC=False`), FPU registers
+    (`swc1` prints `$f0 = 0x00000000 (0)`), COP0 (`eret` returns to `PC =
+    0`), traps, `cache`, VU0 and most MMI operations (283,606 rows, plus
+    28,517 for FPU registers). Ps2Emulator tracks `HI`/`LO`, `SA`, the
+    condition, the accumulator and every FPR, so `mult` then `mfhi` shows
+    the real high word, and says nothing it does not know.
+  - *C# repeats a value.* After a load's value or a store it appends the
+    word memory holds there (`v1 ← [0x80018E80] = 0x00000003 =
+    0x00000003`, or after a store the destination's old contents, which
+    read like the stored value). Left out (28,692 rows).
+  - *Data words.* Function ranges include data, which decodes to
+    instructions writing `zero`; C# describes them, Ps2Emulator does not
+    (376,215 rows).
+  - *Loads C# cannot do.* Its bus reads unaligned, unmapped and
+    unbacked addresses (IOP RAM, `0x4000_0000` and up) as 0 and then
+    treats the result as known. Ps2Emulator follows its own address
+    translation and leaves a failed load unknown.
+  - *Device registers through KSEG1.* C# names only physical addresses
+    (`0x1000F000`); Ps2Emulator names `0xB000F000` too, and a load from
+    one has no value (memory has none) (650 rows).
+  - *Its decoder is stricter.* `mfc1`/`cfc1`/`mtc1`/`ctc1` with low bits
+    set, and branches with reserved `rt`, are data to both and get no
+    hint.
+- **Not yet:** IOP code (the hints are the EE's); hints for client-held
+  words use memory for loads and the lead-in, as if the words were
+  there.
 
 ## Goal
 

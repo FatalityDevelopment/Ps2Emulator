@@ -317,6 +317,9 @@ fn line_text(l: &proto::Line) -> String {
     }
     text.push_str(&format!("{:08x}: {:08x}  {}", l.address, l.word, l.text));
     let mut notes = Vec::new();
+    if !l.hint.is_empty() {
+        notes.push(l.hint.clone());
+    }
     if !l.target_label.is_empty() {
         notes.push(format!("-> {}", l.target_label));
     }
@@ -447,6 +450,10 @@ pub struct DisassembleArgs {
     pub address: Option<String>,
     /// Instructions to show (at most 512, default 32).
     pub count: Option<u32>,
+    /// What each instruction does with the values it sees: `full`
+    /// (default: values, call arguments, loads, branch outcomes when
+    /// paused), `addresses` (only hints that name a place) or `none`.
+    pub hints: Option<String>,
 }
 
 /// `ps2_set_breakpoint`.
@@ -788,7 +795,10 @@ impl Ps2Tools {
     }
 
     #[tool(description = "Disassemble EE code (R5900, with MMI/FPU/COP2 macro); default at the \
-        PC.")]
+        PC. Lines carry hints of what each instruction does with the values it sees (`a0 = \
+        0x00301234`, a load's value and the string or pointer chain there, a call's \
+        arguments; when paused, which way branches at the PC go), from simulating the code \
+        on a private copy of the CPU.")]
     async fn ps2_disassemble(&self, Parameters(args): Parameters<DisassembleArgs>) -> ToolResult {
         let address = match args.address.as_deref() {
             Some(text) => tri!(self, self.resolve(text).await),
@@ -798,7 +808,14 @@ impl Ps2Tools {
             }
         };
         let count = args.count.unwrap_or(32).min(MAX_LINES);
-        let request = proto::DisassembleRequest { address, count, words: Vec::new() };
+        let hints = match args.hints.as_deref().unwrap_or("full") {
+            "full" => proto::HintLevel::HintsFull,
+            "addresses" => proto::HintLevel::HintsAddresses,
+            "none" => proto::HintLevel::HintsNone,
+            other => return fail(format!("hints are full, addresses or none, not {other:?}")),
+        };
+        let request =
+            proto::DisassembleRequest { address, count, words: Vec::new(), hints: hints.into() };
         let lines = tri!(self, CodeClient::new(self.channel.clone()).disassemble(request).await)
             .into_inner()
             .lines;

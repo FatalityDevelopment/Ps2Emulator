@@ -1,6 +1,6 @@
 [package]
 name = "ps2-analysis"
-description = "Static analysis over PS2 memory images: code index, cross-references, functions and data tables"
+description = "Static analysis over PS2 memory images: code index, cross-references, functions, data tables and state hints"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ps2-ee = { path = "../ee" }
 
 [lints]
 workspace = true

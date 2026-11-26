@@ -20,6 +20,7 @@
 
 mod analysis;
 mod convert;
+mod hints;
 mod host;
 mod server;
 mod service;
