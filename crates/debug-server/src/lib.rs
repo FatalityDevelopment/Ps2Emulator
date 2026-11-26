@@ -22,6 +22,7 @@ mod analysis;
 mod convert;
 mod hints;
 mod host;
+mod search;
 mod server;
 mod service;
 mod session;

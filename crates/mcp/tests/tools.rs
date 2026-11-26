@@ -157,3 +157,62 @@ async fn index_and_symbol_tools() {
     assert_eq!(text, "no function holds 80010004", "a loop nobody calls is no function");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_tools_find_a_value_and_a_chain_to_it() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+    let write =
+        |address: &str, hex: &str| json!({ "space": "ee_ram", "address": address, "hex": hex });
+    call(&client, "ps2_write_memory", write("0x30000", "64 00 00 00")).await;
+    call(&client, "ps2_write_memory", write("0x30100", "64 00 00 00")).await;
+    let (text, error) = call(
+        &client,
+        "ps2_scan",
+        json!({ "value": "100", "start": "0x80030000", "end": "0x80031000" }),
+    )
+    .await;
+    assert!(!error && text.contains(": 2 candidates after 1 scan "), "{text}");
+    let id: u32 = text.split([' ', ':']).nth(1).unwrap().parse().unwrap();
+
+    call(&client, "ps2_write_memory", write("0x30000", "5a 00 00 00")).await;
+    let (text, _) =
+        call(&client, "ps2_scan", json!({ "scan": id, "compare": "decreased_by", "value": "10" }))
+            .await;
+    assert!(text.contains("1 candidates after 2 scans") && text.contains("00030000  90"), "{text}");
+    let (text, _) = call(&client, "ps2_undo_scan", json!({ "scan": id })).await;
+    assert!(text.contains("2 candidates"), "{text}");
+    call(&client, "ps2_end_scan", json!({ "scan": id })).await;
+
+    call(&client, "ps2_write_memory", write("0x100010", "00 00 18 80")).await;
+    call(&client, "ps2_write_memory", write("0x180020", "00 00 19 00")).await;
+    let (text, _) = call(
+        &client,
+        "ps2_find_pointers",
+        json!({ "target": "0x80190008", "base_start": "0x100000", "base_end": "0x110000" }),
+    )
+    .await;
+    assert!(
+        text.ends_with(
+            "
+00100010 +20 +8"
+        ),
+        "{text}"
+    );
+    let (text, _) = call(
+        &client,
+        "ps2_check_pointers",
+        json!({ "chains": ["00100010 +20 +8"], "target": "0x190008" }),
+    )
+    .await;
+    assert_eq!(text, "00100010 +20 +8 -> 00190008");
+
+    let (text, _) = call(&client, "ps2_snapshot", json!({ "name": "before" })).await;
+    assert!(text.starts_with("snapshot "), "{text}");
+    let before: u32 = text.split(' ').nth(1).unwrap().parse().unwrap();
+    call(&client, "ps2_write_memory", write("0x30000", "01 00 00 00")).await;
+    let (text, _) =
+        call(&client, "ps2_diff", json!({ "before": before, "from": "0x30000", "limit": 1 })).await;
+    assert!(text.starts_with("00030000 +4    5a 00 00 00 -> 01 00 00 00"), "{text}");
+    client.cancel().await.unwrap();
+}

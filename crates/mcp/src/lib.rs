@@ -145,6 +145,8 @@ macro_rules! tri {
     };
 }
 
+mod search;
+
 /// Something a tool call can fail with.
 enum Problem {
     Argument(String),
@@ -174,7 +176,7 @@ impl Ps2Tools {
     /// Tools calling the debug server through `channel` (`addr` names it in
     /// error messages; `None` for an in-process transport).
     fn with_transport(channel: Transport, addr: Option<String>, readonly: bool) -> Self {
-        let mut tool_router = Self::tool_router();
+        let mut tool_router = Self::tool_router() + Self::search_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);

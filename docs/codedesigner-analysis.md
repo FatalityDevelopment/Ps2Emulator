@@ -5,8 +5,8 @@ engine, `crates/debug`) and stage 2 are implemented: the protocol core
 (`crates/debug-server`, `--debug-server`), the emulator MCP server on
 stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
 Designer's direct client (branch `ps2debug-direct` there). Stage 3's
-emulator side (symbols and the code index) and stage 4 (state hints) are
-implemented. PINE (PR #61)
+emulator side (symbols and the code index), stage 4 (state hints) and
+stage 5 (search and memory tools) are implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -201,6 +201,51 @@ Stage 4 as built (state hints):
 - **Not yet:** IOP code (the hints are the EE's); hints for client-held
   words use memory for loads and the lead-in, as if the words were
   there.
+
+Stage 5 as built (search and memory tools):
+- **`crates/analysis` `scan`:** value scans as Code Designer's scanner
+  (`ValueScanEngine`, after Cheat Engine) does them: exact, not, greater,
+  less, between and unknown first scans; changed, unchanged, increased,
+  decreased, increased/decreased by next scans; integers of 1–8 bytes,
+  signed or not, floats and doubles (equal when they round to the value
+  as typed), Latin-1 strings and byte patterns with `??`. A set keeps a
+  copy of the region and a bit per slot while it is large, offsets and
+  values once at most a million candidates are left. `scan::diff`
+  compares two copies in words.
+- **`crates/analysis` `pointers`:** pointer chains from base addresses
+  to a target, searched backwards level by level from a snapshot (each
+  location once, at its shortest depth), and `resolve` to follow a chain
+  in memory now. Pointer values fold their aliases and must be
+  word-aligned (objects are; the offset after one need not be).
+- **Protocol** (only additions): `Search` (`NewScan`, `NextScan`,
+  `UndoScan`, `ScanResults`, `EndScan`, `ListScans`, `FindPointers`,
+  `CheckPointers`), `Snapshots` (`Take`, `List`, `Drop`, `Diff`,
+  `History`) and `Memory.Watch` (items' bytes as they change, sampled
+  every 16 ms or more). Sessions (at most 8), snapshots (at most 8) and
+  the copies they compare with stay in the emulator: a job copies memory,
+  the comparing runs on the blocking pool, and clients page through
+  results.
+- **MCP:** `ps2_scan` (first and next scans), `ps2_scan_results`,
+  `ps2_undo_scan`, `ps2_end_scan`, `ps2_find_pointers`,
+  `ps2_check_pointers`, `ps2_snapshot`, `ps2_diff`.
+- **Code Designer:** with Ps2Emulator connected directly, the Cheat
+  Scanner's sessions run in the emulator (first and next scans, undo,
+  paging); two commands find pointer chains to an address and check them
+  again later.
+- **On SOCOM II** (intro running, through Code Designer's client): an
+  unknown scan of main RAM from 0x100000 (8.1 million candidates, 10 ms),
+  then five rounds of frame-advancing and scanning *increased*, then
+  *unchanged* while paused, left the game's two frame counters
+  (`0x0044f1bc`, `0x0044f23c`); the first narrowing took 200 ms, the
+  rest 1–2 ms. A pointer scan to one found 1000+ chains in 51 ms (into
+  the static block that holds it), and after three more seconds of play
+  999 of them still led to it. Nothing but results crossed to the client.
+- **Not yet:**
+  - the plan's health value: taking damage needs pad input (stage 7);
+  - Code Designer's memory diff and watch list views on `Snapshots` and
+    `Watch` (its snapshot manager still writes files);
+  - a smarter default for pointer bases (the main ELF's data), which
+    needs the ELF's segments.
 
 ## Goal
 
