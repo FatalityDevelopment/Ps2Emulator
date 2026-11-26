@@ -153,6 +153,7 @@ macro_rules! tri {
 }
 
 mod devices;
+mod media;
 mod search;
 mod trace;
 
@@ -188,7 +189,8 @@ impl Ps2Tools {
         let mut tool_router = Self::tool_router()
             + Self::search_router()
             + Self::trace_router()
-            + Self::devices_router();
+            + Self::devices_router()
+            + Self::media_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);

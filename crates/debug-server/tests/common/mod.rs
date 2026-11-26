@@ -60,6 +60,10 @@ impl Emulator {
                 let field = system.timing().field_cycles;
                 while !stop.load(Ordering::Relaxed) {
                     session.run_field(&mut system, field, &stop).unwrap();
+                    // Console text goes to clients, as the frontend sends it.
+                    let ee = system.bus.take_console_output();
+                    let iop = system.bus.iop_console.take();
+                    session.console(&ee, &iop);
                 }
             })
         };

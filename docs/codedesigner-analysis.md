@@ -358,6 +358,30 @@ Stage 7's network part:
 - **Not yet:** the `State` service (with the save-state project) and
   Code Designer's save-state panel; audio once the SPU2 makes sound.
 
+Stage 8, the emulator's side (the emulator MCP covers what Code
+Designer's emulator tools did, except save states):
+- **Protocol** (only additions): `Media.Screenshot`, the frame displayed
+  now (also while paused), and a `backlog` flag on `Media.Console` that
+  first sends the last 64 KiB of console text, so a client that connects
+  late still sees what the BIOS and the game printed.
+- **MCP:** `ps2_screenshot` (a PNG, optionally halved), `ps2_console`
+  (the backlog, optionally listening longer) and `ps2_frame_advance`.
+- **On SOCOM II:** a screenshot while paused showed the memory card
+  prompt; the console backlog held the IOP modules' 10 KB of boot output.
+- **Code Designer's emulator tools and their replacements:**
+  `memory_*`, `scan_*`, `get_xrefs`, `find_code_references` → the memory,
+  search, index and xref tools; `debug_*`, `get_registers`, `set_register`
+  → execution, breakpoint and register tools; `pcsx2_get_symbol*`,
+  `pcsx2_list_functions` → `ps2_symbols`, `ps2_functions`;
+  `pcsx2_get_call_stack`, threads and modules → `ps2_stack`,
+  `ps2_threads`, `ps2_modules`; `pcsx2_*_watch` → watchpoints and
+  `ps2_read_values`; `pcsx2_save_screenshot`, `get_gs_frame` →
+  `ps2_screenshot`; `pcsx2_frame_advance`, `pcsx2_step_*` →
+  `ps2_frame_advance`, `ps2_step`; `pad_*` → `ps2_press`, `ps2_hold`;
+  `net_*` → `ps2_network`, `ps2_capture`; `apply_cheats`,
+  `*_cheat_engine` → patches. Left: save states (the save-state project),
+  reset, speed and audio controls.
+
 ## Goal
 
 Ps2Emulator becomes the emulator behind Code Designer. It replaces the
