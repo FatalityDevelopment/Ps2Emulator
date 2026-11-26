@@ -7,7 +7,7 @@ stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
 Designer's direct client (branch `ps2debug-direct` there). Stage 3's
 emulator side (symbols and the code index), stage 4 (state hints),
 stage 5 (search and memory tools), stage 6 (dynamic analysis and OS
-views) and stage 7's patches and pads are implemented. PINE (PR #61)
+views) and stage 7's patches, pads and network are implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -329,9 +329,34 @@ Stage 7 as built so far (patches and pads):
   `0x0170dd24`, the HUD's count; a pointer scan to it found 200+ chains in
   170 ms; and the patch `2170dd24 0000001E` held it at 30 while firing,
   the HUD showing 30/30.
-- **Not yet:** the rest of stage 7: the DEV9 network adapter (to reuse
-  from PR #61's branch), audio, and the `State` service (with the
-  save-state project); Code Designer's network and save-state panels.
+
+Stage 7's network part:
+- **`crates/dev9`, `crates/net`** (from PR #61's branch, without PINE):
+  the expansion-bay network adapter (SPEED, SMAP, EEPROM, a capture queue
+  and a dissector) and a user-mode NAT behind it (ARP, DHCP, DNS, UDP and
+  TCP through host sockets), attached with `--network`.
+- **Protocol** (only additions): `Network` (`Status`, `SetCapture`,
+  `SetFilter`, `TakeCaptured`, `Inject`). Captured frames carry their
+  bytes and the dissector's line per layer; injected frames go out of the
+  PS2 to the NAT or into the PS2 as if received.
+- **MCP:** `ps2_network` (adapter, addresses, counters) and
+  `ps2_capture` (capture for some seconds, a line per frame).
+- **Code Designer:** with Ps2Emulator connected directly, its network
+  panel's status, counters, capture (start, stop, filters, draining into
+  the packet table) and plain injection go through `Network`; the table's
+  rows are built from the dissector's lines. Payload rewrites and TCP
+  continuation before injecting, the SCERT/Medius dissector and the
+  message catalog stay with the Bridge.
+- **On SOCOM II, with `--network`, through Code Designer's client:** an
+  ARP request and a DNS query (`example.com`) sent out of the PS2 were
+  answered by the NAT's gateway (`192.0.2.1`), the query resolved by the
+  host; all four frames came back as packet table rows (`TX UDP
+  192.0.2.100:49152 -> 192.0.2.1:53`, ...), and an ARP-only filter kept
+  only the ARP frames.
+- **Audio is deferred:** the SPU2 does not synthesise sound yet, so there
+  is nothing to stream or mute.
+- **Not yet:** the `State` service (with the save-state project) and
+  Code Designer's save-state panel; audio once the SPU2 makes sound.
 
 ## Goal
 

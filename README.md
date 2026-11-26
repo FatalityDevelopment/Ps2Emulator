@@ -43,6 +43,7 @@ ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
          [--press cross@21g,start@25g]           # scripted port 1 taps (headless runs)
          [--window]                              # live display at console speed, keyboard/virtual controller
          [--interactive]                         # commands on stdin (run, tap, shot, hot, ...; see repl.rs)
+         [--network]                             # network adapter (DEV9) on a user-mode NAT
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 ps2 bench-gs [--steps FRAMES]                    # GS rasterizer throughput (ns/pixel)
@@ -59,6 +60,16 @@ are saved on exit. Counts accept `_` separators and `k`/`m`/`g` suffixes;
 `--steps` and `run` count EE cycles (one per instruction, plus the idle
 time that is skipped).
 
+### Network
+
+`--network` connects the expansion-bay network adapter (DEV9) to a
+user-mode NAT, like PCSX2's "Sockets" mode, so no privileges or TAP device
+are needed. The PS2 gets `192.0.2.100` by DHCP; the gateway `192.0.2.1`
+answers DNS (with the host's resolver), ARP and pings, and forwards UDP and
+TCP through host sockets. The gateway address itself reaches the host's
+loopback interface, for servers running on the host. Pings beyond the
+gateway are not forwarded (they would need raw sockets).
+
 ## Layout
 
 ```
@@ -72,6 +83,8 @@ crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/ipu       ps2-ipu — image processing unit (MPEG decoder)
 crates/jit       ps2-jit — native code backend (x86-64); the only crate with unsafe code
+crates/dev9      ps2-dev9 — DEV9 network adapter (SPEED, SMAP, EEPROM, packet capture)
+crates/net       ps2-net — network backends (user-mode NAT over host sockets)
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
                  sample-profile.py — sampling profiler for Windows

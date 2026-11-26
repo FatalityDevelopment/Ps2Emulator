@@ -1159,6 +1159,7 @@ dependencies = [
  "ps2-gpu",
  "ps2-gs",
  "ps2-mcp",
+ "ps2-net",
  "ps2-sio2",
  "ps2-system",
  "ps2-vu",
@@ -1193,6 +1194,7 @@ dependencies = [
  "protox",
  "ps2-analysis",
  "ps2-debug",
+ "ps2-dev9",
  "ps2-ee",
  "ps2-sio2",
  "ps2-system",
@@ -1203,6 +1205,10 @@ dependencies = [
  "tonic-prost-build",
  "tower",
 ]
+
+[[package]]
+name = "ps2-dev9"
+version = "0.1.0"
 
 [[package]]
 name = "ps2-ee"
@@ -1254,6 +1260,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps2-net"
+version = "0.1.0"
+dependencies = [
+ "ps2-dev9",
+]
+
+[[package]]
 name = "ps2-sio2"
 version = "0.1.0"
 
@@ -1266,6 +1279,7 @@ name = "ps2-system"
 version = "0.1.0"
 dependencies = [
  "ps2-cdvd",
+ "ps2-dev9",
  "ps2-ee",
  "ps2-gs",
  "ps2-iop",

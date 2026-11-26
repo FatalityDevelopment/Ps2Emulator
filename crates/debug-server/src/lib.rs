@@ -23,6 +23,7 @@ mod convert;
 mod devices;
 mod hints;
 mod host;
+mod network;
 mod search;
 mod server;
 mod service;
