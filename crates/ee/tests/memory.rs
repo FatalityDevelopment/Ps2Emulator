@@ -90,3 +90,26 @@ fn scratchpad_is_internal_to_the_core() {
     assert_eq!(ee.scratchpad()[0x10], 0x5a);
     assert_eq!(bus.read32(0x10), 0, "bus untouched");
 }
+
+#[test]
+fn debugger_accessors_translate_and_allow_misalignment() {
+    let mut ee = ps2_ee::Ee::new();
+    let mut bus = TestBus::new();
+    ee.debug_write32(&mut bus, 0x8000_0100, 0x1122_3344);
+    assert_eq!(ee.debug_read32(&mut bus, 0x0000_0100), 0x1122_3344, "KUSEG and KSEG0 alias");
+    assert_eq!(ee.debug_read16(&mut bus, 0xa000_0101), 0x2233, "misaligned, byte by byte");
+    ee.debug_write64(&mut bus, 0x0000_0203, 0x0102_0304_0506_0708);
+    assert_eq!(ee.debug_read64(&mut bus, 0x0000_0203), 0x0102_0304_0506_0708);
+    ee.debug_write8(&mut bus, 0x7000_0010, 0xab);
+    assert_eq!(ee.debug_read8(&mut bus, 0x7000_4010), 0xab, "scratchpad, mirrored");
+    assert_eq!(ee.cop0().cause() & 0x7c, 0, "no exception raised");
+}
+
+#[test]
+fn physical_addresses_fold_aliases_except_the_scratchpad() {
+    let ee = ps2_ee::Ee::new();
+    assert_eq!(ee.physical_address(0x8001_0000), Some(0x0001_0000));
+    assert_eq!(ee.physical_address(0xa001_0000), Some(0x0001_0000));
+    assert_eq!(ee.physical_address(0x2001_0000), Some(0x0001_0000), "uncached mirror");
+    assert_eq!(ee.physical_address(0x7000_0010), None, "inside the core");
+}
