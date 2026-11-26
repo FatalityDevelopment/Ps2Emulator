@@ -111,6 +111,7 @@ async fn readonly_leaves_out_writes() {
         client.list_all_tools().await.unwrap().into_iter().map(|t| t.name.into_owned()).collect();
     assert!(names.iter().any(|n| n == "ps2_read_memory"));
     assert!(!names.iter().any(|n| n == "ps2_write_memory" || n == "ps2_set_register"));
+    assert!(!names.iter().any(|n| n == "ps2_set_patch" || n == "ps2_press"));
     client.cancel().await.unwrap();
 }
 
@@ -244,5 +245,35 @@ branch 80010004 -> 80010000"
     assert_eq!(text, "no threads (is the kernel up?)");
     let (text, _) = call(&client, "ps2_stack", json!({})).await;
     assert!(text.starts_with("#0  8001000"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_and_pad_tools() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+    let (text, error) = call(
+        &client,
+        "ps2_set_patch",
+        json!({ "name": "health", "codes": "20030000 000003E7
+90000000 00000000" }),
+    )
+    .await;
+    assert!(!error && text.starts_with("patch \"health\": on, 1 rows"), "{text}");
+    assert!(text.contains("ignored: line 2"), "{text}");
+    let (text, _) = call(&client, "ps2_patches", json!({})).await;
+    assert!(text.starts_with("patch \"health\""), "{text}");
+    call(&client, "ps2_remove_patch", json!({ "name": "health" })).await;
+    let (text, _) = call(&client, "ps2_patches", json!({})).await;
+    assert_eq!(text, "no patches");
+
+    let (text, _) = call(&client, "ps2_hold", json!({ "buttons": ["cross", "R1"] })).await;
+    assert_eq!(text, "port 0: r1 + cross");
+    let (text, _) = call(&client, "ps2_press", json!({ "buttons": ["start"], "fields": 3 })).await;
+    assert_eq!(text, "port 0: start for 3 more fields");
+    let (text, _) = call(&client, "ps2_release", json!({})).await;
+    assert_eq!(text, "port 0: nothing held");
+    let (text, error) = call(&client, "ps2_press", json!({ "buttons": ["turbo"] })).await;
+    assert!(error && text.contains("no button"), "{text}");
     client.cancel().await.unwrap();
 }

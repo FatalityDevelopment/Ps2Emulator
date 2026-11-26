@@ -1194,6 +1194,7 @@ dependencies = [
  "ps2-analysis",
  "ps2-debug",
  "ps2-ee",
+ "ps2-sio2",
  "ps2-system",
  "tokio",
  "tokio-stream",

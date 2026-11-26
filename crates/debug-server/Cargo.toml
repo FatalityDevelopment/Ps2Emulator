@@ -11,6 +11,7 @@ repository.workspace = true
 ps2-analysis = { path = "../analysis" }
 ps2-debug = { path = "../debug" }
 ps2-ee = { path = "../ee" }
+ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }
 prost = "0.14"
 tonic = "0.14"
