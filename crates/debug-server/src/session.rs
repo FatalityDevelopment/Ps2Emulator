@@ -60,6 +60,7 @@ impl Session {
         stop: &AtomicBool,
     ) -> Result<(), EeError> {
         let short = (cycles / SLICES_PER_FIELD).max(1);
+        self.server.field_start(system);
         let end = system.ee.cycles().saturating_add(cycles);
         loop {
             self.server.serve(system, &mut self.debugger);

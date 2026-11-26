@@ -56,7 +56,14 @@ const MAX_LINES: u32 = 512;
 /// How long tools that run the emulator wait for it to stop by default.
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Tools left out with `readonly`.
-const WRITE_TOOLS: [&str; 2] = ["ps2_write_memory", "ps2_set_register"];
+const WRITE_TOOLS: [&str; 6] = [
+    "ps2_write_memory",
+    "ps2_set_register",
+    "ps2_set_patch",
+    "ps2_enable_patch",
+    "ps2_press",
+    "ps2_hold",
+];
 
 type ToolResult = Result<CallToolResult, ErrorData>;
 
@@ -145,6 +152,7 @@ macro_rules! tri {
     };
 }
 
+mod devices;
 mod search;
 mod trace;
 
@@ -177,7 +185,10 @@ impl Ps2Tools {
     /// Tools calling the debug server through `channel` (`addr` names it in
     /// error messages; `None` for an in-process transport).
     fn with_transport(channel: Transport, addr: Option<String>, readonly: bool) -> Self {
-        let mut tool_router = Self::tool_router() + Self::search_router() + Self::trace_router();
+        let mut tool_router = Self::tool_router()
+            + Self::search_router()
+            + Self::trace_router()
+            + Self::devices_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);

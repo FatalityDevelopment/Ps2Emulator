@@ -184,6 +184,12 @@ impl Server {
         let _ = self.shared.console.send(text);
     }
 
+    /// Applies what clients set up for every field (held pad input,
+    /// patches); called at the start of each field.
+    pub fn field_start(&self, system: &mut System) {
+        self.shared.devices.field_start(system);
+    }
+
     /// Counts a finished field and, while `Frames` streams are open,
     /// captures the displayed frame for them.
     pub fn field_done(&self, system: &mut System) {
