@@ -4,6 +4,7 @@
 //! the vast majority of accesses hit it.
 
 use ps2_cdvd::{CDVD_BASE, CDVD_END, Cdvd, DateTime, NvmLayout};
+use ps2_dev9::Dev9;
 use ps2_ee::Bus;
 use ps2_gs::{GS_BASE, GS_END, GifPath, Gs};
 use ps2_ipu::{IN_FIFO, IPU_BASE, Ipu, OUT_FIFO};
@@ -150,6 +151,9 @@ pub struct SystemBus {
     pub(crate) iop_unhandled: UnhandledLog,
     /// Text printed by IOP modules (`Kprintf`, stdout writes).
     pub iop_console: crate::iop_console::IopConsole,
+    /// DEV9: the expansion-bay network adapter (absent until a network
+    /// backend is attached).
+    pub dev9: Dev9,
 }
 
 impl SystemBus {
@@ -204,6 +208,7 @@ impl SystemBus {
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
             iop_console: crate::iop_console::IopConsole::default(),
+            dev9: Dev9::new(),
         }
     }
 

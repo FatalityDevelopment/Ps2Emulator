@@ -2,7 +2,8 @@
 //! controller.
 
 use ps2_debug_server::proto::{
-    self, Empty, PadButton, pads_client::PadsClient, patches_client::PatchesClient,
+    self, CaptureFilter, Empty, NetDirection, NetProtocol, PadButton, capture_filter::By,
+    network_client::NetworkClient, pads_client::PadsClient, patches_client::PatchesClient,
 };
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use schemars::JsonSchema;
@@ -49,6 +50,23 @@ pub(crate) struct PadArgs {
     pub(crate) fields: Option<u32>,
     /// Controller port, 0 (default) or 1.
     pub(crate) port: Option<u32>,
+}
+
+/// `ps2_capture`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct CaptureArgs {
+    /// Seconds to capture while the game runs (default 2, at most 30).
+    pub(crate) seconds: Option<f64>,
+    /// Only tcp, udp, icmp, arp, dns or dhcp.
+    pub(crate) protocol: Option<String>,
+    /// Only TCP or UDP to or from this port.
+    pub(crate) port: Option<u32>,
+    /// Only IPv4 to or from this address.
+    pub(crate) ip: Option<String>,
+    /// tx (sent by the PS2), rx (received) or both (default).
+    pub(crate) direction: Option<String>,
+    /// Frames to show (default 50).
+    pub(crate) limit: Option<u32>,
 }
 
 /// `ps2_release`.
@@ -128,8 +146,88 @@ fn sticks(s: Option<[u32; 4]>) -> Option<proto::Sticks> {
     s.map(|[left_x, left_y, right_x, right_y]| proto::Sticks { left_x, left_y, right_x, right_y })
 }
 
+fn capture_filter(args: &CaptureArgs) -> Result<CaptureFilter, String> {
+    let by = match (args.protocol.as_deref(), args.port, &args.ip) {
+        (None, None, None) => None,
+        (Some(p), None, None) => Some(By::Protocol(
+            match p {
+                "tcp" => NetProtocol::NetTcp,
+                "udp" => NetProtocol::NetUdp,
+                "icmp" => NetProtocol::NetIcmp,
+                "arp" => NetProtocol::NetArp,
+                "dns" => NetProtocol::NetDns,
+                "dhcp" => NetProtocol::NetDhcp,
+                other => return Err(format!("no protocol {other:?}")),
+            }
+            .into(),
+        )),
+        (None, Some(port), None) => Some(By::Port(port)),
+        (None, None, Some(ip)) => Some(By::Ip(ip.clone())),
+        _ => return Err("filter by one of protocol, port or ip".into()),
+    };
+    Ok(CaptureFilter { by })
+}
+
 #[tool_router(router = devices_router, vis = "pub(crate)")]
 impl Ps2Tools {
+    #[tool(description = "The network adapter (DEV9, attached with --network): MAC, the PS2's \
+        address, traffic counters.")]
+    async fn ps2_network(&self) -> ToolResult {
+        let s = tri!(self, NetworkClient::new(self.channel.clone()).status(Empty {}).await)
+            .into_inner();
+        if !s.attached {
+            return ok("no network adapter (start the emulator with --network)");
+        }
+        ok(format!(
+            "adapter {} at {}: sent {} frames ({} bytes), received {} frames ({} bytes){}",
+            s.mac,
+            s.ip,
+            s.tx_packets,
+            s.tx_bytes,
+            s.rx_packets,
+            s.rx_bytes,
+            if s.capturing { ", capturing" } else { "" }
+        ))
+    }
+
+    #[tool(description = "Capture the network traffic for a few seconds of play and list it, a \
+        line per frame (direction, then each layer: Ethernet, ARP/IPv4, TCP/UDP, DNS/DHCP).")]
+    async fn ps2_capture(&self, Parameters(args): Parameters<CaptureArgs>) -> ToolResult {
+        let filter = tri!(self, capture_filter(&args));
+        let direction = match args.direction.as_deref().unwrap_or("both") {
+            "both" => NetDirection::NetBoth,
+            "tx" => NetDirection::NetTx,
+            "rx" => NetDirection::NetRx,
+            other => return fail(format!("direction is tx, rx or both, not {other:?}")),
+        };
+        let mut network = NetworkClient::new(self.channel.clone());
+        if !tri!(self, network.status(Empty {}).await).into_inner().attached {
+            return fail("no network adapter (start the emulator with --network)");
+        }
+        tri!(self, network.set_filter(filter).await);
+        let start =
+            proto::SetCaptureRequest { enable: true, direction: direction.into(), max_queue: 0 };
+        tri!(self, network.set_capture(start).await);
+        let seconds = args.seconds.unwrap_or(2.0).clamp(0.1, 30.0);
+        tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
+        let take = proto::TakeCapturedRequest { max: args.limit.unwrap_or(50) };
+        let frames = tri!(self, network.take_captured(take).await).into_inner().frames;
+        let stop = proto::SetCaptureRequest { enable: false, ..Default::default() };
+        tri!(self, network.set_capture(stop).await);
+        if frames.is_empty() {
+            return ok(format!("no frames in {seconds} s"));
+        }
+        let lines: Vec<String> = frames
+            .iter()
+            .map(|f| {
+                let way = if f.direction == NetDirection::NetTx as i32 { "->" } else { "<-" };
+                let layers: Vec<&str> = f.summary.lines().skip(1).collect();
+                format!("{way} {} bytes  {}", f.data.len(), layers.join("  "))
+            })
+            .collect();
+        ok(lines.join("\n"))
+    }
+
     #[tool(description = "Apply cheat codes natively: raw (decrypted) PS2 codes the emulator \
         applies at the start of every field, as an injected cheat engine would, with nothing \
         hooked in the game. Shows lines it could not translate.")]

@@ -275,5 +275,10 @@ async fn patch_and_pad_tools() {
     assert_eq!(text, "port 0: nothing held");
     let (text, error) = call(&client, "ps2_press", json!({ "buttons": ["turbo"] })).await;
     assert!(error && text.contains("no button"), "{text}");
+    let (text, _) = call(&client, "ps2_network", json!({})).await;
+    assert_eq!(text, "no network adapter (start the emulator with --network)");
+    let (text, error) =
+        call(&client, "ps2_capture", json!({ "port": 53, "protocol": "udp" })).await;
+    assert!(error && text.contains("one of protocol, port or ip"), "{text}");
     client.cancel().await.unwrap();
 }

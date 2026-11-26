@@ -50,7 +50,10 @@ options:
                      debuggers; a bare port listens on 127.0.0.1. Runs until stopped
                      (or N steps). Off by default: without it nothing is served
   --mcp              with --debug-server: also serve the MCP tools over streamable HTTP
-                     at http://<address:port>/mcp, for MCP hosts that connect to a URL";
+                     at http://<address:port>/mcp, for MCP hosts that connect to a URL
+  --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
+                     gives the PS2 192.0.2.100, DNS and the internet are reached through
+                     host sockets, and the gateway 192.0.2.1 is the host's loopback";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -112,6 +115,8 @@ pub(crate) struct Args {
     pub(crate) debug_server: Option<SocketAddr>,
     /// `--mcp`: serve the MCP tools over HTTP too; `Some(readonly)`.
     pub(crate) mcp_http: Option<bool>,
+    /// `--network`: attach the network adapter.
+    pub(crate) network: bool,
 }
 
 impl Args {
@@ -143,6 +148,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut debug_server = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
+    let mut network = false;
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -166,6 +172,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interactive" => interactive = true,
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
+            "--network" => network = true,
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
@@ -240,6 +247,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     {
         return Err("--debug-server works with `bios` and `elf`, alone or with --window".into());
     }
+    if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--network works with `bios` and `elf`".into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
@@ -263,6 +273,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         renderer,
         debug_server,
         mcp_http: mcp.then_some(readonly),
+        network,
     })
 }
 
@@ -322,6 +333,7 @@ mod tests {
                 renderer: RendererChoice::Default,
                 debug_server: None,
                 mcp_http: None,
+                network: false,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -354,6 +366,13 @@ mod tests {
         assert!(parse_str("bios b.bin --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
+    }
+
+    #[test]
+    fn parses_the_network_option() {
+        assert!(!parse_str("bios b.bin").unwrap().network);
+        assert!(parse_str("bios b.bin --network").unwrap().network);
+        assert!(parse_str("bench --network").is_err());
     }
 
     #[test]
