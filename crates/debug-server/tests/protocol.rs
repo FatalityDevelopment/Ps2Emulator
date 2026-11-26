@@ -174,7 +174,7 @@ fn breakpoints_watchpoints_and_disassembly() {
         );
 
         let lines = code
-            .disassemble(proto::DisassembleRequest { address: MAIN, count: 3 })
+            .disassemble(proto::DisassembleRequest { address: MAIN, count: 3, words: vec![] })
             .await
             .unwrap()
             .into_inner()
@@ -182,9 +182,26 @@ fn breakpoints_watchpoints_and_disassembly() {
         assert_eq!(lines.len(), 3);
         assert_eq!((lines[0].address, lines[0].word), (MAIN, common::PROGRAM[0]));
         assert!(lines[0].text.starts_with("addiu"), "{}", lines[0].text);
-        let device =
-            code.disassemble(proto::DisassembleRequest { address: 0xb000_0000, count: 4 }).await;
+        let device = code
+            .disassemble(proto::DisassembleRequest {
+                address: 0xb000_0000,
+                count: 4,
+                words: vec![],
+            })
+            .await;
         assert!(device.unwrap().into_inner().lines.is_empty(), "stops at unmapped memory");
+        // Given words are disassembled where they would be, not read: a
+        // branch's target follows the address, unmapped memory or not.
+        let given = proto::DisassembleRequest {
+            address: 0xb000_0000,
+            count: 0,
+            words: vec![common::PROGRAM[0], common::PROGRAM[1]],
+        };
+        let lines = code.disassemble(given).await.unwrap().into_inner().lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!((lines[1].address, lines[1].word), (0xb000_0004, common::PROGRAM[1]));
+        assert!(lines[0].text.starts_with("addiu"), "{}", lines[0].text);
+        assert!(lines[1].text.contains("b0000000"), "{}", lines[1].text);
 
         execution.resume(Empty {}).await.unwrap();
         assert!(!session.status(proto::StatusRequest {}).await.unwrap().into_inner().armed);

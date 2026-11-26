@@ -13,7 +13,7 @@ use tokio_stream::{
     Stream, StreamExt,
     wrappers::{BroadcastStream, ReceiverStream},
 };
-use tonic::{Request, Response, Status, transport::server::Router};
+use tonic::{Request, Response, Status, service::Routes};
 
 use crate::{
     MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
@@ -54,8 +54,8 @@ macro_rules! limited {
 }
 
 impl Service {
-    pub(crate) fn router(self) -> Router {
-        tonic::transport::Server::builder()
+    pub(crate) fn routes(self) -> Routes {
+        Routes::builder()
             .add_service(limited!(SessionServer, self.clone()))
             .add_service(limited!(ExecutionServer, self.clone()))
             .add_service(limited!(BreakpointsServer, self.clone()))
@@ -63,6 +63,8 @@ impl Service {
             .add_service(limited!(RegistersServer, self.clone()))
             .add_service(limited!(CodeServer, self.clone()))
             .add_service(limited!(MediaServer, self))
+            .clone()
+            .routes()
     }
 }
 
@@ -398,6 +400,21 @@ impl Code for Service {
         request: Request<proto::DisassembleRequest>,
     ) -> Reply<proto::DisassembleReply> {
         let request = request.into_inner();
+        if !request.words.is_empty() {
+            // Given words need no machine state: no job for the emulator.
+            let lines = request
+                .words
+                .iter()
+                .take(MAX_LINES as usize)
+                .zip((0..).map(|k: u32| request.address.wrapping_add(4 * k)))
+                .map(|(&word, address)| proto::Line {
+                    address,
+                    word,
+                    text: ps2_ee::disassemble(Instruction(word), address),
+                })
+                .collect();
+            return Ok(Response::new(proto::DisassembleReply { lines }));
+        }
         let count = request.count.min(MAX_LINES);
         let lines = self
             .host

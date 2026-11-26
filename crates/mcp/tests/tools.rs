@@ -1,67 +1,16 @@
 //! The MCP tools, called by an MCP client over an in-memory pipe, driving
 //! a running emulator through its debug server.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
-};
+mod common;
 
-use ps2_debug_server::Session;
+use common::Emulator;
 use ps2_mcp::Ps2Tools;
-use ps2_system::{BIOS_SIZE, Bios, System};
 use rmcp::{
     ServiceExt,
     model::CallToolRequestParams,
     service::{RoleClient, RunningService},
 };
 use serde_json::{Value, json};
-
-const MAIN: u32 = 0x8001_0000;
-/// `addiu t0, t0, 1`, then `b .-4` with a NOP in its delay slot.
-const PROGRAM: [u32; 3] = [0x2508_0001, 0x1000_fffe, 0];
-
-struct Emulator {
-    addr: String,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Emulator {
-    fn start() -> Self {
-        let mut system = System::new(Bios::new(vec![0; BIOS_SIZE]).unwrap());
-        for (k, word) in PROGRAM.iter().enumerate() {
-            let at = (MAIN & 0x1fff_ffff) as usize + 4 * k;
-            system.bus.ram.as_mut_slice()[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        system.ee.cop0_mut().write(12, 0x7000_0000);
-        system.ee.set_pc(MAIN);
-        let mut session = Session::start("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = session.server.local_addr().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let field = system.timing().field_cycles;
-                while !stop.load(Ordering::Relaxed) {
-                    session.run_field(&mut system, field, &stop).unwrap();
-                }
-            })
-        };
-        Self { addr, stop, thread: Some(thread) }
-    }
-}
-
-impl Drop for Emulator {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
-    }
-}
 
 async fn client(addr: &str, readonly: bool) -> RunningService<RoleClient, ()> {
     let (server_io, client_io) = tokio::io::duplex(1 << 20);

@@ -8,10 +8,10 @@ pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
-            [--debug-server <port | address:port>]
+            [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
-            [--debug-server <port | address:port>]
+            [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 mcp   [--attach <address:port>] [--readonly]
   ps2 bench [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
@@ -44,11 +44,13 @@ options:
   --interpreter      interpret every EE instruction (no native code)
   --gs-inline        run the GS renderer on the emulation's thread instead of its own
   --attach <address:port>  for `mcp`: the debug server to drive (default 127.0.0.1:28100)
-  --readonly         for `mcp`: leave out the tools that write memory or registers
+  --readonly         for `mcp` and --mcp: leave out the tools that write memory or registers
   --debug-server <port | address:port>
                      serve the ps2debug protocol (proto/ps2debug.proto) to remote
                      debuggers; a bare port listens on 127.0.0.1. Runs until stopped
-                     (or N steps). Off by default: without it nothing is served";
+                     (or N steps). Off by default: without it nothing is served
+  --mcp              with --debug-server: also serve the MCP tools over streamable HTTP
+                     at http://<address:port>/mcp, for MCP hosts that connect to a URL";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -108,6 +110,8 @@ pub(crate) struct Args {
     pub(crate) renderer: RendererChoice,
     /// `--debug-server`: where to serve the debug protocol.
     pub(crate) debug_server: Option<SocketAddr>,
+    /// `--mcp`: serve the MCP tools over HTTP too; `Some(readonly)`.
+    pub(crate) mcp_http: Option<bool>,
 }
 
 impl Args {
@@ -138,7 +142,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut debug_server = None;
-    let (mut attach, mut readonly) = (None, false);
+    let (mut attach, mut readonly, mut mcp) = (None, false, false);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -171,6 +175,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             }
             "--attach" => attach = Some(value("--attach")?),
             "--readonly" => readonly = true,
+            "--mcp" => mcp = true,
             "--debug-server" => debug_server = Some(server_address(&value("--debug-server")?)?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
@@ -189,13 +194,20 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         }
         "bench-vu" => (Command::BenchVu, 2000),
         "mcp" => {
-            let attach = attach.take().unwrap_or_else(|| ps2_mcp::DEFAULT_ADDR.into());
+            let attach = attach.take().unwrap_or_else(|| crate::debugging::DEFAULT_ATTACH.into());
             (Command::Mcp { attach, readonly }, 0)
         }
         other => return Err(format!("unknown command `{other}`")),
     };
-    if (attach.is_some() || readonly) && !matches!(command, Command::Mcp { .. }) {
-        return Err("--attach and --readonly work with `mcp`".into());
+    let is_mcp = matches!(command, Command::Mcp { .. });
+    if attach.is_some() && !is_mcp {
+        return Err("--attach works with `mcp`".into());
+    }
+    if mcp && debug_server.is_none() {
+        return Err("--mcp works with --debug-server".into());
+    }
+    if readonly && !is_mcp && !mcp {
+        return Err("--readonly works with `mcp` and --mcp".into());
     }
     if window
         && (trace > 0
@@ -250,6 +262,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         gs_inline,
         renderer,
         debug_server,
+        mcp_http: mcp.then_some(readonly),
     })
 }
 
@@ -308,6 +321,7 @@ mod tests {
                 gs_inline: false,
                 renderer: RendererChoice::Default,
                 debug_server: None,
+                mcp_http: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -375,12 +389,23 @@ mod tests {
         assert!(parse_str("bios b.bin --debug-server 1 --interactive").is_err());
         assert!(parse_str("bios b.bin --debug-server 1 --trace 5").is_err());
         assert!(parse_str("bench --debug-server 1").is_err());
+        assert_eq!(args.mcp_http, None);
+    }
+
+    #[test]
+    fn debug_servers_serve_mcp_over_http_when_asked() {
+        assert_eq!(parse_str("bios b.bin --debug-server 1 --mcp").unwrap().mcp_http, Some(false));
+        let args = parse_str("bios b.bin --debug-server 1 --mcp --readonly").unwrap();
+        assert_eq!(args.mcp_http, Some(true));
+        assert!(parse_str("bios b.bin --mcp").is_err());
+        assert!(parse_str("bios b.bin --debug-server 1 --readonly").is_err());
+        assert!(parse_str("bios b.bin --debug-server 1 --attach 1.2.3.4:5").is_err());
     }
 
     #[test]
     fn mcp_attaches_to_a_debug_server() {
         let args = parse_str("mcp").unwrap();
-        let attach = ps2_mcp::DEFAULT_ADDR.to_string();
+        let attach = crate::debugging::DEFAULT_ATTACH.to_string();
         assert_eq!(args.command, Command::Mcp { attach, readonly: false });
         let args = parse_str("mcp --attach 10.0.0.2:9000 --readonly").unwrap();
         assert_eq!(args.command, Command::Mcp { attach: "10.0.0.2:9000".into(), readonly: true });

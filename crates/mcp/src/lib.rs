@@ -1,10 +1,15 @@
 //! The emulator's MCP server: debugger tools for AI assistants.
 //!
-//! It is a client of the debug server (`ps2 ... --debug-server`), so it
-//! adds nothing to the emulator process: `ps2 mcp --attach <addr>` runs it
-//! over stdio for MCP hosts that launch a command. Tools take addresses as
-//! text (`0x8001_0000` or decimal) and answer in text an assistant can
-//! read: hex dumps, register files, disassembly.
+//! The tools are a client of the debug server (`ps2 ... --debug-server`),
+//! served two ways with the same tool table:
+//! - over stdio ([`serve_stdio`]): `ps2 mcp --attach <addr>` for MCP hosts
+//!   that launch a command. It adds nothing to the emulator process;
+//! - over streamable HTTP ([`http_routes`]): `/mcp` on the debug server's
+//!   own port, for hosts that connect to a URL. These tools call the
+//!   debug server's services in-process.
+//!
+//! Tools take addresses as text (`0x8001_0000` or decimal) and answer in
+//! text an assistant can read: hex dumps, register files, disassembly.
 //!
 //! [`Ps2Tools::new`] with `readonly` leaves out the tools that change
 //! memory or registers; execution control (pause, step, breakpoints) stays,
@@ -12,10 +17,10 @@
 
 mod text;
 
-use std::time::Duration;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use ps2_debug_server::{
-    MAX_MESSAGE_BYTES,
+    ExtraRoutes, MAX_MESSAGE_BYTES, Transport,
     proto::{
         self, Empty, breakpoints_client::BreakpointsClient, code_client::CodeClient, event,
         execution_client::ExecutionClient, memory_client::MemoryClient, paused::Reason,
@@ -28,17 +33,21 @@ use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 use tokio_stream::StreamExt;
-use tonic::transport::{Channel, Endpoint};
 
 use crate::text::SPACES;
 
 /// Default address of the debug server.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:28100";
+/// Path of the HTTP MCP endpoint on the debug server's port.
+pub const HTTP_PATH: &str = "/mcp";
 /// Most bytes `ps2_read_memory` shows.
 const MAX_DUMP: u64 = 4096;
 /// Most instructions `ps2_disassemble` shows.
@@ -53,9 +62,10 @@ type ToolResult = Result<CallToolResult, ErrorData>;
 /// The tools, connected (lazily) to one debug server.
 #[derive(Clone)]
 pub struct Ps2Tools {
-    channel: Channel,
-    addr: String,
-    client: std::sync::Arc<OnceCell<u32>>,
+    channel: Transport,
+    /// Where the debug server is, for error messages; `None` in-process.
+    addr: Option<String>,
+    client: Arc<OnceCell<u32>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -80,6 +90,39 @@ pub async fn serve_stdio(addr: &str, readonly: bool) -> Result<(), String> {
     let running = tools.serve(rmcp::transport::stdio()).await.map_err(|e| e.to_string())?;
     running.waiting().await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The HTTP MCP endpoint, for [`ps2_debug_server::Session::start_with`]:
+/// streamable HTTP at [`HTTP_PATH`], each MCP session with tools of its
+/// own (and its own client id) calling the services in-process.
+///
+/// Requests must name a loopback host (or the specific address the server
+/// is bound to) in `Host`, and carry no browser `Origin`, so web pages
+/// cannot drive the emulator through a visitor's browser.
+pub fn http_routes(readonly: bool) -> ExtraRoutes {
+    Box::new(move |local: Transport, addr: SocketAddr| {
+        let config = StreamableHttpServerConfig::default()
+            .with_allowed_hosts(allowed_hosts(addr))
+            .enforce_origin_validation();
+        let service = StreamableHttpService::new(
+            move || Ok(Ps2Tools::with_transport(local.clone(), None, readonly)),
+            Arc::new(LocalSessionManager::default()),
+            config,
+        );
+        axum::Router::new().route_service(HTTP_PATH, service)
+    })
+}
+
+/// Host names accepted in `Host` when serving on `addr`: the loopback
+/// names, plus `addr`'s own address when it is a specific non-loopback
+/// one. (With `0.0.0.0`, remote MCP hosts use `ps2 mcp --attach`.)
+fn allowed_hosts(addr: SocketAddr) -> Vec<String> {
+    let mut hosts: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(Into::into).into();
+    let ip = addr.ip();
+    if !ip.is_unspecified() && !ip.is_loopback() {
+        hosts.push(ip.to_string());
+    }
+    hosts
 }
 
 fn ok(text: impl Into<String>) -> ToolResult {
@@ -123,28 +166,33 @@ impl Ps2Tools {
     /// Tools for the debug server at `addr` (`host:port`). Nothing connects
     /// until a tool is called, so the emulator may start later.
     pub fn new(addr: &str, readonly: bool) -> Result<Self, String> {
-        let channel = Endpoint::from_shared(format!("http://{addr}"))
-            .map_err(|e| format!("bad debug server address `{addr}`: {e}"))?
-            .connect_lazy();
+        let transport = ps2_debug_server::connect_lazy(addr)?;
+        Ok(Self::with_transport(transport, Some(addr.into()), readonly))
+    }
+
+    /// Tools calling the debug server through `channel` (`addr` names it in
+    /// error messages; `None` for an in-process transport).
+    fn with_transport(channel: Transport, addr: Option<String>, readonly: bool) -> Self {
         let mut tool_router = Self::tool_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);
             }
         }
-        Ok(Self { channel, addr: addr.into(), client: Default::default(), tool_router })
+        Self { channel, addr, client: Default::default(), tool_router }
     }
 
     fn explain(&self, problem: impl Into<Problem>) -> String {
         match problem.into() {
             Problem::Argument(text) => text,
-            Problem::Rpc(status) if status.code() == tonic::Code::Unavailable => format!(
-                "cannot reach the emulator's debug server at {}: start it with \
-                 `ps2 bios|elf ... --debug-server {}` ({})",
-                self.addr,
-                self.addr,
-                status.message()
-            ),
+            Problem::Rpc(status) if status.code() == tonic::Code::Unavailable => match &self.addr {
+                Some(addr) => format!(
+                    "cannot reach the emulator's debug server at {addr}: start it with \
+                     `ps2 bios|elf ... --debug-server {addr}` ({})",
+                    status.message()
+                ),
+                None => format!("the debug server is unavailable ({})", status.message()),
+            },
             Problem::Rpc(status) => format!("{:?}: {}", status.code(), status.message()),
         }
     }
@@ -574,7 +622,7 @@ impl Ps2Tools {
             }
         };
         let count = args.count.unwrap_or(32).min(MAX_LINES);
-        let request = proto::DisassembleRequest { address, count };
+        let request = proto::DisassembleRequest { address, count, words: Vec::new() };
         let lines = tri!(self, CodeClient::new(self.channel.clone()).disassemble(request).await)
             .into_inner()
             .lines;

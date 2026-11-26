@@ -16,6 +16,8 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
 protox = "0.10"

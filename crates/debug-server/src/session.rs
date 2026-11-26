@@ -12,7 +12,7 @@ use ps2_debug::Debugger;
 use ps2_ee::EeError;
 use ps2_system::System;
 
-use crate::Server;
+use crate::{Server, transport::ExtraRoutes};
 
 /// Slices per field while a client is active: its requests wait at most
 /// this fraction of a field of emulated time to be served.
@@ -38,7 +38,13 @@ pub struct Session {
 impl Session {
     /// Starts a server on `addr`, not paused.
     pub fn start(addr: SocketAddr) -> io::Result<Self> {
-        Ok(Self { server: Server::start(addr)?, debugger: Debugger::new() })
+        Self::start_with(addr, None)
+    }
+
+    /// Like [`Session::start`], also serving the HTTP routes `extra` builds
+    /// (see [`Server::start_with`]).
+    pub fn start_with(addr: SocketAddr, extra: Option<ExtraRoutes>) -> io::Result<Self> {
+        Ok(Self { server: Server::start_with(addr, extra)?, debugger: Debugger::new() })
     }
 
     /// Emulates `cycles` EE cycles (a field), serving requests between
