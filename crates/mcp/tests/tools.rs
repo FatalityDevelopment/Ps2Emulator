@@ -117,3 +117,39 @@ async fn an_absent_emulator_is_explained() {
     assert!(error && text.contains("--debug-server"), "{text}");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_and_symbol_tools() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, true).await;
+
+    let (text, error) = call(&client, "ps2_xrefs", json!({ "address": "0x80010000" })).await;
+    assert!(error && text.contains("ps2_build_index"), "{text}");
+
+    let (text, error) = call(
+        &client,
+        "ps2_set_labels",
+        json!({ "labels": [{ "address": "0x80010000", "name": "count_loop", "kind": "function" }] }),
+    )
+    .await;
+    assert!(!error, "labels are allowed read-only: {text}");
+    let (text, _) = call(&client, "ps2_build_index", json!({})).await;
+    assert!(text.starts_with("indexed 0x2000000 bytes"), "{text}");
+
+    let (text, _) = call(&client, "ps2_xrefs", json!({ "address": "count_loop" })).await;
+    assert!(
+        text.starts_with("1 references to 00010000") && text.contains("00010004 jump"),
+        "{text}"
+    );
+    let (text, _) =
+        call(&client, "ps2_disassemble", json!({ "address": "count_loop", "count": 2 })).await;
+    assert!(text.starts_with("count_loop:\n00010000"), "names resolve normalized: {text}");
+    assert!(text.contains("-> count_loop"), "{text}");
+    let (text, _) =
+        call(&client, "ps2_symbols", json!({ "addresses": ["0x80010004"], "names": ["nope"] }))
+            .await;
+    assert_eq!(text, "80010004: no symbol\nnope: not found");
+    let (text, _) = call(&client, "ps2_functions", json!({ "containing": "0x80010004" })).await;
+    assert_eq!(text, "no function holds 80010004", "a loop nobody calls is no function");
+    client.cancel().await.unwrap();
+}
