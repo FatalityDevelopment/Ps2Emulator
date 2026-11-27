@@ -282,3 +282,84 @@ async fn patch_and_pad_tools() {
     assert!(error && text.contains("one of protocol, port or ip"), "{text}");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_tools() {
+    let blank = Emulator::start();
+    let blank_client = client(&blank.addr, false).await;
+    let (text, error) = call(&blank_client, "ps2_screenshot", json!({})).await;
+    assert!(error && text.contains("nothing is displayed"), "{text}");
+    blank_client.cancel().await.unwrap();
+
+    // Circuit 1 on: 64x32 pixels of the background colour.
+    let emulator = Emulator::start_setup(None, |system| {
+        system.bus.gs.write64(0x00, 1);
+        system.bus.gs.write64(0x70, 10 << 9);
+        system.bus.gs.write64(0x80, (63 << 32) | (31 << 44));
+        system.bus.gs.write64(0xe0, 0x30_20_10);
+    });
+    let client = client(&emulator.addr, false).await;
+    let (text, error) = call(&client, "ps2_console", json!({})).await;
+    assert!(!error && text == "no console output", "{text}");
+    let (text, error) = call(&client, "ps2_console", json!({ "source": "spu" })).await;
+    assert!(error && text.contains("ee, iop or both"), "{text}");
+
+    let (text, error) = call(&client, "ps2_frame_advance", json!({ "fields": 2 })).await;
+    assert!(!error && text.starts_with("frame advance done"), "{text}");
+    let Value::Object(args) = json!({ "half": true }) else { unreachable!() };
+    let result = client
+        .call_tool(CallToolRequestParams::new("ps2_screenshot").with_arguments(args))
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+    assert!(result.content[0].as_text().unwrap().text.starts_with("32×16"));
+    let image = result.content[1].as_image().expect("an image");
+    assert_eq!(image.mime_type, "image/png");
+    assert!(image.data.starts_with("iVBORw0KGgo"), "PNG data in base64");
+    client.cancel().await.unwrap();
+}
+
+/// Takes what the PS2 sends, and sends nothing back.
+struct Sink;
+
+impl ps2_dev9::NetBackend for Sink {
+    fn send(&mut self, _: &[u8]) {}
+
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_shows_frames_and_their_bytes() {
+    let emulator = Emulator::start_setup(None, |system| system.bus.dev9.attach(Box::new(Sink)));
+    let client = client(&emulator.addr, false).await;
+    // A UDP frame from the PS2 to a DNS server, sent while the capture runs.
+    let mut frame = vec![0xff; 6];
+    frame.extend([0x00, 0x04, 0x1f, 0x82, 0x30, 0x31, 0x08, 0x00]);
+    frame.extend([0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 100, 192, 0, 2, 1]);
+    frame.extend([0x04, 0xd2, 0x00, 0x35, 0x00, 0x08, 0x00, 0x00]);
+    let url = format!("http://{}", emulator.addr);
+    let sent = frame.clone();
+    let inject = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut network =
+            ps2_debug_server::proto::network_client::NetworkClient::connect(url).await.unwrap();
+        let request = ps2_debug_server::proto::InjectRequest {
+            direction: ps2_debug_server::proto::NetDirection::NetTx.into(),
+            frame: sent,
+        };
+        assert!(network.inject(request).await.unwrap().into_inner().accepted);
+    });
+    let (text, error) =
+        call(&client, "ps2_capture", json!({ "seconds": 1.0, "bytes": true })).await;
+    inject.await.unwrap();
+    assert!(!error, "{text}");
+    let mut lines = text.lines();
+    let first = lines.next().unwrap();
+    assert!(first.starts_with("-> 42 bytes") && first.contains("[UDP] src=1234 dst=53"), "{text}");
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(&frame);
+    assert_eq!(lines.next().map(str::trim), Some(data.as_str()), "{text}");
+    client.cancel().await.unwrap();
+}

@@ -5,10 +5,13 @@
 //! awaits the result, which the emulation thread produces the next time it
 //! calls [`crate::Server::serve`].
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    mpsc::Sender,
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        mpsc::Sender,
+    },
 };
 
 use ps2_debug::Debugger;
@@ -27,6 +30,9 @@ pub(crate) type Job = Box<dyn FnOnce(&mut System, &mut Debugger) + Send>;
 pub(crate) struct Shared {
     pub(crate) events: broadcast::Sender<proto::Event>,
     pub(crate) console: broadcast::Sender<proto::ConsoleText>,
+    /// Recent console text, for `Console` with a backlog. Held while text
+    /// is sent, so a new subscriber sees each text once.
+    pub(crate) console_history: Mutex<ConsoleHistory>,
     pub(crate) frames: watch::Sender<Option<Arc<proto::FrameImage>>>,
     /// Open `Frames` streams; frames are only captured while there are some.
     pub(crate) frame_subscribers: AtomicUsize,
@@ -47,6 +53,7 @@ impl Shared {
         Self {
             events: broadcast::channel(4096).0,
             console: broadcast::channel(1024).0,
+            console_history: Mutex::default(),
             frames: watch::channel(None).0,
             frame_subscribers: AtomicUsize::new(0),
             next_client: AtomicU32::new(1),
@@ -56,6 +63,42 @@ impl Shared {
             traces: TraceState::default(),
             devices: DeviceState::default(),
         }
+    }
+}
+
+/// Console text kept for late subscribers.
+const CONSOLE_HISTORY_BYTES: usize = 64 << 10;
+
+/// The last [`CONSOLE_HISTORY_BYTES`] of console text, consecutive text from
+/// one source joined.
+#[derive(Default)]
+pub(crate) struct ConsoleHistory {
+    texts: VecDeque<proto::ConsoleText>,
+    bytes: usize,
+}
+
+impl ConsoleHistory {
+    pub(crate) fn push(&mut self, text: &proto::ConsoleText) {
+        self.bytes += text.text.len();
+        match self.texts.back_mut() {
+            Some(last) if last.source == text.source => last.text.extend_from_slice(&text.text),
+            _ => self.texts.push_back(text.clone()),
+        }
+        while self.bytes > CONSOLE_HISTORY_BYTES {
+            let Some(first) = self.texts.front_mut() else { break };
+            let excess = self.bytes - CONSOLE_HISTORY_BYTES;
+            if first.text.len() > excess {
+                first.text.drain(..excess);
+                self.bytes -= excess;
+            } else {
+                self.bytes -= first.text.len();
+                self.texts.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &proto::ConsoleText> {
+        self.texts.iter()
     }
 }
 
@@ -90,4 +133,35 @@ impl Host {
 
 fn stopped() -> Status {
     Status::unavailable("the emulator has stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::console_text::Source;
+
+    fn text(source: Source, bytes: &[u8]) -> proto::ConsoleText {
+        proto::ConsoleText { source: source.into(), text: bytes.to_vec() }
+    }
+
+    #[test]
+    fn console_history_joins_sources_and_keeps_the_end() {
+        let mut history = ConsoleHistory::default();
+        history.push(&text(Source::Ee, b"ab"));
+        history.push(&text(Source::Ee, b"cd"));
+        history.push(&text(Source::Iop, b"ef"));
+        let texts: Vec<_> = history.texts().cloned().collect();
+        assert_eq!(texts, [text(Source::Ee, b"abcd"), text(Source::Iop, b"ef")]);
+
+        // Past the limit the oldest text goes, part of a text if need be.
+        history.push(&text(Source::Ee, &vec![b'x'; CONSOLE_HISTORY_BYTES - 3]));
+        let texts: Vec<_> = history.texts().cloned().collect();
+        assert_eq!(texts[..2], [text(Source::Ee, b"d"), text(Source::Iop, b"ef")]);
+        assert_eq!(texts[2].text.len(), CONSOLE_HISTORY_BYTES - 3);
+        assert_eq!(history.bytes, CONSOLE_HISTORY_BYTES);
+        // A text longer than the limit keeps its end.
+        history.push(&text(Source::Iop, &vec![b'y'; CONSOLE_HISTORY_BYTES + 1]));
+        let texts: Vec<_> = history.texts().cloned().collect();
+        assert_eq!(texts, [text(Source::Iop, &vec![b'y'; CONSOLE_HISTORY_BYTES])]);
+    }
 }
