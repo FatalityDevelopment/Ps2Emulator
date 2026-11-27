@@ -318,3 +318,48 @@ async fn media_tools() {
     assert!(image.data.starts_with("iVBORw0KGgo"), "PNG data in base64");
     client.cancel().await.unwrap();
 }
+
+/// Takes what the PS2 sends, and sends nothing back.
+struct Sink;
+
+impl ps2_dev9::NetBackend for Sink {
+    fn send(&mut self, _: &[u8]) {}
+
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_shows_frames_and_their_bytes() {
+    let emulator = Emulator::start_setup(None, |system| system.bus.dev9.attach(Box::new(Sink)));
+    let client = client(&emulator.addr, false).await;
+    // A UDP frame from the PS2 to a DNS server, sent while the capture runs.
+    let mut frame = vec![0xff; 6];
+    frame.extend([0x00, 0x04, 0x1f, 0x82, 0x30, 0x31, 0x08, 0x00]);
+    frame.extend([0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 100, 192, 0, 2, 1]);
+    frame.extend([0x04, 0xd2, 0x00, 0x35, 0x00, 0x08, 0x00, 0x00]);
+    let url = format!("http://{}", emulator.addr);
+    let sent = frame.clone();
+    let inject = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut network =
+            ps2_debug_server::proto::network_client::NetworkClient::connect(url).await.unwrap();
+        let request = ps2_debug_server::proto::InjectRequest {
+            direction: ps2_debug_server::proto::NetDirection::NetTx.into(),
+            frame: sent,
+        };
+        assert!(network.inject(request).await.unwrap().into_inner().accepted);
+    });
+    let (text, error) =
+        call(&client, "ps2_capture", json!({ "seconds": 1.0, "bytes": true })).await;
+    inject.await.unwrap();
+    assert!(!error, "{text}");
+    let mut lines = text.lines();
+    let first = lines.next().unwrap();
+    assert!(first.starts_with("-> 42 bytes") && first.contains("[UDP] src=1234 dst=53"), "{text}");
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(&frame);
+    assert_eq!(lines.next().map(str::trim), Some(data.as_str()), "{text}");
+    client.cancel().await.unwrap();
+}

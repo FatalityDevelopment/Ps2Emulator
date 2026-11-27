@@ -1,6 +1,7 @@
 //! Tools for patches (cheats the emulator applies every field) and the
 //! controller.
 
+use base64::Engine;
 use ps2_debug_server::proto::{
     self, CaptureFilter, Empty, NetDirection, NetProtocol, PadButton, capture_filter::By,
     network_client::NetworkClient, pads_client::PadsClient, patches_client::PatchesClient,
@@ -67,6 +68,9 @@ pub(crate) struct CaptureArgs {
     pub(crate) direction: Option<String>,
     /// Frames to show (default 50).
     pub(crate) limit: Option<u32>,
+    /// Also give each frame's bytes, in base64 on the line after it (for
+    /// dissectors that decode game protocols), default false.
+    pub(crate) bytes: Option<bool>,
 }
 
 /// `ps2_release`.
@@ -217,12 +221,19 @@ impl Ps2Tools {
         if frames.is_empty() {
             return ok(format!("no frames in {seconds} s"));
         }
+        let with_bytes = args.bytes.unwrap_or(false);
         let lines: Vec<String> = frames
             .iter()
             .map(|f| {
                 let way = if f.direction == NetDirection::NetTx as i32 { "->" } else { "<-" };
                 let layers: Vec<&str> = f.summary.lines().skip(1).collect();
-                format!("{way} {} bytes  {}", f.data.len(), layers.join("  "))
+                let line = format!("{way} {} bytes  {}", f.data.len(), layers.join("  "));
+                if with_bytes {
+                    let data = base64::engine::general_purpose::STANDARD.encode(&f.data);
+                    format!("{line}\n   {data}")
+                } else {
+                    line
+                }
             })
             .collect();
         ok(lines.join("\n"))
