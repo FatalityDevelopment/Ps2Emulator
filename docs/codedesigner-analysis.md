@@ -7,7 +7,8 @@ stdio (`crates/mcp`, `ps2 mcp`) and over HTTP (`--mcp`), and Code
 Designer's direct client (branch `ps2debug-direct` there). Stage 3's
 emulator side (symbols and the code index), stage 4 (state hints),
 stage 5 (search and memory tools), stage 6 (dynamic analysis and OS
-views) and stage 7's patches, pads and network are implemented. PINE (PR #61)
+views), stage 7's patches, pads and network, and stage 8 (the old
+stack retired) are implemented. PINE (PR #61)
 is paused: Code Designer's UI and Bridge are being rebuilt against this
 plan instead.
 
@@ -357,6 +358,62 @@ Stage 7's network part:
   is nothing to stream or mute.
 - **Not yet:** the `State` service (with the save-state project) and
   Code Designer's save-state panel; audio once the SPU2 makes sound.
+
+Stage 8, the emulator's side (the emulator MCP covers what Code
+Designer's emulator tools did, except save states):
+- **Protocol** (only additions): `Media.Screenshot`, the frame displayed
+  now (also while paused), and a `backlog` flag on `Media.Console` that
+  first sends the last 64 KiB of console text, so a client that connects
+  late still sees what the BIOS and the game printed.
+- **MCP:** `ps2_screenshot` (a PNG, optionally halved), `ps2_console`
+  (the backlog, optionally listening longer) and `ps2_frame_advance`.
+- **On SOCOM II:** a screenshot while paused showed the memory card
+  prompt; the console backlog held the IOP modules' 10 KB of boot output.
+- **Code Designer's emulator tools and their replacements:**
+  `memory_*`, `scan_*`, `get_xrefs`, `find_code_references` → the memory,
+  search, index and xref tools; `debug_*`, `get_registers`, `set_register`
+  → execution, breakpoint and register tools; `pcsx2_get_symbol*`,
+  `pcsx2_list_functions` → `ps2_symbols`, `ps2_functions`;
+  `pcsx2_get_call_stack`, threads and modules → `ps2_stack`,
+  `ps2_threads`, `ps2_modules`; `pcsx2_*_watch` → watchpoints and
+  `ps2_read_values`; `pcsx2_save_screenshot`, `get_gs_frame` →
+  `ps2_screenshot`; `pcsx2_frame_advance`, `pcsx2_step_*` →
+  `ps2_frame_advance`, `ps2_step`; `pad_*` → `ps2_press`, `ps2_hold`;
+  `net_*` → `ps2_network`, `ps2_capture`; `apply_cheats`,
+  `*_cheat_engine` → patches. Left: save states (the save-state project),
+  reset, speed and audio controls.
+
+Stage 8, Code Designer's side (branch `ps2debug-direct` there):
+- **Retired:** the C# emulator (`CodeDesigner.Ps2.Emulator`,
+  `CodeDesigner.Ps2.EmulatorCore`), `PineClient`, `InternalEmulatorClient`,
+  the Bridge's emulator services and GS stream forwarder, the PCSX2 build,
+  package and installer component. The `pcsx2` submodule stays as source
+  for Code Designer's label generators only.
+- **The Bridge is the workspace service:** analysis of bytes the client
+  sends (strings, functions, references, the call graph), CDS compile,
+  cheats and the porter, labels pushed to the emulator, snapshot records,
+  the SCERT/Medius dissector, discs, cards, assets, agents.
+- **The extension** calls Ps2Emulator for everything live and fails with
+  "Ps2Emulator is not connected" without it. Run launches
+  `ps2 bios … --debug-server …` (with `--network` when set) and connects.
+  Snapshots (memory dumps and a screenshot), watchpoints, CDS asserts, the
+  cheat engine image's hooked words and packet capture go through it;
+  captured frames are dissected by the Bridge.
+- **Code Designer's MCP** keeps 149 workspace tools in 8 domains; its 94
+  emulator tools and the `Debug`, `Pcsx2` and `Pad` domains are gone. The
+  skills (`cd-reverse-function`, `cd-cds-patch`, `cd-cheat-port`,
+  `cd-packet-flow`, `cd-session-bootstrap`) and the agent personas use the
+  `ps2_*` tools for live work. `ps2_capture` gained `bytes` for them.
+- **Checked on SOCOM II** through Code Designer's real client
+  (`SocketClient`) with the Bridge and Ps2Emulator running: disassembly,
+  region reads, 1,500 strings and 1,385 functions found by the Bridge
+  from Ps2Emulator's bytes, a watchpoint, a screenshot, a snapshot
+  written and reloaded, a CDS assert passing and a failing one aborting
+  the codes, the cheat engine image embedding the hooked `jr ra`, and an
+  ARP request and its reply captured and dissected.
+- **Not carried over:** save states and `.p2s` files (the save-state
+  project), audio, reset (Restart relaunches), speed limits, IOP module
+  export labels and continuing a live TCP flow when injecting.
 
 ## Goal
 
