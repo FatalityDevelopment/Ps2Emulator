@@ -1221,6 +1221,7 @@ version = "0.1.0"
 dependencies = [
  "font8x8",
  "minifb",
+ "ps2-analysis",
  "ps2-cdvd",
  "ps2-debug-server",
  "ps2-ee",

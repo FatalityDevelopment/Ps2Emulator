@@ -16,6 +16,7 @@ usage:
   ps2 bench [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
+  ps2 hardware-map [<out.json>]   the device register map, for console packs
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
@@ -75,6 +76,10 @@ pub(crate) enum Command {
     },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
+    /// The device register map as JSON, to `out` or standard output.
+    HardwareMap {
+        out: Option<PathBuf>,
+    },
     /// An MCP server on stdio, driving the debug server at `attach`.
     Mcp {
         attach: String,
@@ -207,6 +212,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             (Command::BenchGs { trace }, steps)
         }
         "bench-vu" => (Command::BenchVu, 2000),
+        "hardware-map" => (Command::HardwareMap { out: positional.pop() }, 0),
         "mcp" => {
             let attach = attach.take().unwrap_or_else(|| crate::debugging::DEFAULT_ATTACH.into());
             (Command::Mcp { attach, readonly }, 0)
@@ -407,6 +413,11 @@ mod tests {
         assert!(!parse_str("bench-gs t.gstrace").unwrap().wants_gpu());
         assert!(!parse_str("bench").unwrap().wants_gpu());
         assert!(!parse_str("bench-vu").unwrap().wants_gpu());
+        assert_eq!(
+            parse_str("hardware-map map.json").unwrap().command,
+            Command::HardwareMap { out: Some("map.json".into()) }
+        );
+        assert_eq!(parse_str("hardware-map").unwrap().command, Command::HardwareMap { out: None });
     }
 
     #[test]

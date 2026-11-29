@@ -7,6 +7,7 @@ mod bench_vu;
 mod console;
 mod controller;
 mod debugging;
+mod hardware_map;
 mod input;
 mod repl;
 mod window;
@@ -53,6 +54,18 @@ fn run(args: &Args) -> Result<(), String> {
         bench_vu(args.steps);
         return Ok(());
     }
+    if let Command::HardwareMap { out } = &args.command {
+        let json = hardware_map::json();
+        return match out {
+            Some(path) => {
+                std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            None => {
+                print!("{json}");
+                Ok(())
+            }
+        };
+    }
     // Standard output belongs to the MCP protocol: print nothing else.
     if let Command::Mcp { attach, readonly } = &args.command {
         return debugging::run_mcp(attach, *readonly);
@@ -71,7 +84,10 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
-        Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
+        Command::BenchGs { .. }
+        | Command::BenchVu
+        | Command::HardwareMap { .. }
+        | Command::Mcp { .. } => {
             unreachable!("handled above")
         }
     };
@@ -152,9 +168,11 @@ fn run(args: &Args) -> Result<(), String> {
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
-                None
-            }
+            Command::Bench
+            | Command::BenchGs { .. }
+            | Command::BenchVu
+            | Command::HardwareMap { .. }
+            | Command::Mcp { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name, session)?;
