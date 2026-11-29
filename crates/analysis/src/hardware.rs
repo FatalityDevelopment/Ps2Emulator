@@ -1,11 +1,14 @@
-//! The EE's device registers: every I/O register in the EE's hardware
-//! blocks, with its width, access and bitfields, so debuggers can name an
-//! address and decode a value read from it.
+//! The PS2's device registers: every I/O register in the EE's and the
+//! IOP's hardware blocks, with its width, access and bitfields, so
+//! debuggers can name an address and decode a value read from it.
 //!
-//! The layouts follow the EE User's Manual as PCSX2 implements it
+//! The EE layouts follow the EE User's Manual as PCSX2 implements it
 //! (`Dmac.h`, `Gif.h`, `Vif.h`, `Counters.h`, `IPU/IPU.h`,
-//! `GS/GSRegs.h`, `Hw.h`). Addresses are physical; [`register_at`] also
-//! accepts the KSEG0 and KSEG1 windows code reaches them through.
+//! `GS/GSRegs.h`, `Hw.h`); the IOP's follow PCSX2's `IopHw.h` and this
+//! emulator's devices (`iop_dma`, `iop_timers`, `iop_intc`, SIO2, CDVD,
+//! SPU2). SPU2 voice registers are not listed. Addresses are physical;
+//! [`register_at`] and [`iop_register_at`] also accept the KSEG0 and
+//! KSEG1 windows code reaches them through.
 
 /// How software may access a register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -960,6 +963,704 @@ pub const EE_BLOCKS: &[Block] = &[
     },
 ];
 
+// ------------------------------------------------------------------ IOP
+
+const fn reg8(
+    name: &'static str,
+    address: u32,
+    access: Access,
+    description: &'static str,
+) -> Register {
+    Register { name, address, bits: 8, access, description, fields: &[] }
+}
+
+const fn reg16(
+    name: &'static str,
+    address: u32,
+    access: Access,
+    description: &'static str,
+    fields: &'static [Field],
+) -> Register {
+    Register { name, address, bits: 16, access, description, fields }
+}
+
+const IOP_SIF: &[Register] = &[
+    reg("SIF_MSCOM_IOP", 0x1d00_0000, ReadOnly, "EE to IOP command address", &[]),
+    reg("SIF_SMCOM_IOP", 0x1d00_0010, ReadWrite, "IOP to EE command address", &[]),
+    reg("SIF_MSFLAG_IOP", 0x1d00_0020, ReadWrite, "EE to IOP flags (write clears)", &[]),
+    reg("SIF_SMFLAG_IOP", 0x1d00_0030, ReadWrite, "IOP to EE flags (write sets)", &[]),
+    reg("SIF_CTRL", 0x1d00_0040, ReadWrite, "SBUS control", &[]),
+    reg("SIF_BD6_IOP", 0x1d00_0060, ReadWrite, "SBUS", &[]),
+];
+
+const CDVD: &[Register] = &[
+    reg8("CDVD_NCMD", 0x1f40_2004, ReadWrite, "N command (write) / last N command"),
+    reg8("CDVD_NREADY", 0x1f40_2005, ReadWrite, "N command ready (read) / N parameter (write)"),
+    reg8("CDVD_ERROR", 0x1f40_2006, ReadOnly, "Error (a read clears it)"),
+    reg8("CDVD_BREAK", 0x1f40_2007, WriteOnly, "Break the N command"),
+    reg8("CDVD_INTR_STAT", 0x1f40_2008, ReadWrite, "Interrupt status (write 1 to clear)"),
+    reg8("CDVD_STATUS", 0x1f40_200a, ReadOnly, "Drive status"),
+    reg8("CDVD_STATUS_STICKY", 0x1f40_200b, ReadOnly, "Drive status, sticky bits"),
+    reg8("CDVD_DISC_TYPE", 0x1f40_200f, ReadOnly, "Disc type"),
+    reg8("CDVD_SPEED", 0x1f40_2013, ReadOnly, "Spindle speed"),
+    reg8("CDVD_SCMD", 0x1f40_2016, ReadWrite, "S command (MechaCon)"),
+    reg8("CDVD_SREADY", 0x1f40_2017, ReadWrite, "S command ready (read) / S parameter (write)"),
+    reg8("CDVD_SDATAOUT", 0x1f40_2018, ReadOnly, "S command result (a read pops a byte)"),
+    reg8("CDVD_KEY_VALID", 0x1f40_2038, ReadOnly, "Disc key valid"),
+    reg8("CDVD_KEY_XOR", 0x1f40_2039, ReadOnly, "Disc key XOR"),
+    reg8("CDVD_DEC_SET", 0x1f40_203a, ReadWrite, "Decryption setting"),
+];
+
+const SSBUS_1: &[Register] = &[
+    reg("SSBUS_SPD_ADDR", 0x1f80_1000, ReadWrite, "DEV9 (SPEED) address", &[]),
+    reg("SSBUS_PIO_ADDR", 0x1f80_1004, ReadWrite, "PIO address", &[]),
+    reg("SSBUS_SPD_DELAY", 0x1f80_1008, ReadWrite, "DEV9 (SPEED) delay", &[]),
+    reg("SSBUS_DEV1_DELAY", 0x1f80_100c, ReadWrite, "DEV1 (boot ROM) delay", &[]),
+    reg("SSBUS_ROM_DELAY", 0x1f80_1010, ReadWrite, "ROM delay", &[]),
+    reg("SSBUS_SPU_DELAY", 0x1f80_1014, ReadWrite, "SPU2 delay", &[]),
+    reg("SSBUS_DEV5_DELAY", 0x1f80_1018, ReadWrite, "DEV5 delay", &[]),
+    reg("SSBUS_PIO_DELAY", 0x1f80_101c, ReadWrite, "PIO delay", &[]),
+    reg("SSBUS_COM_DELAY", 0x1f80_1020, ReadWrite, "Common delay", &[]),
+];
+
+const IOP_MEMCTL: &[Register] =
+    &[reg("RAM_SIZE", 0x1f80_1060, ReadWrite, "RAM size and mirroring", &[])];
+
+/// IOP INTC interrupt sources, by bit.
+const IOP_INTC_BITS: &[Field] = &[
+    field("VBLANK", 0, 1, "V-blank start"),
+    field("SBUS", 1, 1, "SBUS (EE)"),
+    field("CDVD", 2, 1, "CDVD"),
+    field("DMA", 3, 1, "DMA"),
+    field("TIM0", 4, 1, "Timer 0"),
+    field("TIM1", 5, 1, "Timer 1"),
+    field("TIM2", 6, 1, "Timer 2"),
+    field("SIO0", 7, 1, "SIO0"),
+    field("SIO1", 8, 1, "SIO1"),
+    field("SPU2", 9, 1, "SPU2"),
+    field("PIO", 10, 1, "PIO"),
+    field("EVBLANK", 11, 1, "V-blank end"),
+    field("DVD", 12, 1, "DVD"),
+    field("DEV9", 13, 1, "DEV9 (PCMCIA)"),
+    field("TIM3", 14, 1, "Timer 3"),
+    field("TIM4", 15, 1, "Timer 4"),
+    field("TIM5", 16, 1, "Timer 5"),
+    field("SIO2", 17, 1, "SIO2"),
+    field("USB", 22, 1, "USB"),
+    field("ILINK", 23, 1, "i.LINK"),
+];
+const IOP_INTC: &[Register] = &[
+    reg(
+        "I_STAT",
+        0x1f80_1070,
+        ReadWrite,
+        "Interrupt status (write 0 to acknowledge)",
+        IOP_INTC_BITS,
+    ),
+    reg("I_MASK", 0x1f80_1074, ReadWrite, "Interrupt mask", IOP_INTC_BITS),
+    reg(
+        "I_CTRL",
+        0x1f80_1078,
+        ReadWrite,
+        "Global enable (a read clears it)",
+        &[field("ENABLE", 0, 1, "Interrupts enabled")],
+    ),
+];
+
+const IOP_CHCR: &[Field] = &[
+    named("DIR", 0, 1, "Direction", &[(0, "to RAM"), (1, "from RAM")]),
+    named("STEP", 1, 1, "Address step", &[(0, "forward"), (1, "backward")]),
+    field("CHOP", 8, 1, "Chopping"),
+    named(
+        "SYNC",
+        9,
+        2,
+        "Sync mode",
+        &[(0, "burst"), (1, "slice"), (2, "linked list"), (3, "chain")],
+    ),
+    field("DWS", 16, 3, "Chop DMA window size (2^n words)"),
+    field("CWS", 20, 3, "Chop CPU window size (2^n cycles)"),
+    field("START", 24, 1, "Start (busy)"),
+    field("TRIG", 28, 1, "Manual trigger"),
+];
+const IOP_BCR: &[Field] =
+    &[field("BS", 0, 16, "Block size (words)"), field("BA", 16, 16, "Block count")];
+const IOP_ADDR: &[Field] = &[field("ADDR", 0, 24, "Address")];
+const DICR: &[Field] = &[
+    field("FORCE", 15, 1, "Force the interrupt"),
+    field("ENABLE", 16, 7, "Channel interrupt enable"),
+    field("MASTER_ENABLE", 23, 1, "Master interrupt enable"),
+    field("FLAGS", 24, 7, "Channel interrupt flags (write 1 to clear)"),
+    field("MASTER", 31, 1, "Interrupt pending"),
+];
+
+macro_rules! iop_dma {
+    ($n:literal, $name:literal, $base:expr) => {
+        [
+            reg(
+                concat!("IOP_D", $n, "_MADR"),
+                $base,
+                ReadWrite,
+                concat!($name, " memory address"),
+                IOP_ADDR,
+            ),
+            reg(
+                concat!("IOP_D", $n, "_BCR"),
+                $base + 4,
+                ReadWrite,
+                concat!($name, " block control"),
+                IOP_BCR,
+            ),
+            reg(
+                concat!("IOP_D", $n, "_CHCR"),
+                $base + 8,
+                ReadWrite,
+                concat!($name, " channel control"),
+                IOP_CHCR,
+            ),
+            reg(
+                concat!("IOP_D", $n, "_TADR"),
+                $base + 0xc,
+                ReadWrite,
+                concat!($name, " tag address"),
+                IOP_ADDR,
+            ),
+        ]
+    };
+}
+
+const IOP_DMA_0: &[Register] = &{
+    let [a0, b0, c0, d0] = iop_dma!("0", "MDEC_IN", 0x1f80_1080);
+    let [a1, b1, c1, d1] = iop_dma!("1", "MDEC_OUT", 0x1f80_1090);
+    let [a2, b2, c2, d2] = iop_dma!("2", "SIF2", 0x1f80_10a0);
+    let [a3, b3, c3, d3] = iop_dma!("3", "CDVD", 0x1f80_10b0);
+    let [a4, b4, c4, d4] = iop_dma!("4", "SPU2 core 0", 0x1f80_10c0);
+    let [a5, b5, c5, d5] = iop_dma!("5", "PIO", 0x1f80_10d0);
+    let [a6, b6, c6, d6] = iop_dma!("6", "OTC", 0x1f80_10e0);
+    [
+        a0,
+        b0,
+        c0,
+        d0,
+        a1,
+        b1,
+        c1,
+        d1,
+        a2,
+        b2,
+        c2,
+        d2,
+        a3,
+        b3,
+        c3,
+        d3,
+        a4,
+        b4,
+        c4,
+        d4,
+        a5,
+        b5,
+        c5,
+        d5,
+        a6,
+        b6,
+        c6,
+        d6,
+        reg("IOP_DPCR", 0x1f80_10f0, ReadWrite, "Channel priority and enable (channels 0-6)", &[]),
+        reg("IOP_DICR", 0x1f80_10f4, ReadWrite, "DMA interrupts (channels 0-6)", DICR),
+    ]
+};
+const IOP_DMA_1: &[Register] = &{
+    let [a7, b7, c7, d7] = iop_dma!("7", "SPU2 core 1", 0x1f80_1500);
+    let [a8, b8, c8, d8] = iop_dma!("8", "DEV9", 0x1f80_1510);
+    let [a9, b9, c9, d9] = iop_dma!("9", "SIF0", 0x1f80_1520);
+    let [a10, b10, c10, d10] = iop_dma!("10", "SIF1", 0x1f80_1530);
+    let [a11, b11, c11, d11] = iop_dma!("11", "SIO2 in", 0x1f80_1540);
+    let [a12, b12, c12, d12] = iop_dma!("12", "SIO2 out", 0x1f80_1550);
+    let [a13, b13, c13, d13] = iop_dma!("13", "channel 13", 0x1f80_1560);
+    [
+        a7,
+        b7,
+        c7,
+        d7,
+        a8,
+        b8,
+        c8,
+        d8,
+        a9,
+        b9,
+        c9,
+        d9,
+        a10,
+        b10,
+        c10,
+        d10,
+        a11,
+        b11,
+        c11,
+        d11,
+        a12,
+        b12,
+        c12,
+        d12,
+        a13,
+        b13,
+        c13,
+        d13,
+        reg(
+            "IOP_DPCR2",
+            0x1f80_1570,
+            ReadWrite,
+            "Channel priority and enable (channels 7-13)",
+            &[],
+        ),
+        reg("IOP_DICR2", 0x1f80_1574, ReadWrite, "DMA interrupts (channels 7-13)", DICR),
+        reg(
+            "IOP_DMACEN",
+            0x1f80_1578,
+            ReadWrite,
+            "DMA enable",
+            &[field("ENABLE", 0, 1, "DMA enabled")],
+        ),
+        reg("IOP_DMACINTEN", 0x1f80_157c, ReadWrite, "DMA interrupt enable", &[]),
+    ]
+};
+
+const IOP_T_MODE: &[Field] = &[
+    field("GATE", 0, 1, "Gate enable"),
+    field("GATM", 1, 2, "Gate mode"),
+    field("ZRET", 3, 1, "Reset the count at the target"),
+    field("CMPE", 4, 1, "Interrupt at the target"),
+    field("OVFE", 5, 1, "Interrupt on overflow"),
+    named("REPEAT", 6, 1, "Interrupt", &[(0, "once"), (1, "repeatedly")]),
+    named("TOGGLE", 7, 1, "Interrupt signal", &[(0, "pulse"), (1, "toggle")]),
+    field("EXTCLK", 8, 1, "External clock (pixel clock / H-blank)"),
+    field("PRESCALE8", 9, 1, "Divide by 8 (timer 2)"),
+    named("IRQ", 10, 1, "Interrupt request (active low)", &[(0, "requested"), (1, "none")]),
+    field("EQUF", 11, 1, "Target reached (a read clears it)"),
+    field("OVFF", 12, 1, "Overflow reached (a read clears it)"),
+    named(
+        "PRESCALE",
+        13,
+        2,
+        "Prescaler (timers 4-5)",
+        &[(0, "1"), (1, "8"), (2, "16"), (3, "256")],
+    ),
+];
+
+macro_rules! iop_timer {
+    ($n:literal, $base:expr) => {
+        [
+            reg(concat!("IOP_T", $n, "_COUNT"), $base, ReadWrite, "Count", &[]),
+            reg(
+                concat!("IOP_T", $n, "_MODE"),
+                $base + 4,
+                ReadWrite,
+                "Mode (a read clears the flags)",
+                IOP_T_MODE,
+            ),
+            reg(concat!("IOP_T", $n, "_TARGET"), $base + 8, ReadWrite, "Target", &[]),
+        ]
+    };
+}
+
+const IOP_TIMERS_0: &[Register] = &{
+    let [a, b, c] = iop_timer!("0", 0x1f80_1100);
+    let [d, e, f] = iop_timer!("1", 0x1f80_1110);
+    let [g, h, i] = iop_timer!("2", 0x1f80_1120);
+    [a, b, c, d, e, f, g, h, i]
+};
+const SSBUS_2: &[Register] = &[
+    reg("SSBUS_DEV1_ADDR", 0x1f80_1400, ReadWrite, "DEV1 (boot ROM) address", &[]),
+    reg("SSBUS_SPU_ADDR", 0x1f80_1404, ReadWrite, "SPU2 address", &[]),
+    reg("SSBUS_DEV5_ADDR", 0x1f80_1408, ReadWrite, "DEV5 address", &[]),
+    reg("SSBUS_SPU1_ADDR", 0x1f80_140c, ReadWrite, "SPU2 core 1 address", &[]),
+    reg("SSBUS_DEV9_ADDR3", 0x1f80_1410, ReadWrite, "DEV9 address 3", &[]),
+    reg("SSBUS_SPU1_DELAY", 0x1f80_1414, ReadWrite, "SPU2 core 1 delay", &[]),
+    reg("SSBUS_DEV9_DELAY2", 0x1f80_1418, ReadWrite, "DEV9 delay 2", &[]),
+    reg("SSBUS_DEV9_DELAY3", 0x1f80_141c, ReadWrite, "DEV9 delay 3", &[]),
+    reg("SSBUS_DEV9_DELAY1", 0x1f80_1420, ReadWrite, "DEV9 delay 1", &[]),
+    reg(
+        "ICFG",
+        0x1f80_1450,
+        ReadWrite,
+        "IOP configuration",
+        &[named("PS1", 3, 1, "Mode", &[(0, "PS2"), (1, "PS1")])],
+    ),
+];
+const IOP_TIMERS_1: &[Register] = &{
+    let [a, b, c] = iop_timer!("3", 0x1f80_1480);
+    let [d, e, f] = iop_timer!("4", 0x1f80_1490);
+    let [g, h, i] = iop_timer!("5", 0x1f80_14a0);
+    [a, b, c, d, e, f, g, h, i]
+};
+
+const SEND3: &[Field] = &[
+    field("PORT", 0, 2, "Port"),
+    field("TX", 8, 9, "Bytes sent"),
+    field("RX", 18, 9, "Bytes received"),
+];
+macro_rules! send3 {
+    ($($n:literal),*) => {
+        [$(reg(concat!("SIO2_SEND3_", $n), 0x1f80_8200 + 4 * $n, ReadWrite, "Command port and lengths", SEND3)),*]
+    };
+}
+const SIO2: &[Register] = &{
+    let s = send3!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    [
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6],
+        s[7],
+        s[8],
+        s[9],
+        s[10],
+        s[11],
+        s[12],
+        s[13],
+        s[14],
+        s[15],
+        reg("SIO2_SEND1_0", 0x1f80_8240, ReadWrite, "Port 0 control 1", &[]),
+        reg("SIO2_SEND2_0", 0x1f80_8244, ReadWrite, "Port 0 control 2", &[]),
+        reg("SIO2_SEND1_1", 0x1f80_8248, ReadWrite, "Port 1 control 1", &[]),
+        reg("SIO2_SEND2_1", 0x1f80_824c, ReadWrite, "Port 1 control 2", &[]),
+        reg("SIO2_SEND1_2", 0x1f80_8250, ReadWrite, "Port 2 control 1", &[]),
+        reg("SIO2_SEND2_2", 0x1f80_8254, ReadWrite, "Port 2 control 2", &[]),
+        reg("SIO2_SEND1_3", 0x1f80_8258, ReadWrite, "Port 3 control 1", &[]),
+        reg("SIO2_SEND2_3", 0x1f80_825c, ReadWrite, "Port 3 control 2", &[]),
+        reg("SIO2_DATAIN", 0x1f80_8260, WriteOnly, "Data to the devices", &[]),
+        reg("SIO2_FIFO", 0x1f80_8264, ReadOnly, "Data from the devices (a read pops a byte)", &[]),
+        reg(
+            "SIO2_CTRL",
+            0x1f80_8268,
+            ReadWrite,
+            "Control",
+            &[field("START", 0, 1, "Start the queue")],
+        ),
+        reg("SIO2_CMD_STAT", 0x1f80_826c, ReadOnly, "Command status", &[]),
+        reg("SIO2_PORT_STAT", 0x1f80_8270, ReadOnly, "Port status", &[]),
+        reg("SIO2_FIFO_STAT", 0x1f80_8274, ReadOnly, "FIFO status", &[]),
+        reg("SIO2_FIFO_TX", 0x1f80_8278, ReadOnly, "Transmit FIFO position", &[]),
+        reg("SIO2_FIFO_RX", 0x1f80_827c, ReadOnly, "Receive FIFO position", &[]),
+        reg("SIO2_ISTAT", 0x1f80_8280, ReadWrite, "Interrupt status", &[]),
+    ]
+};
+
+const SPU2_ATTR: &[Field] = &[
+    field("BIT0", 0, 1, "Bit 0"),
+    field("DMABITS", 1, 3, "DMA bits"),
+    named(
+        "DMA",
+        4,
+        2,
+        "Transfer mode",
+        &[(0, "none"), (1, "manual"), (2, "DMA write"), (3, "DMA read")],
+    ),
+    field("IRQ", 6, 1, "IRQA interrupt enable"),
+    field("FX", 7, 1, "Reverb enable"),
+    field("NCK", 8, 6, "Noise clock"),
+    field("MUTE", 14, 1, "Mute"),
+    field("EN", 15, 1, "Core enable"),
+];
+const SPU2_STATX: &[Field] = &[
+    field("DMA_READY", 7, 1, "Ready for a DMA transfer"),
+    field("DMA_BUSY", 10, 1, "DMA transfer running"),
+];
+
+macro_rules! spu2_core {
+    ($n:literal, $base:expr) => {
+        [
+            reg16(
+                concat!("SPU2_C", $n, "_PMON0"),
+                $base + 0x180,
+                ReadWrite,
+                "Pitch modulation (voices 0-15)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_PMON1"),
+                $base + 0x182,
+                ReadWrite,
+                "Pitch modulation (voices 16-23)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_NON0"),
+                $base + 0x184,
+                ReadWrite,
+                "Noise (voices 0-15)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_NON1"),
+                $base + 0x186,
+                ReadWrite,
+                "Noise (voices 16-23)",
+                &[],
+            ),
+            reg16(concat!("SPU2_C", $n, "_MMIX"), $base + 0x198, ReadWrite, "Mixer", &[]),
+            reg16(
+                concat!("SPU2_C", $n, "_ATTR"),
+                $base + 0x19a,
+                ReadWrite,
+                "Core attributes",
+                SPU2_ATTR,
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_IRQAH"),
+                $base + 0x19c,
+                ReadWrite,
+                "IRQ address, high",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_IRQAL"),
+                $base + 0x19e,
+                ReadWrite,
+                "IRQ address, low",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_KON0"),
+                $base + 0x1a0,
+                ReadWrite,
+                "Key on (voices 0-15)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_KON1"),
+                $base + 0x1a2,
+                ReadWrite,
+                "Key on (voices 16-23)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_KOFF0"),
+                $base + 0x1a4,
+                ReadWrite,
+                "Key off (voices 0-15)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_KOFF1"),
+                $base + 0x1a6,
+                ReadWrite,
+                "Key off (voices 16-23)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_TSAH"),
+                $base + 0x1a8,
+                ReadWrite,
+                "Transfer address, high",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_TSAL"),
+                $base + 0x1aa,
+                ReadWrite,
+                "Transfer address, low",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_DATA"),
+                $base + 0x1ac,
+                ReadWrite,
+                "Manual transfer data (accesses advance TSA)",
+                &[],
+            ),
+            reg16(
+                concat!("SPU2_C", $n, "_ADMAS"),
+                $base + 0x1b0,
+                ReadWrite,
+                "Auto-DMA status",
+                &[],
+            ),
+            reg16(concat!("SPU2_C", $n, "_STATX"), $base + 0x344, ReadOnly, "Status", SPU2_STATX),
+        ]
+    };
+}
+const SPU2: &[Register] = &{
+    let c0 = spu2_core!("0", 0x1f90_0000);
+    let c1 = spu2_core!("1", 0x1f90_0400);
+    [
+        c0[0],
+        c0[1],
+        c0[2],
+        c0[3],
+        c0[4],
+        c0[5],
+        c0[6],
+        c0[7],
+        c0[8],
+        c0[9],
+        c0[10],
+        c0[11],
+        c0[12],
+        c0[13],
+        c0[14],
+        c0[15],
+        c0[16],
+        c1[0],
+        c1[1],
+        c1[2],
+        c1[3],
+        c1[4],
+        c1[5],
+        c1[6],
+        c1[7],
+        c1[8],
+        c1[9],
+        c1[10],
+        c1[11],
+        c1[12],
+        c1[13],
+        c1[14],
+        c1[15],
+        c1[16],
+        reg16(
+            "SPU2_IRQINFO",
+            0x1f90_07c2,
+            ReadOnly,
+            "IRQ flags by core",
+            &[field("CORE0", 2, 1, "Core 0 IRQ"), field("CORE1", 3, 1, "Core 1 IRQ")],
+        ),
+    ]
+};
+
+const IOP_CACHE: &[Register] =
+    &[reg("CACHE_CONTROL", 0xfffe_0130, ReadWrite, "Cache control (KSEG2)", &[])];
+
+/// The IOP's hardware blocks, by physical address.
+pub const IOP_BLOCKS: &[Block] = &[
+    Block {
+        id: "iop-sif",
+        name: "SIF",
+        start: 0x1d00_0000,
+        length: 0x100,
+        description: "Subsystem interface, IOP side",
+        registers: IOP_SIF,
+    },
+    Block {
+        id: "cdvd",
+        name: "CDVD",
+        start: 0x1f40_2000,
+        length: 0x100,
+        description: "CD/DVD drive and MechaCon",
+        registers: CDVD,
+    },
+    Block {
+        id: "ssbus",
+        name: "SSBUS",
+        start: 0x1f80_1000,
+        length: 0x60,
+        description: "Bus addresses and delays",
+        registers: SSBUS_1,
+    },
+    Block {
+        id: "iop-memctl",
+        name: "Memory control",
+        start: 0x1f80_1060,
+        length: 0x10,
+        description: "RAM size",
+        registers: IOP_MEMCTL,
+    },
+    Block {
+        id: "iop-intc",
+        name: "INTC",
+        start: 0x1f80_1070,
+        length: 0x10,
+        description: "Interrupt controller",
+        registers: IOP_INTC,
+    },
+    Block {
+        id: "iop-dma0",
+        name: "DMA 0-6",
+        start: 0x1f80_1080,
+        length: 0x80,
+        description: "DMA channels 0 to 6",
+        registers: IOP_DMA_0,
+    },
+    Block {
+        id: "iop-timer012",
+        name: "Timers 0-2",
+        start: 0x1f80_1100,
+        length: 0x30,
+        description: "IOP timers 0 to 2",
+        registers: IOP_TIMERS_0,
+    },
+    Block {
+        id: "ssbus2",
+        name: "SSBUS 2",
+        start: 0x1f80_1400,
+        length: 0x80,
+        description: "More bus addresses and delays, and ICFG",
+        registers: SSBUS_2,
+    },
+    Block {
+        id: "iop-timer345",
+        name: "Timers 3-5",
+        start: 0x1f80_1480,
+        length: 0x30,
+        description: "IOP timers 3 to 5",
+        registers: IOP_TIMERS_1,
+    },
+    Block {
+        id: "iop-dma1",
+        name: "DMA 7-13",
+        start: 0x1f80_1500,
+        length: 0x80,
+        description: "DMA channels 7 to 13",
+        registers: IOP_DMA_1,
+    },
+    Block {
+        id: "sio2",
+        name: "SIO2",
+        start: 0x1f80_8200,
+        length: 0x84,
+        description: "Controller and memory card ports",
+        registers: SIO2,
+    },
+    Block {
+        id: "spu2",
+        name: "SPU2",
+        start: 0x1f90_0000,
+        length: 0x800,
+        description: "Sound processor (voice registers not listed)",
+        registers: SPU2,
+    },
+    Block {
+        id: "iop-cache",
+        name: "Cache control",
+        start: 0xfffe_0000,
+        length: 0x200,
+        description: "KSEG2 cache control",
+        registers: IOP_CACHE,
+    },
+];
+
+/// The physical address behind an IOP address (KSEG2 stays as it is).
+fn iop_physical(address: u32) -> u32 {
+    if address >= 0xc000_0000 { address } else { physical(address) }
+}
+
+/// The IOP block containing an IOP address.
+pub fn iop_block_at(address: u32) -> Option<&'static Block> {
+    let physical = iop_physical(address);
+    IOP_BLOCKS.iter().find(|b| physical >= b.start && physical - b.start < b.length)
+}
+
+/// The IOP device register at an IOP address: physical, or through the
+/// KSEG0 and KSEG1 windows.
+pub fn iop_register_at(address: u32) -> Option<&'static Register> {
+    let physical = iop_physical(address);
+    iop_block_at(physical)?.registers.iter().find(|r| r.address == physical)
+}
+
 /// The physical address behind an EE address in KUSEG, KSEG0 or KSEG1.
 fn physical(address: u32) -> u32 {
     if address & 0xc000_0000 == 0x8000_0000 { address & 0x1fff_ffff } else { address }
@@ -985,8 +1686,10 @@ mod tests {
 
     #[test]
     fn blocks_are_sorted_and_hold_their_registers() {
-        assert!(EE_BLOCKS.windows(2).all(|w| w[0].start + w[0].length <= w[1].start));
-        for block in EE_BLOCKS {
+        for blocks in [EE_BLOCKS, IOP_BLOCKS] {
+            assert!(blocks.windows(2).all(|w| w[0].start + w[0].length <= w[1].start));
+        }
+        for block in EE_BLOCKS.iter().chain(IOP_BLOCKS) {
             assert!(
                 block.registers.windows(2).all(|w| w[0].address < w[1].address),
                 "{}",
@@ -1004,7 +1707,7 @@ mod tests {
 
     #[test]
     fn fields_fit_and_do_not_overlap() {
-        for r in EE_BLOCKS.iter().flat_map(|b| b.registers) {
+        for r in EE_BLOCKS.iter().chain(IOP_BLOCKS).flat_map(|b| b.registers) {
             let mut used = 0u128;
             for f in r.fields {
                 assert!(f.width > 0 && f.lsb + f.width <= r.bits, "{}.{}", r.name, f.name);
@@ -1021,7 +1724,7 @@ mod tests {
     #[test]
     fn names_are_unique() {
         let mut names: Vec<_> =
-            EE_BLOCKS.iter().flat_map(|b| b.registers).map(|r| r.name).collect();
+            EE_BLOCKS.iter().chain(IOP_BLOCKS).flat_map(|b| b.registers).map(|r| r.name).collect();
         names.sort_unstable();
         let before = names.len();
         names.dedup();
@@ -1035,6 +1738,11 @@ mod tests {
         assert_eq!(register_at(0x9000_a000).map(|r| r.name), Some("D2_CHCR"));
         assert_eq!(register_at(0x1000_e014), None);
         assert_eq!(block_at(0x1000_e014).map(|b| b.id), Some("dmac"));
+        assert_eq!(iop_register_at(0xbf80_1070).map(|r| r.name), Some("I_STAT"));
+        assert_eq!(iop_register_at(0x1f80_1528).map(|r| r.name), Some("IOP_D9_CHCR"));
+        assert_eq!(iop_register_at(0x1f40_2018).map(|r| r.bits), Some(8));
+        assert_eq!(iop_register_at(0x1f90_059a).map(|r| r.name), Some("SPU2_C1_ATTR"));
+        assert_eq!(iop_register_at(0xfffe_0130).map(|r| r.name), Some("CACHE_CONTROL"));
     }
 
     #[test]

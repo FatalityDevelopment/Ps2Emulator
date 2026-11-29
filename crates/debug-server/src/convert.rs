@@ -29,6 +29,7 @@ pub(crate) fn space_from_wire(space: i32) -> Result<AddressSpace, Status> {
         W::Vu1Code => AddressSpace::Vu1Code,
         W::Vu1Data => AddressSpace::Vu1Data,
         W::GsLocal => AddressSpace::GsLocal,
+        W::IopBus => AddressSpace::IopBus,
         W::Unspecified => return Err(Status::invalid_argument("unknown address space")),
     })
 }
@@ -46,6 +47,7 @@ pub(crate) fn space_to_wire(space: AddressSpace) -> proto::AddressSpace {
         AddressSpace::Vu1Code => W::Vu1Code,
         AddressSpace::Vu1Data => W::Vu1Data,
         AddressSpace::GsLocal => W::GsLocal,
+        AddressSpace::IopBus => W::IopBus,
     }
 }
 

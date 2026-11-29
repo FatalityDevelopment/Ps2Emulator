@@ -118,6 +118,13 @@ impl Spu2 {
         spu2
     }
 
+    /// The 16-bit register at `offset` as a read returns it; `None` for a
+    /// core's `DATA` port, whose reads advance the transfer address.
+    pub fn peek(&self, offset: u16) -> Option<u16> {
+        let (_, local) = split(offset);
+        (local != reg::DATA || offset >= reg::SHARED).then(|| self.get(offset))
+    }
+
     /// Reads the 16-bit register at `offset` from [`SPU2_BASE`].
     pub fn read(&mut self, offset: u16) -> u16 {
         let (core, local) = split(offset);

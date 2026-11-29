@@ -33,6 +33,10 @@ enum AddressSpace {
   VU1_CODE = 8;
   VU1_DATA = 9;
   GS_LOCAL = 10;   // GS local memory (4 MiB), read-only
+  // The IOP's physical addresses: IOP RAM (mirrored over 8 MiB), the boot
+  // ROM and the IOP scratchpad. Device registers read as they are, without
+  // side effects, through Memory reads; only RAM can be written.
+  IOP_BUS = 11;
 }
 
 // --------------------------------------------------------------- session

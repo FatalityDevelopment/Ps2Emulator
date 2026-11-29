@@ -156,10 +156,20 @@ impl Sio2 {
     /// Reads the register at `offset` from [`SIO2_BASE`]. `FIFO` reads pop
     /// one response byte (`0xff` when empty).
     pub fn read(&mut self, offset: u32) -> Option<u32> {
+        let value = self.peek(offset);
+        if offset == reg::FIFO {
+            self.fifo_out.pop_front();
+        }
+        value
+    }
+
+    /// The register at `offset` as a read returns it, without popping the
+    /// `FIFO`.
+    pub fn peek(&self, offset: u32) -> Option<u32> {
         Some(match offset {
             o if o < reg::SEND12 => self.send3[((o - reg::SEND3) / 4) as usize],
             o if o < reg::DATAIN => self.send12(o),
-            reg::FIFO => u32::from(self.fifo_out.pop_front().unwrap_or(0xff)),
+            reg::FIFO => u32::from(self.fifo_out.front().copied().unwrap_or(0xff)),
             reg::CTRL => self.ctrl,
             reg::CMD_STAT => self.cmd_stat,
             reg::PORT_STAT => self.port_stat,

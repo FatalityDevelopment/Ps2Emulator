@@ -226,6 +226,40 @@ impl IopBus<'_> {
 }
 
 /// IOP DMA register banks (`0x1f80_1080..0x1f80_1100`, `0x1f80_1500..0x1f80_1580`).
+impl SystemBus {
+    /// A byte of the IOP device register holding IOP physical `addr`, as a
+    /// read at IOP time `now` (in EE cycles) would return it, without the
+    /// read's side effects. `None` for memory, DEV9, a SPU2 core's `DATA`
+    /// port and unhandled addresses.
+    pub fn peek_iop_io_byte(&self, addr: u32, now: u64) -> Option<u8> {
+        match addr {
+            CDVD_BASE..CDVD_END => self.cdvd.peek((addr - CDVD_BASE) as u8),
+            SPU2_BASE..SPU2_END => {
+                let half = self.spu2.peek((addr & !1) as u16)?;
+                Some((half >> ((addr & 1) * 8)) as u8)
+            }
+            DEV9_BASE..DEV9_END | BIOS_BASE..BIOS_END | SCRATCHPAD_BASE..SCRATCHPAD_END => None,
+            _ if addr < RAM_WINDOW => None,
+            _ => Some((self.peek_iop_io32(addr & !3, now)? >> ((addr & 3) * 8)) as u8),
+        }
+    }
+
+    /// A 32-bit IOP device register, as [`SystemBus::peek_iop_io_byte`].
+    fn peek_iop_io32(&self, addr: u32, now: u64) -> Option<u32> {
+        if let Some((n, register)) = IopTimers::decode(addr) {
+            return Some(self.iop_timers.peek(n, register, now));
+        }
+        match addr {
+            I_STAT..=I_CTRL => self.iop_intc.peek(addr),
+            sif::IOP_BASE..sif::IOP_END => self.sif.iop_read(addr),
+            CACHE_CONTROL => Some(self.iop_cache_control),
+            _ if is_dma_register(addr) => self.iop_dma.read(addr),
+            SIO2_BASE..SIO2_END => self.sio2.peek(addr - SIO2_BASE),
+            _ => self.ssbus.read(addr),
+        }
+    }
+}
+
 fn is_dma_register(addr: u32) -> bool {
     matches!(addr, 0x1f80_1080..0x1f80_1100 | 0x1f80_1500..0x1f80_1580)
 }
