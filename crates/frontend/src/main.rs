@@ -140,7 +140,7 @@ fn run(args: &Args) -> Result<(), String> {
         system.bus.cdvd.insert_disc(disc);
     }
     let session = match args.debug_server {
-        Some(addr) => Some(debugging::start(addr, args.mcp_http)?),
+        Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
         None => None,
     };
     if args.window {
