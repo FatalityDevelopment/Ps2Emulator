@@ -33,9 +33,14 @@ pub struct Mch {
 
 impl Mch {
     pub(crate) fn read(&mut self, addr: u32) -> Option<u32> {
+        if addr == MCH_DRD { Some(self.read_drd()) } else { self.peek(addr) }
+    }
+
+    /// A register as a read returns it, for registers a read does not
+    /// change (all but `MCH_DRD`).
+    pub(crate) fn peek(&self, addr: u32) -> Option<u32> {
         match addr {
             MCH_RICM => Some(self.ricm),
-            MCH_DRD => Some(self.read_drd()),
             READS_ZERO => Some(0),
             PAGE_BASE..PAGE_END if addr & 0xf == 0 => Some(self.other[page_index(addr)]),
             _ => None,

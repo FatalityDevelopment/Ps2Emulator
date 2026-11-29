@@ -2,9 +2,10 @@
 //! instead of folded into the EE's virtual address space.
 //!
 //! An access names a space and an offset in it. Reads never have side
-//! effects: device registers are not part of any space here, and
-//! [`AddressSpace::EeVirtual`] only reaches memories (RAM, the boot ROM,
-//! IOP RAM, the scratchpad).
+//! effects. [`read`] reaches memories only: [`AddressSpace::EeVirtual`]
+//! maps RAM, the boot ROM, IOP RAM and the scratchpad. [`peek`] also
+//! reads the EE's device registers there, as they are, without a read's
+//! side effects (FIFOs and registers a read changes stay unreadable).
 
 use ps2_ee::Bus;
 use ps2_system::{
@@ -178,6 +179,52 @@ fn copy_out(
     Ok(())
 }
 
+/// Reads like [`read`], and also device registers through
+/// [`AddressSpace::EeVirtual`] (see [`ps2_system::bus::SystemBus::peek_io`]).
+/// Bytes that cannot be read are zeroed and returned as `(offset, length)`
+/// spans relative to `offset`; the rest is read.
+pub fn peek(
+    system: &mut System,
+    space: AddressSpace,
+    offset: u64,
+    buf: &mut [u8],
+) -> Vec<(u64, u64)> {
+    let mut unreadable = Vec::new();
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = offset + done as u64;
+        let rest = &mut buf[done..];
+        let read = match read(system, space, at, rest) {
+            Ok(()) => rest.len(),
+            Err(MemoryError::Unmapped { offset: stop }) => (stop - at) as usize,
+            Err(MemoryError::ReadOnly) => unreachable!("reads are never refused as read-only"),
+        };
+        done += read;
+        if done == buf.len() {
+            break;
+        }
+        // Not memory: device registers to the end of the page, a byte at a time.
+        let at = offset + done as u64;
+        let page_end = ((at / PAGE + 1) * PAGE).min(offset + buf.len() as u64);
+        let paddr = (space == AddressSpace::EeVirtual && at < FOUR_GIB)
+            .then(|| system.ee.physical_address(at as u32))
+            .flatten();
+        for b in at..page_end {
+            let byte = paddr.and_then(|p| system.bus.peek_io_byte(p + (b - at) as u32));
+            let i = b - offset;
+            buf[i as usize] = byte.unwrap_or(0);
+            if byte.is_none() {
+                match unreadable.last_mut() {
+                    Some((start, len)) if *start + *len == i => *len += 1,
+                    _ => unreadable.push((i, 1)),
+                }
+            }
+        }
+        done = (page_end - offset) as usize;
+    }
+    unreadable
+}
+
 fn read_ee_virtual(system: &System, offset: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
     let mut done = 0usize;
     while done < buf.len() {
@@ -309,5 +356,26 @@ mod tests {
         let err = copy_out(6, &mut buf, 10, |_| 1).unwrap_err();
         assert_eq!(err, MemoryError::Unmapped { offset: 10 });
         assert_eq!(buf, [1, 1, 1, 1, 0xaa, 0xaa, 0xaa, 0xaa], "readable bytes were read");
+    }
+
+    #[test]
+    fn peeks_device_registers_and_reports_gaps() {
+        let mut image = vec![0; BIOS_SIZE];
+        image[0] = 1;
+        let mut system = System::new(ps2_system::Bios::new(image).unwrap());
+        system.bus.write32(0x1000_e000, 1); // D_CTRL.DMAE
+        let mut buf = [0xaa; 8];
+        let gaps = peek(&mut system, AddressSpace::EeVirtual, 0xb000_e000, &mut buf);
+        assert_eq!(buf[..4], [1, 0, 0, 0], "D_CTRL through KSEG1");
+        assert_eq!(gaps, [(4, 4)], "nothing between D_CTRL and D_STAT");
+
+        let mut ram = [0xaa; 4];
+        let gaps = peek(&mut system, AddressSpace::EeRam, 0x1ff_fffe, &mut ram);
+        assert_eq!((ram, gaps), ([0, 0, 0, 0], vec![(2, 2)]), "past the end of RAM");
+
+        let mut fifo = [0xaa; 0x2000];
+        let gaps = peek(&mut system, AddressSpace::EeVirtual, 0x1000_6000, &mut fifo);
+        assert_eq!(gaps, [(0, 0x2000)], "FIFOs are not peeked");
+        assert!(fifo.iter().all(|&b| b == 0));
     }
 }
