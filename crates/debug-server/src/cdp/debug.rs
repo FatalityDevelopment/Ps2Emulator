@@ -223,7 +223,7 @@ fn point(id: u64) -> Result<PointId, Status> {
     u32::try_from(id).map(PointId).map_err(|_| Status::not_found(format!("no breakpoint {id}")))
 }
 
-/// One read: the bytes, with what could not be read zeroed and reported.
+/// One read: the bytes, with device registers peeked and what could not be read zeroed and reported.
 fn read(
     system: &mut ps2_system::System,
     space: AddressSpace,
@@ -231,16 +231,10 @@ fn read(
     length: u64,
 ) -> cdp::ReadMemoryReply {
     let mut data = vec![0; length as usize];
-    let mut unreadable = Vec::new();
-    match space::read(system, space, address, &mut data) {
-        Ok(()) => {}
-        Err(MemoryError::Unmapped { offset }) => {
-            let from = offset.saturating_sub(address).min(length);
-            data[from as usize..].fill(0);
-            unreadable.push(cdp::ByteSpan { offset: from, length: length - from });
-        }
-        Err(MemoryError::ReadOnly) => unreachable!("reads are never refused as read-only"),
-    }
+    let unreadable = space::peek(system, space, address, &mut data)
+        .into_iter()
+        .map(|(offset, length)| cdp::ByteSpan { offset, length })
+        .collect();
     cdp::ReadMemoryReply { data, unreadable }
 }
 
@@ -255,7 +249,7 @@ fn checked_range(range: Option<cdp::AddressRange>) -> Result<(AddressSpace, u64,
 #[tonic::async_trait]
 impl Memory for Cdp {
     async fn read(&self, request: Request<cdp::ReadMemoryRequest>) -> Reply<cdp::ReadMemoryReply> {
-        // Every read is side-effect free here: device registers are not reachable through these spaces.
+        // Every read is a peek: device registers are read without side effects.
         let (space, address, length) = checked_range(request.into_inner().range)?;
         let reply = self.0.host.call(move |system, _| read(system, space, address, length)).await?;
         Ok(Response::new(reply))

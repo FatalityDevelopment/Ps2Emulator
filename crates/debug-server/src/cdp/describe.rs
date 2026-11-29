@@ -1,12 +1,14 @@
 //! What `Target.Describe` says about the PS2: its CPUs and their registers,
 //! its memory spaces, the screen and the controller ports.
 
+use ps2_analysis::hardware::{self, Access};
 use ps2_debug::{AddressSpace, EeRegisters, IopRegisters, Register as Engine};
 use ps2_system::System;
 
 use crate::cdp_proto::{
-    self as cdp, InputControl, InputControlKind, InputDevice, InputPort, MemorySpace, Region,
-    RegionKind, Register, RegisterGroup, RegisterKind, Screen, SpaceKind,
+    self as cdp, Bitfield, InputControl, InputControlKind, InputDevice, InputPort, IoAccess,
+    IoRegister, MemorySpace, Region, RegionKind, Register, RegisterGroup, RegisterKind, Screen,
+    SpaceKind,
 };
 
 /// CPU ids.
@@ -220,8 +222,68 @@ fn region(id: &str, name: &str, start: u64, length: u64, kind: RegionKind, view:
     }
 }
 
-/// The parts of the EE's virtual address space the debugger reaches (device registers are not readable
-/// through it).
+/// A hardware block's registers, as CDP describes them.
+fn io_registers(block: &hardware::Block) -> Vec<IoRegister> {
+    block
+        .registers
+        .iter()
+        .map(|r| IoRegister {
+            name: r.name.into(),
+            address: r.address.into(),
+            bits: r.bits.into(),
+            access: match r.access {
+                Access::ReadWrite => IoAccess::ReadWrite,
+                Access::ReadOnly => IoAccess::ReadOnly,
+                Access::WriteOnly => IoAccess::WriteOnly,
+            }
+            .into(),
+            reset_value: None,
+            description: r.description.into(),
+            fields: r
+                .fields
+                .iter()
+                .map(|f| Bitfield {
+                    name: f.name.into(),
+                    lsb: f.lsb.into(),
+                    width: f.width.into(),
+                    description: f.description.into(),
+                    values: f.values.iter().map(|&(v, name)| (v, name.into())).collect(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The EE's device registers, by physical address: its I/O window and the GS's privileged registers,
+/// each holding its hardware blocks.
+fn ee_hardware() -> Vec<Region> {
+    let window = |id: &str, name: &str, start: u64, length: u64, description: &str| Region {
+        description: description.into(),
+        children: hardware::EE_BLOCKS
+            .iter()
+            .filter(|b| (start..start + length).contains(&u64::from(b.start)))
+            .map(|b| Region {
+                description: b.description.into(),
+                io_registers: io_registers(b),
+                ..region(b.id, b.name, b.start.into(), b.length.into(), RegionKind::Io, "physical")
+            })
+            .collect(),
+        ..region(id, name, start, length, RegionKind::Io, "physical")
+    };
+    vec![
+        window("ee-io", "EE hardware", 0x1000_0000, 0x1_0000, "EE device registers"),
+        window(
+            "gs-priv",
+            "GS privileged registers",
+            0x1200_0000,
+            0x2000,
+            "GS registers the EE reaches",
+        ),
+    ]
+}
+
+/// The parts of the EE's virtual address space the debugger reaches: memories, and device registers
+/// (peeked).
 fn ee_regions(system: &System) -> Vec<Region> {
     let ram = AddressSpace::EeRam.size(system);
     let bios = AddressSpace::Bios.size(system);
@@ -284,6 +346,9 @@ fn ee_regions(system: &System) -> Vec<Region> {
             AddressSpace::Bios,
         ),
     ]
+    .into_iter()
+    .chain(ee_hardware())
+    .collect()
 }
 
 pub(crate) fn spaces(system: &System) -> Vec<MemorySpace> {
@@ -568,6 +633,20 @@ mod tests {
                 assert_eq!(iop_group_of(&register.id), group.id, "IOP {}", register.id);
             }
         }
+    }
+
+    #[test]
+    fn describes_the_ee_hardware_registers() {
+        let spaces = spaces(&system());
+        let ee = spaces.iter().find(|s| s.id == space_id(AddressSpace::EeVirtual)).unwrap();
+        let io = ee.regions.iter().find(|r| r.id == "ee-io").unwrap();
+        let dmac = io.children.iter().find(|r| r.id == "dmac").unwrap();
+        let stat = dmac.io_registers.iter().find(|r| r.name == "D_STAT").unwrap();
+        assert_eq!((stat.address, stat.bits), (0x1000_e010, 32));
+        assert!(stat.fields.iter().any(|f| f.name == "CIM" && f.lsb == 16 && f.width == 10));
+        let gs = ee.regions.iter().find(|r| r.id == "gs-priv").unwrap();
+        let csr = gs.children.iter().flat_map(|b| &b.io_registers).find(|r| r.name == "GS_CSR");
+        assert_eq!(csr.map(|r| r.bits), Some(64));
     }
 
     #[test]
