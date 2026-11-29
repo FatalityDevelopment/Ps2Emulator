@@ -45,7 +45,7 @@ fn system() -> System {
 }
 
 fn iop(system: &mut System) -> IopBus<'_> {
-    IopBus { bus: &mut system.bus, now: 0 }
+    IopBus { bus: &mut system.bus, now: 0, pc: 0 }
 }
 
 #[test]

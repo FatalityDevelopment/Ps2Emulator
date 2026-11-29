@@ -30,11 +30,11 @@ fn system() -> System {
 }
 
 fn iop_write(system: &mut System, addr: u32, value: u32) {
-    ps2_iop::Bus::write32(&mut IopBus { bus: &mut system.bus, now: 0 }, addr, value);
+    ps2_iop::Bus::write32(&mut IopBus { bus: &mut system.bus, now: 0, pc: 0 }, addr, value);
 }
 
 fn iop_read(system: &mut System, addr: u32) -> u32 {
-    ps2_iop::Bus::read32(&mut IopBus { bus: &mut system.bus, now: 0 }, addr)
+    ps2_iop::Bus::read32(&mut IopBus { bus: &mut system.bus, now: 0, pc: 0 }, addr)
 }
 
 fn ee_tag(qwc: u32, id: u32, addr: u32) -> [u32; 2] {
@@ -196,7 +196,7 @@ fn cdvd_read_lands_in_iop_ram_through_dma() {
     iop_write(&mut system, DMA3 + 8, 0x0100_0000);
 
     // CdRead: LSN 5, 2 sectors, mode 0 (2048-byte blocks).
-    let mut iop = IopBus { bus: &mut system.bus, now: 0 };
+    let mut iop = IopBus { bus: &mut system.bus, now: 0, pc: 0 };
     let params = [5u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
     for byte in params.into_iter().chain([0, 0, 0]) {
         ps2_iop::Bus::write8(&mut iop, CDVD + 0x05, byte);
@@ -229,7 +229,7 @@ fn spu2_dma_fills_sound_ram_and_fires_irqa() {
     for k in 0..16u32 {
         system.bus.iop_ram.write(0x5000 + 2 * k, (0x100 + k as u16).to_le_bytes());
     }
-    let mut iop = IopBus { bus: &mut system.bus, now: 0 };
+    let mut iop = IopBus { bus: &mut system.bus, now: 0, pc: 0 };
     let spu2_write = |iop: &mut IopBus<'_>, offset: u32, value: u16| {
         ps2_iop::Bus::write16(iop, SPU2 + CORE1 + offset, value);
     };
@@ -259,6 +259,7 @@ fn spu2_dma_fills_sound_ram_and_fires_irqa() {
     assert_eq!(iop_read(&mut system, DMA7), 0x5020, "MADR past the data");
     assert_ne!(iop_read(&mut system, DICR2) & (1 << 24), 0, "channel 7 flagged");
     assert_eq!(system.bus.iop_intc.stat() & spu2_bit, spu2_bit);
-    let irqinfo = ps2_iop::Bus::read16(&mut IopBus { bus: &mut system.bus, now: 0 }, SPU2 + 0x7c2);
+    let irqinfo =
+        ps2_iop::Bus::read16(&mut IopBus { bus: &mut system.bus, now: 0, pc: 0 }, SPU2 + 0x7c2);
     assert_eq!(irqinfo, 4 << 1, "core 1 IRQ flagged");
 }

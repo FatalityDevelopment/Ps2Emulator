@@ -11,7 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ps2_ee::EeError;
-use ps2_system::System;
+use ps2_system::{
+    System,
+    iop_access::{IopAccessLog, IopAccessRange},
+};
 
 use crate::{
     Breakpoint, BreakpointSpec, ClientId, Event, EventQueue, PointId, StopReason, WatchHit,
@@ -112,7 +115,7 @@ impl Debugger {
         !self.by_address.is_empty()
             || !self.run_to.is_empty()
             || !self.watches.is_empty()
-            || !self.traces.is_empty()
+            || self.traces.values().any(|(_, t)| t.needs_ee_steps())
     }
 
     /// Arms a trace owned by `owner`.
@@ -128,8 +131,10 @@ impl Debugger {
         self.traces.get(&id).map(|(_, t)| t)
     }
 
-    /// Disarms a trace and hands over what it recorded.
-    pub fn stop_trace(&mut self, id: TraceId) -> Option<Trace> {
+    /// Disarms a trace and hands over what it recorded, with the IOP
+    /// accesses the bus logged since the last run.
+    pub fn stop_trace(&mut self, system: &mut System, id: TraceId) -> Option<Trace> {
+        self.take_iop_log(system);
         self.traces.remove(&id).map(|(_, t)| t)
     }
 
@@ -169,6 +174,44 @@ impl Debugger {
     /// Runs up to `cycles` EE cycles unless paused, stopping (and pausing)
     /// where clients asked. An emulation error pauses too, and is returned.
     pub fn run(&mut self, system: &mut System, cycles: u64) -> Result<(), EeError> {
+        self.arm_iop_log(system);
+        let result = self.run_armed(system, cycles);
+        self.take_iop_log(system);
+        result
+    }
+
+    /// Has the bus log the IOP accesses the traces ask for (and nothing
+    /// when none do).
+    fn arm_iop_log(&mut self, system: &mut System) {
+        let ranges: Vec<IopAccessRange> = self
+            .traces
+            .values()
+            .flat_map(|(_, t)| &t.spec().iop_accesses)
+            .map(|a| IopAccessRange { range: a.range.clone(), reads: a.reads, writes: a.writes })
+            .collect();
+        let current = system.bus.iop_access_log.as_deref().map(IopAccessLog::ranges);
+        if current.unwrap_or_default() == ranges.as_slice() {
+            return;
+        }
+        // Ranges changed: what the old log holds goes to the traces first.
+        self.take_iop_log(system);
+        system.bus.iop_access_log =
+            (!ranges.is_empty()).then(|| Box::new(IopAccessLog::new(ranges)));
+    }
+
+    /// Gives the traces what the bus logged since last time.
+    fn take_iop_log(&mut self, system: &mut System) {
+        let Some(log) = system.bus.iop_access_log.as_deref_mut() else { return };
+        let (accesses, lost) = log.take();
+        if accesses.is_empty() && lost == 0 {
+            return;
+        }
+        for (_, trace) in self.traces.values_mut() {
+            trace.iop_accesses(&accesses, lost);
+        }
+    }
+
+    fn run_armed(&mut self, system: &mut System, cycles: u64) -> Result<(), EeError> {
         if self.paused {
             return Ok(());
         }
@@ -230,7 +273,7 @@ impl Debugger {
     /// exist. Logged hits become events; the first breaking hit is
     /// returned.
     fn step_one(&mut self, system: &mut System) -> Result<Option<StopReason>, EeError> {
-        if !self.traces.is_empty() {
+        if self.traces.values().any(|(_, t)| t.needs_ee_steps()) {
             return self.step_traced(system);
         }
         if self.watches.is_empty() {

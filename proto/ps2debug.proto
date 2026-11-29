@@ -1091,6 +1091,10 @@ message StartTraceRequest {
   uint32 limit = 7;
   // Stop by itself after this many fields (0: when asked).
   uint32 fields = 8;
+  // The IOP's loads and stores to device registers to log (IOP addresses,
+  // any KSEG alias; RAM, the boot ROM and the scratchpad are never logged).
+  // Unlike the rest, these do not slow the EE down.
+  repeated AccessFilter iop_accesses = 9;
 }
 
 message TraceRef {
@@ -1144,6 +1148,9 @@ message AccessRecord {
   uint32 size = 3;
   bool write = 4;
   U128 value = 5;
+  // Made by the IOP (an `iop_accesses` record): `pc` and `address` are IOP
+  // addresses.
+  bool iop = 6;
 }
 
 message TraceRecord {

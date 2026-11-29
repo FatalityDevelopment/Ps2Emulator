@@ -16,6 +16,7 @@ pub(crate) mod describe;
 mod media;
 pub(crate) mod modules;
 pub(crate) mod storage;
+mod trace;
 
 use std::sync::atomic::Ordering;
 
@@ -42,6 +43,7 @@ use crate::{
         session_server::{Session, SessionServer},
         storage_server::StorageServer,
         target_server::{Target, TargetServer},
+        trace_server::TraceServer,
     },
     convert::debug_error,
     proto,
@@ -68,7 +70,7 @@ macro_rules! limited {
 }
 
 /// The CDP services served, for `Hello`.
-const SERVICES: [&str; 12] = [
+const SERVICES: [&str; 13] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -81,12 +83,13 @@ const SERVICES: [&str; 12] = [
     "consoledbg.v1.Cheats",
     "consoledbg.v1.Storage",
     "consoledbg.v1.Modules",
+    "consoledbg.v1.Trace",
 ];
 
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols stay in
 /// `ps2debug.v1` for now, so `symbols` is not claimed.
-const CAPABILITIES: [&str; 14] = [
+const CAPABILITIES: [&str; 15] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -101,6 +104,7 @@ const CAPABILITIES: [&str; 14] = [
     "storage.create",
     "storage.hot-swap",
     "modules",
+    "trace.access",
 ];
 
 /// The cheat format the patch engine applies: PS2 raw (decrypted) codes.
@@ -120,7 +124,8 @@ impl Cdp {
             .add_service(limited!(InputServer, self.clone()))
             .add_service(limited!(CheatsServer, self.clone()))
             .add_service(limited!(StorageServer, self.clone()))
-            .add_service(limited!(ModulesServer, self));
+            .add_service(limited!(ModulesServer, self.clone()))
+            .add_service(limited!(TraceServer, self));
     }
 
     fn fields(&self) -> u64 {
