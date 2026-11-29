@@ -151,6 +151,9 @@ pub struct SystemBus {
     /// IOP cache control register (`0xfffe_0130`).
     pub(crate) iop_cache_control: u32,
     pub(crate) iop_unhandled: UnhandledLog,
+    /// The IOP's device register accesses, recorded while a debugger trace
+    /// asks for them (see [`crate::iop_access`]).
+    pub iop_access_log: Option<Box<crate::iop_access::IopAccessLog>>,
     /// Text printed by IOP modules (`Kprintf`, stdout writes).
     pub iop_console: crate::iop_console::IopConsole,
     /// DEV9: the expansion-bay network adapter (absent until a network
@@ -209,6 +212,7 @@ impl SystemBus {
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
+            iop_access_log: None,
             iop_console: crate::iop_console::IopConsole::default(),
             dev9: Dev9::new(),
         }

@@ -1,17 +1,22 @@
-//! Traces: what the EE does while it runs, recorded inside the run loop.
+//! Traces: what the EE does while it runs, recorded inside the run loop,
+//! and the IOP's device register accesses.
 //!
 //! A [`Trace`] keeps, as asked: which instructions ran (coverage), calls
 //! with their arguments, returns, taken branches and jumps, every
-//! instruction, and loads and stores to chosen ranges ("who writes this").
-//! Records are bounded; coverage is not (a bit per RAM word). While a
-//! trace is armed the debugger runs the interpreter one instruction at a
-//! time, as it does for breakpoints, so traces cost nothing otherwise.
+//! instruction, loads and stores to chosen ranges ("who writes this"), and
+//! the IOP's loads and stores to device registers in chosen ranges ("every
+//! instruction touching the CDVD S-command registers"). Records are
+//! bounded; coverage is not (a bit per RAM word). While a trace records
+//! anything of the EE's the debugger runs the interpreter one instruction
+//! at a time, as it does for breakpoints, so traces cost nothing otherwise;
+//! IOP accesses are recorded by the bus at full speed (see
+//! [`ps2_system::iop_access`]).
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use ps2_analysis::usage::{Flow, usage};
-use ps2_system::{AccessObserver, bus::RAM_SIZE};
+use ps2_system::{AccessObserver, bus::RAM_SIZE, iop_access::IopAccess};
 
 /// Identifies a trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,6 +51,9 @@ pub struct TraceSpec {
     pub instructions: bool,
     /// Loads and stores to these ranges.
     pub accesses: Vec<AccessRange>,
+    /// The IOP's loads and stores to device registers in these ranges (IOP
+    /// physical addresses).
+    pub iop_accesses: Vec<AccessRange>,
     /// Records to keep, at most (0: [`DEFAULT_RECORDS`]); later ones are
     /// counted, not kept.
     pub limit: usize,
@@ -87,6 +95,19 @@ pub enum Record {
     Instruction {
         /// Its address.
         pc: u32,
+    },
+    /// A load or store by the IOP to a device register.
+    IopAccess {
+        /// The IOP instruction that made it.
+        pc: u32,
+        /// IOP physical address.
+        address: u32,
+        /// Bytes.
+        size: u8,
+        /// A store.
+        write: bool,
+        /// What was read or written.
+        value: u32,
     },
     /// A load or store.
     Access {
@@ -239,6 +260,39 @@ impl Trace {
     /// Whether it needs to see bus accesses.
     pub(crate) fn watches_accesses(&self) -> bool {
         !self.spec.accesses.is_empty()
+    }
+
+    /// Whether it records anything of the EE's, which needs the EE run an
+    /// instruction at a time.
+    pub(crate) fn needs_ee_steps(&self) -> bool {
+        let s = &self.spec;
+        s.coverage || s.calls || s.branches || s.instructions || !s.accesses.is_empty()
+    }
+
+    /// IOP accesses the bus logged (for every trace's ranges), and how many
+    /// it could not keep: this trace keeps those in its own ranges.
+    pub(crate) fn iop_accesses(&mut self, accesses: &[IopAccess], lost: u64) {
+        if self.spec.iop_accesses.is_empty() {
+            return;
+        }
+        self.dropped += lost;
+        for a in accesses {
+            let end = a.address.saturating_add(u32::from(a.size));
+            let wanted = self.spec.iop_accesses.iter().any(|r| {
+                a.address < r.range.end
+                    && r.range.start < end
+                    && if a.write { r.writes } else { r.reads }
+            });
+            if wanted {
+                self.push(Record::IopAccess {
+                    pc: a.pc,
+                    address: a.address,
+                    size: a.size,
+                    write: a.write,
+                    value: a.value,
+                });
+            }
+        }
     }
 
     fn push(&mut self, record: Record) {

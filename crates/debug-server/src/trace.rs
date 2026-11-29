@@ -41,6 +41,13 @@ pub(crate) struct TraceState {
     kept: Mutex<BTreeMap<u32, Kept>>,
 }
 
+impl TraceState {
+    /// Notes a trace armed in the debugger in field `field`.
+    pub(crate) fn started(&self, id: u32, field: u64) {
+        lock(&self.running).insert(id, field);
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -64,7 +71,7 @@ fn info(
     }
 }
 
-fn kept(shared: &Shared, id: u32) -> Result<Arc<Trace>, Status> {
+pub(crate) fn kept(shared: &Shared, id: u32) -> Result<Arc<Trace>, Status> {
     let kept = lock(&shared.traces.kept);
     match kept.get(&id) {
         Some(k) => Ok(Arc::clone(&k.trace)),
@@ -92,14 +99,25 @@ fn record_to_wire(record: &Record) -> proto::TraceRecord {
             size: u32::from(size),
             write,
             value: Some(proto::U128 { lo: value as u64, hi: (value >> 64) as u64 }),
+            iop: false,
         }),
+        Record::IopAccess { pc, address, size, write, value } => {
+            Kind::Access(proto::AccessRecord {
+                pc,
+                address,
+                size: u32::from(size),
+                write,
+                value: Some(proto::U128 { lo: u64::from(value), hi: 0 }),
+                iop: true,
+            })
+        }
     };
     proto::TraceRecord { kind: Some(kind) }
 }
 
 /// Stops a running trace and keeps it; its indirect calls and jumps go
 /// into the index's references.
-async fn stop(service: &Service, id: u32) -> Result<proto::TraceInfo, Status> {
+pub(crate) async fn stop(service: &Service, id: u32) -> Result<proto::TraceInfo, Status> {
     let Some(start_field) = lock(&service.shared.traces.running).get(&id).copied() else {
         let kept = lock(&service.shared.traces.kept);
         return match kept.get(&id) {
@@ -109,7 +127,7 @@ async fn stop(service: &Service, id: u32) -> Result<proto::TraceInfo, Status> {
     };
     let trace = service
         .host
-        .call(move |_, debugger| debugger.stop_trace(TraceId(id)))
+        .call(move |system, debugger| debugger.stop_trace(system, TraceId(id)))
         .await?
         .ok_or_else(|| Status::not_found(format!("trace {id} has gone (its client left)")))?;
     let end_field = service.shared.fields.load(Ordering::Relaxed).max(start_field + 1);
@@ -146,6 +164,17 @@ fn physical(
     })
 }
 
+/// `[address, address + length)` (IOP, any KSEG alias) as IOP physical
+/// addresses.
+pub(crate) fn iop_physical(filter: &proto::AccessFilter) -> AccessRange {
+    let start = filter.address & 0x1fff_ffff;
+    AccessRange {
+        range: start..start.saturating_add(filter.length.max(1)),
+        reads: filter.reads,
+        writes: filter.writes || !filter.reads,
+    }
+}
+
 #[tonic::async_trait]
 impl TraceService for Service {
     async fn start(&self, request: Request<proto::StartTraceRequest>) -> Reply<proto::TraceInfo> {
@@ -159,12 +188,14 @@ impl TraceService for Service {
                     .iter()
                     .map(|f| physical(system, f))
                     .collect::<Result<Vec<_>, _>>()?;
+                let iop_accesses = r.iop_accesses.iter().map(iop_physical).collect();
                 let spec = TraceSpec {
                     coverage: r.coverage,
                     calls: r.calls,
                     branches: r.branches,
                     instructions: r.instructions,
                     accesses,
+                    iop_accesses,
                     limit: r.limit as usize,
                 };
                 Ok::<_, Status>(debugger.start_trace(spec, ClientId(r.client)).0)

@@ -313,7 +313,7 @@ impl System {
                 self.bus.iop_lines_dirty = false;
             }
             let now = self.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
-            let mut bus = IopBus { bus: &mut self.bus, now };
+            let mut bus = IopBus { bus: &mut self.bus, now, pc: self.iop.pc() };
             if std::mem::take(&mut idle) {
                 let left = target - self.iop.cycles();
                 if self.iop.skip_idle(&mut bus, left) != 0 {

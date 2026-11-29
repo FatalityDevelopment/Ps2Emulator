@@ -13,6 +13,7 @@ pub mod elf;
 pub mod gif;
 mod gif_dma;
 pub mod intc;
+pub mod iop_access;
 pub mod iop_bus;
 pub mod iop_console;
 pub mod iop_dma;
