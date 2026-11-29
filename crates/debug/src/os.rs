@@ -204,7 +204,7 @@ fn iop_module_list(system: &mut System) -> Option<u32> {
     Some(core + 0x10)
 }
 
-/// The IOP's loaded modules, first loaded last.
+/// The IOP's loaded modules, in load order (`sysmem` first).
 pub fn iop_modules(system: &mut System) -> Vec<Module> {
     let Some(list) = iop_module_list(system) else { return Vec::new() };
     let mut modules = Vec::new();

@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tonic::{service::Routes, transport::server::TcpIncoming};
 
 use crate::{
+    cdp::modules::{MODULE_CHECK_FIELDS, module_id},
     convert,
     host::{Host, Job, Shared},
     proto::{self, console_text::Source},
@@ -197,9 +198,13 @@ impl Server {
     }
 
     /// Counts a finished field and, while `Frames` streams are open,
-    /// captures the displayed frame for them.
+    /// captures the displayed frame for them. While clients follow events,
+    /// now and then reports IOP modules loaded and unloaded.
     pub fn field_done(&self, system: &mut System) {
         let field = self.shared.fields.fetch_add(1, Ordering::Relaxed) + 1;
+        if field % MODULE_CHECK_FIELDS == 0 {
+            self.check_modules(system);
+        }
         if self.shared.frame_subscribers.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -211,6 +216,18 @@ impl Server {
                 field,
             };
             self.shared.frames.send_replace(Some(Arc::new(image)));
+        }
+    }
+
+    fn check_modules(&self, system: &mut System) {
+        let mut watch = self.shared.module_watch.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.shared.modules.receiver_count() == 0 {
+            watch.reset();
+            return;
+        }
+        let ids = ps2_debug::os::iop_modules(system).iter().map(module_id).collect();
+        for event in watch.check(ids) {
+            let _ = self.shared.modules.send(event);
         }
     }
 
