@@ -138,14 +138,19 @@ impl IopTimers {
 
     /// Reads a register; reading `MODE` clears its flags and re-arms the IRQ.
     pub(crate) fn read(&mut self, n: usize, register: u32, now: u64) -> u32 {
-        let timer = &mut self.timers[n];
+        let value = self.peek(n, register, now);
+        if register == 0x4 {
+            self.timers[n].rearm();
+        }
+        value
+    }
+
+    /// A register as a read returns it, without re-arming `MODE`.
+    pub(crate) fn peek(&self, n: usize, register: u32, now: u64) -> u32 {
+        let timer = &self.timers[n];
         match register {
             0x0 => (timer.counter.count_at(now) % Timer::limit(n)) as u32,
-            0x4 => {
-                let mode = timer.mode;
-                timer.rearm();
-                mode
-            }
+            0x4 => timer.mode,
             0x8 => timer.target as u32,
             _ => 0,
         }

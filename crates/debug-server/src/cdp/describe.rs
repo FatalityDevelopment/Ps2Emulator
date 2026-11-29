@@ -187,6 +187,7 @@ pub(crate) fn space_id(space: AddressSpace) -> &'static str {
         AddressSpace::Vu1Code => "vu1-code",
         AddressSpace::Vu1Data => "vu1-data",
         AddressSpace::GsLocal => "gs-vram",
+        AddressSpace::IopBus => "iop",
     }
 }
 
@@ -207,6 +208,7 @@ fn space_name(space: AddressSpace) -> &'static str {
         AddressSpace::Vu1Code => "VU1 micro memory",
         AddressSpace::Vu1Data => "VU1 data memory",
         AddressSpace::GsLocal => "GS local memory",
+        AddressSpace::IopBus => "IOP (physical addresses)",
     }
 }
 
@@ -256,17 +258,22 @@ fn io_registers(block: &hardware::Block) -> Vec<IoRegister> {
 
 /// The EE's device registers, by physical address: its I/O window and the GS's privileged registers,
 /// each holding its hardware blocks.
+/// A hardware block as a region holding its registers.
+fn block_region(b: &hardware::Block) -> Region {
+    Region {
+        description: b.description.into(),
+        io_registers: io_registers(b),
+        ..region(b.id, b.name, b.start.into(), b.length.into(), RegionKind::Io, "physical")
+    }
+}
+
 fn ee_hardware() -> Vec<Region> {
     let window = |id: &str, name: &str, start: u64, length: u64, description: &str| Region {
         description: description.into(),
         children: hardware::EE_BLOCKS
             .iter()
             .filter(|b| (start..start + length).contains(&u64::from(b.start)))
-            .map(|b| Region {
-                description: b.description.into(),
-                io_registers: io_registers(b),
-                ..region(b.id, b.name, b.start.into(), b.length.into(), RegionKind::Io, "physical")
-            })
+            .map(block_region)
             .collect(),
         ..region(id, name, start, length, RegionKind::Io, "physical")
     };
@@ -280,6 +287,41 @@ fn ee_hardware() -> Vec<Region> {
             "GS registers the EE reaches",
         ),
     ]
+}
+
+/// The IOP's physical address space: its memories, then each hardware block with its registers (peeked).
+fn iop_regions(system: &System) -> Vec<Region> {
+    let ram = AddressSpace::IopRam.size(system);
+    let bios = AddressSpace::Bios.size(system);
+    let mirror_of =
+        |of: AddressSpace| Some(cdp::Address { space: space_id(of).into(), address: 0 });
+    let memories = [
+        Region {
+            mirror_of: mirror_of(AddressSpace::IopRam),
+            ..region("iop-ram", "IOP RAM", 0, ram, RegionKind::Mirror, "physical")
+        },
+        Region {
+            description: "IOP RAM again, every 2 MiB".into(),
+            mirror_of: mirror_of(AddressSpace::IopRam),
+            ..region(
+                "iop-ram-mirrors",
+                "IOP RAM (mirrors)",
+                ram,
+                0x80_0000 - ram,
+                RegionKind::Mirror,
+                "physical",
+            )
+        },
+        region("iop-scratchpad", "IOP scratchpad", 0x1f80_0000, 0x400, RegionKind::Ram, "physical"),
+        Region {
+            mirror_of: mirror_of(AddressSpace::Bios),
+            ..region("iop-bios", "Boot ROM", 0x1fc0_0000, bios, RegionKind::Mirror, "physical")
+        },
+    ];
+    let mut regions: Vec<Region> =
+        memories.into_iter().chain(hardware::IOP_BLOCKS.iter().map(block_region)).collect();
+    regions.sort_by_key(|r| r.start);
+    regions
 }
 
 /// The parts of the EE's virtual address space the debugger reaches: memories, and device registers
@@ -358,6 +400,7 @@ pub(crate) fn spaces(system: &System) -> Vec<MemorySpace> {
             let (kind, cpus, regions) = match space {
                 AddressSpace::EeVirtual => (SpaceKind::CpuBus, vec![EE.into()], ee_regions(system)),
                 AddressSpace::IopRam => (SpaceKind::Memory, vec![IOP.into()], Vec::new()),
+                AddressSpace::IopBus => (SpaceKind::CpuBus, vec![IOP.into()], iop_regions(system)),
                 AddressSpace::GsLocal => (SpaceKind::Memory, Vec::new(), Vec::new()),
                 _ => (SpaceKind::Memory, vec![EE.into()], Vec::new()),
             };
@@ -647,6 +690,15 @@ mod tests {
         let gs = ee.regions.iter().find(|r| r.id == "gs-priv").unwrap();
         let csr = gs.children.iter().flat_map(|b| &b.io_registers).find(|r| r.name == "GS_CSR");
         assert_eq!(csr.map(|r| r.bits), Some(64));
+
+        let iop = spaces.iter().find(|s| s.id == "iop").unwrap();
+        assert!(
+            iop.regions.windows(2).all(|w| w[0].start + w[0].length <= w[1].start),
+            "sorted, apart"
+        );
+        let cdvd = iop.regions.iter().find(|r| r.id == "cdvd").unwrap();
+        let status = cdvd.io_registers.iter().find(|r| r.name == "CDVD_STATUS").unwrap();
+        assert_eq!((status.address, status.bits), (0x1f40_200a, 8));
     }
 
     #[test]

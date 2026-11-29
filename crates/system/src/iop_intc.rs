@@ -62,10 +62,19 @@ impl IopIntc {
     /// Reads a register. Reading `I_CTRL` clears it (that is how the IOP
     /// kernel disables interrupts atomically).
     pub(crate) fn read(&mut self, addr: u32) -> Option<u32> {
+        let value = self.peek(addr);
+        if addr == I_CTRL {
+            self.ctrl = 0;
+        }
+        value
+    }
+
+    /// A register as a read returns it, without clearing `I_CTRL`.
+    pub(crate) fn peek(&self, addr: u32) -> Option<u32> {
         match addr {
             I_STAT => Some(self.stat),
             I_MASK => Some(self.mask),
-            I_CTRL => Some(std::mem::take(&mut self.ctrl)),
+            I_CTRL => Some(self.ctrl),
             _ => None,
         }
     }

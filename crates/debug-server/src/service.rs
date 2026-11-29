@@ -124,6 +124,7 @@ fn space_name(space: AddressSpace) -> &'static str {
         AddressSpace::Vu1Code => "VU1 micro memory",
         AddressSpace::Vu1Data => "VU1 data memory",
         AddressSpace::GsLocal => "GS local memory",
+        AddressSpace::IopBus => "IOP physical",
     }
 }
 

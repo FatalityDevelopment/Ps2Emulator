@@ -3,14 +3,16 @@
 //!
 //! An access names a space and an offset in it. Reads never have side
 //! effects. [`read`] reaches memories only: [`AddressSpace::EeVirtual`]
-//! maps RAM, the boot ROM, IOP RAM and the scratchpad. [`peek`] also
-//! reads the EE's device registers there, as they are, without a read's
-//! side effects (FIFOs and registers a read changes stay unreadable).
+//! maps RAM, the boot ROM, IOP RAM and the scratchpad, and
+//! [`AddressSpace::IopBus`] IOP RAM, the boot ROM and the IOP scratchpad.
+//! [`peek`] also reads the device registers in those two spaces, as they
+//! are, without a read's side effects (FIFOs and registers a read changes
+//! stay unreadable).
 
 use ps2_ee::Bus;
 use ps2_system::{
-    BIOS_SIZE, System,
-    bus::{BIOS_BASE, IOP_RAM_BASE, IOP_RAM_SIZE, RAM_SIZE},
+    BIOS_SIZE, EE_CYCLES_PER_IOP_CYCLE, System,
+    bus::{BIOS_BASE, IOP_RAM_BASE, IOP_RAM_SIZE, IOP_SCRATCHPAD_SIZE, RAM_SIZE},
 };
 
 /// Bytes the EE's virtual-to-physical mapping keeps contiguous: it never
@@ -20,6 +22,10 @@ const PAGE: u64 = 4096;
 const FOUR_GIB: u64 = 1 << 32;
 /// Size of GS local memory.
 const GS_LOCAL_SIZE: u64 = 4 * 1024 * 1024;
+/// IOP RAM is mirrored across the IOP's first 8 MiB.
+const IOP_RAM_WINDOW: u64 = 0x0080_0000;
+/// Where the IOP sees its scratchpad.
+const IOP_SCRATCHPAD_BASE: u64 = 0x1f80_0000;
 
 /// A memory a debugger can read and (mostly) write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +51,9 @@ pub enum AddressSpace {
     Vu1Data,
     /// GS local memory (4 MiB), raw, read-only.
     GsLocal,
+    /// The IOP's physical addresses: IOP RAM (mirrored over the first
+    /// 8 MiB), the boot ROM and the IOP scratchpad. Only RAM is writable.
+    IopBus,
 }
 
 /// Why a memory access could not complete.
@@ -72,7 +81,7 @@ impl std::error::Error for MemoryError {}
 
 impl AddressSpace {
     /// Every space.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::EeVirtual,
         Self::EeRam,
         Self::Scratchpad,
@@ -83,6 +92,7 @@ impl AddressSpace {
         Self::Vu1Code,
         Self::Vu1Data,
         Self::GsLocal,
+        Self::IopBus,
     ];
 
     /// The space's size in bytes on `system`.
@@ -99,6 +109,7 @@ impl AddressSpace {
             Self::Vu1Code => bus.vu[1].micro().len() as u64,
             Self::Vu1Data => bus.vu[1].data.len() as u64,
             Self::GsLocal => GS_LOCAL_SIZE,
+            Self::IopBus => FOUR_GIB,
         }
     }
 }
@@ -140,6 +151,9 @@ pub fn read(
     if space == AddressSpace::EeVirtual {
         return read_ee_virtual(system, offset, buf);
     }
+    if space == AddressSpace::IopBus {
+        return read_iop_bus(system, offset, buf);
+    }
     if space == AddressSpace::GsLocal {
         let words = system.bus.gs.memory().words();
         return copy_out(offset, buf, words.len() as u64 * 4, |at| {
@@ -156,7 +170,9 @@ pub fn read(
         AddressSpace::Vu0Data => &bus.vu[0].data,
         AddressSpace::Vu1Code => bus.vu[1].micro(),
         AddressSpace::Vu1Data => &bus.vu[1].data,
-        AddressSpace::EeVirtual | AddressSpace::GsLocal => unreachable!("handled above"),
+        AddressSpace::EeVirtual | AddressSpace::GsLocal | AddressSpace::IopBus => {
+            unreachable!("handled above")
+        }
     };
     copy_out(offset, buf, memory.len() as u64, |at| memory[at])
 }
@@ -206,11 +222,16 @@ pub fn peek(
         // Not memory: device registers to the end of the page, a byte at a time.
         let at = offset + done as u64;
         let page_end = ((at / PAGE + 1) * PAGE).min(offset + buf.len() as u64);
-        let paddr = (space == AddressSpace::EeVirtual && at < FOUR_GIB)
-            .then(|| system.ee.physical_address(at as u32))
-            .flatten();
+        let iop_now = system.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
+        let device = |b: u64| match space {
+            AddressSpace::EeVirtual => {
+                system.ee.physical_address(b as u32).and_then(|p| system.bus.peek_io_byte(p))
+            }
+            AddressSpace::IopBus => system.bus.peek_iop_io_byte(b as u32, iop_now),
+            _ => None,
+        };
         for b in at..page_end {
-            let byte = paddr.and_then(|p| system.bus.peek_io_byte(p + (b - at) as u32));
+            let byte = if b < FOUR_GIB { device(b) } else { None };
             let i = b - offset;
             buf[i as usize] = byte.unwrap_or(0);
             if byte.is_none() {
@@ -223,6 +244,34 @@ pub fn peek(
         done = (page_end - offset) as usize;
     }
     unreadable
+}
+
+/// The memory behind IOP physical `at`, and how many bytes of it follow.
+fn iop_backing(system: &System, at: u64) -> Option<&[u8]> {
+    let bus = &system.bus;
+    let within = |base: u64, size: usize| at.checked_sub(base).filter(|&o| o < size as u64);
+    if at < IOP_RAM_WINDOW {
+        Some(&bus.iop_ram.as_slice()[(at % IOP_RAM_SIZE as u64) as usize..])
+    } else if let Some(o) = within(u64::from(BIOS_BASE), BIOS_SIZE) {
+        Some(&bus.bios()[o as usize..])
+    } else {
+        within(IOP_SCRATCHPAD_BASE, IOP_SCRATCHPAD_SIZE)
+            .map(|o| &bus.iop_scratchpad.as_slice()[o as usize..])
+    }
+}
+
+fn read_iop_bus(system: &System, offset: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = offset + done as u64;
+        let Some(source) = iop_backing(system, at) else {
+            return Err(MemoryError::Unmapped { offset: at });
+        };
+        let run = source.len().min(buf.len() - done);
+        buf[done..done + run].copy_from_slice(&source[..run]);
+        done += run;
+    }
+    Ok(())
 }
 
 fn read_ee_virtual(system: &System, offset: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
@@ -260,6 +309,11 @@ pub fn write(
     match space {
         AddressSpace::Bios | AddressSpace::GsLocal => return Err(MemoryError::ReadOnly),
         AddressSpace::EeVirtual => return write_ee_virtual(system, offset, data),
+        AddressSpace::IopBus => {
+            // RAM only, through its mirrors.
+            let ram = system.bus.iop_ram.as_mut_slice();
+            return copy_in(offset, data, IOP_RAM_WINDOW, |at, byte| ram[at % IOP_RAM_SIZE] = byte);
+        }
         AddressSpace::EeRam => {
             return copy_in(offset, data, RAM_SIZE as u64, |at, byte| {
                 system.bus.write8(at as u32, byte);
@@ -377,5 +431,17 @@ mod tests {
         let gaps = peek(&mut system, AddressSpace::EeVirtual, 0x1000_6000, &mut fifo);
         assert_eq!(gaps, [(0, 0x2000)], "FIFOs are not peeked");
         assert!(fifo.iter().all(|&b| b == 0));
+
+        // The IOP side: RAM through a mirror, and I_MASK beside I_STAT.
+        system.bus.iop_ram.as_mut_slice()[0x10] = 0x5a;
+        let mut ram = [0; 1];
+        assert!(peek(&mut system, AddressSpace::IopBus, 0x20_0010, &mut ram).is_empty());
+        assert_eq!(ram, [0x5a], "IOP RAM mirrors every 2 MiB");
+        let mut intc = [0xaa; 12];
+        let gaps = peek(&mut system, AddressSpace::IopBus, 0x1f80_1070, &mut intc);
+        assert!(gaps.is_empty(), "I_STAT, I_MASK and I_CTRL all peek: {gaps:?}");
+        let mut cdvd = [0xaa; 2];
+        let gaps = peek(&mut system, AddressSpace::IopBus, 0x1f40_2009, &mut cdvd);
+        assert_eq!(gaps, [(0, 1)], "nothing at 0x1f402009, CDVD_STATUS at 0x1f40200a");
     }
 }
