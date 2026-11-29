@@ -214,6 +214,13 @@ impl Server {
         }
     }
 
+    /// The files of the cards in the memory card slots: set the one given at
+    /// launch, and save each card to its current file on exit (clients can
+    /// swap cards).
+    pub fn memcard_paths(&self) -> crate::MemcardPaths {
+        self.shared.memcards.clone()
+    }
+
     /// Fields counted by [`Server::field_done`].
     pub fn fields(&self) -> u64 {
         self.shared.fields.load(Ordering::Relaxed)

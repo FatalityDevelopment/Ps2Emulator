@@ -45,6 +45,7 @@ pub mod cdp_proto {
     tonic::include_proto!("consoledbg.v1");
 }
 
+pub use cdp::storage::{MemcardPaths, save_card};
 pub use server::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Server};
 pub use session::Session;
 pub use transport::{ExtraRoutes, Transport, TransportError, connect_lazy};
