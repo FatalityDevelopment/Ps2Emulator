@@ -143,6 +143,12 @@ fn run(args: &Args) -> Result<(), String> {
         Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
         None => None,
     };
+    // With a debug server, clients may swap memory cards: each card is saved
+    // to its own file on exit, not the slot-1 card to --memcard's.
+    let memcards = session.as_ref().map(debugging::memcard_paths);
+    if let (Some(paths), Some(path)) = (&memcards, &args.memcard) {
+        debugging::set_memcard_path(paths, 0, path);
+    }
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
@@ -169,8 +175,13 @@ fn run(args: &Args) -> Result<(), String> {
     } else {
         execute(&mut system, args);
     }
-    if let Some(path) = &args.memcard {
-        save_memcard(&system, path)?;
+    match &memcards {
+        Some(paths) => debugging::save_memcards(&system, paths)?,
+        None => {
+            if let Some(path) = &args.memcard {
+                save_memcard(&system, path)?;
+            }
+        }
     }
     if let Some(path) = &args.nvram {
         save_if_changed(path, system.bus.cdvd.nvram.data(), "NVRAM")?;

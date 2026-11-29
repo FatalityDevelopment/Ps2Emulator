@@ -42,6 +42,38 @@ pub(crate) fn run_mcp(attach: &str, readonly: bool) -> Result<(), String> {
     ps2_mcp::run_stdio(attach, readonly)
 }
 
+#[cfg(feature = "debug-server")]
+pub(crate) use ps2_debug_server::MemcardPaths;
+
+/// The files of the session's memory cards, which clients may swap.
+#[cfg(feature = "debug-server")]
+pub(crate) fn memcard_paths(session: &Session) -> MemcardPaths {
+    session.server.memcard_paths()
+}
+
+/// Records the file of the card in `port`.
+#[cfg(feature = "debug-server")]
+pub(crate) fn set_memcard_path(paths: &MemcardPaths, port: usize, path: &Path) {
+    paths.set(port, Some(path.to_path_buf()));
+}
+
+/// Saves each memory card to its current file, if it changed.
+#[cfg(feature = "debug-server")]
+pub(crate) fn save_memcards(
+    system: &ps2_system::System,
+    paths: &MemcardPaths,
+) -> Result<(), String> {
+    for port in 0..2 {
+        if let (Some(card), Some(path)) = (system.bus.sio2.memcard(port), paths.get(port))
+            && ps2_debug_server::save_card(&path, card.image())
+                .map_err(|e| format!("{}: {e}", path.display()))?
+        {
+            println!("memory card saved to {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 /// What `--port-file` holds, as the Console Debug Protocol asks of every
 /// emulator: the port (the address is the loopback interface or what
 /// `--debug-server` named), the process and the protocol versions served.
@@ -54,6 +86,29 @@ pub(crate) fn port_file_json(port: u16, pid: u32) -> String {
 
 #[cfg(not(feature = "debug-server"))]
 const NOT_BUILT: &str = "this ps2 was built without the `debug-server` feature";
+
+/// Stands in for the memory card paths; there is no session to have them.
+#[cfg(not(feature = "debug-server"))]
+#[derive(Debug)]
+pub(crate) enum MemcardPaths {}
+
+#[cfg(not(feature = "debug-server"))]
+pub(crate) fn memcard_paths(session: &Session) -> MemcardPaths {
+    match *session {}
+}
+
+#[cfg(not(feature = "debug-server"))]
+pub(crate) fn set_memcard_path(paths: &MemcardPaths, _port: usize, _path: &Path) {
+    match *paths {}
+}
+
+#[cfg(not(feature = "debug-server"))]
+pub(crate) fn save_memcards(
+    _system: &ps2_system::System,
+    paths: &MemcardPaths,
+) -> Result<(), String> {
+    match *paths {}
+}
 
 /// Stands in for the debug session; it cannot be created.
 #[cfg(not(feature = "debug-server"))]

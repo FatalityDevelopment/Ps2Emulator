@@ -46,6 +46,8 @@ pub(crate) struct Shared {
     pub(crate) traces: TraceState,
     /// Patches and held pad input.
     pub(crate) devices: DeviceState,
+    /// The files of the cards in the memory card slots.
+    pub(crate) memcards: crate::cdp::storage::MemcardPaths,
 }
 
 impl Shared {
@@ -62,6 +64,7 @@ impl Shared {
             search: SearchState::default(),
             traces: TraceState::default(),
             devices: DeviceState::default(),
+            memcards: crate::cdp::storage::MemcardPaths::default(),
         }
     }
 }
