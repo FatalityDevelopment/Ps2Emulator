@@ -5,7 +5,7 @@
 //! checked in one place. Without it, `--debug-server` and `ps2 mcp` are
 //! refused at run time and no networking code is linked in.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::Path};
 
 /// Default debug server address for `ps2 mcp --attach`.
 pub(crate) const DEFAULT_ATTACH: &str = "127.0.0.1:28100";
@@ -14,12 +14,21 @@ pub(crate) const DEFAULT_ATTACH: &str = "127.0.0.1:28100";
 pub(crate) use ps2_debug_server::Session;
 
 /// Starts a debug server on `addr`; with `mcp` (`Some(readonly)`) it
-/// also serves the HTTP MCP endpoint on the same port.
+/// also serves the HTTP MCP endpoint on the same port. With `port_file`,
+/// writes where it listens there (see [`port_file_json`]).
 #[cfg(feature = "debug-server")]
-pub(crate) fn start(addr: SocketAddr, mcp: Option<bool>) -> Result<Session, String> {
+pub(crate) fn start(
+    addr: SocketAddr,
+    mcp: Option<bool>,
+    port_file: Option<&Path>,
+) -> Result<Session, String> {
     let session = Session::start_with(addr, mcp.map(ps2_mcp::http_routes))
         .map_err(|e| format!("debug server on {addr}: {e}"))?;
     let local = session.server.local_addr();
+    if let Some(path) = port_file {
+        let json = port_file_json(local.port(), std::process::id());
+        std::fs::write(path, json).map_err(|e| format!("--port-file {}: {e}", path.display()))?;
+    }
     println!("debug server: listening on {local}");
     if mcp.is_some() {
         println!("MCP server: http://{local}{}", ps2_mcp::HTTP_PATH);
@@ -31,6 +40,16 @@ pub(crate) fn start(addr: SocketAddr, mcp: Option<bool>) -> Result<Session, Stri
 #[cfg(feature = "debug-server")]
 pub(crate) fn run_mcp(attach: &str, readonly: bool) -> Result<(), String> {
     ps2_mcp::run_stdio(attach, readonly)
+}
+
+/// What `--port-file` holds, as the Console Debug Protocol asks of every
+/// emulator: the port (the address is the loopback interface or what
+/// `--debug-server` named), the process and the protocol versions served.
+#[cfg(feature = "debug-server")]
+pub(crate) fn port_file_json(port: u16, pid: u32) -> String {
+    format!(
+        r#"{{"port":{port},"pid":{pid},"protocol":"1.0","emulator":"Ps2Emulator","services":["consoledbg.v1","ps2debug.v1"]}}"#
+    )
 }
 
 #[cfg(not(feature = "debug-server"))]
@@ -58,7 +77,11 @@ impl Session {
 }
 
 #[cfg(not(feature = "debug-server"))]
-pub(crate) fn start(_addr: SocketAddr, _mcp: Option<bool>) -> Result<Session, String> {
+pub(crate) fn start(
+    _addr: SocketAddr,
+    _mcp: Option<bool>,
+    _port_file: Option<&Path>,
+) -> Result<Session, String> {
     Err(format!("--debug-server: {NOT_BUILT}"))
 }
 
@@ -72,5 +95,13 @@ mod tests {
     #[test]
     fn the_default_attach_address_is_the_mcp_servers() {
         assert_eq!(super::DEFAULT_ATTACH, ps2_mcp::DEFAULT_ADDR);
+    }
+
+    #[test]
+    fn the_port_file_says_where_and_what_is_served() {
+        assert_eq!(
+            super::port_file_json(28100, 42),
+            r#"{"port":28100,"pid":42,"protocol":"1.0","emulator":"Ps2Emulator","services":["consoledbg.v1","ps2debug.v1"]}"#
+        );
     }
 }

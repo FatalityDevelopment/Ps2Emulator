@@ -69,7 +69,8 @@ macro_rules! limited {
 
 impl Service {
     pub(crate) fn routes(self) -> Routes {
-        Routes::builder()
+        let mut builder = Routes::builder();
+        builder
             .add_service(limited!(SessionServer, self.clone()))
             .add_service(limited!(ExecutionServer, self.clone()))
             .add_service(limited!(BreakpointsServer, self.clone()))
@@ -85,14 +86,14 @@ impl Service {
             .add_service(limited!(PatchesServer, self.clone()))
             .add_service(limited!(PadsServer, self.clone()))
             .add_service(limited!(NetworkServer, self.clone()))
-            .add_service(limited!(MediaServer, self))
-            .clone()
-            .routes()
+            .add_service(limited!(MediaServer, self.clone()));
+        crate::cdp::Cdp(self).add_routes(&mut builder);
+        builder.routes()
     }
 }
 
 /// Fully qualified names of the services, for `Hello`.
-const SERVICES: [&str; 16] = [
+pub(crate) const SERVICES: [&str; 16] = [
     "ps2debug.v1.Session",
     "ps2debug.v1.Execution",
     "ps2debug.v1.Breakpoints",

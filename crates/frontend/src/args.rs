@@ -8,7 +8,7 @@ pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
-            [--debug-server <port | address:port> [--mcp [--readonly]]]
+            [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
             [--debug-server <port | address:port> [--mcp [--readonly]]]
@@ -49,6 +49,9 @@ options:
                      serve the ps2debug protocol (proto/ps2debug.proto) to remote
                      debuggers; a bare port listens on 127.0.0.1. Runs until stopped
                      (or N steps). Off by default: without it nothing is served
+  --port-file <path> with --debug-server: once listening, write the port, process id and
+                     protocols served to <path> as JSON, so a launcher can pass port 0 and
+                     learn the port (the server speaks ps2debug and the Console Debug Protocol)
   --mcp              with --debug-server: also serve the MCP tools over streamable HTTP
                      at http://<address:port>/mcp, for MCP hosts that connect to a URL
   --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
@@ -113,6 +116,8 @@ pub(crate) struct Args {
     pub(crate) renderer: RendererChoice,
     /// `--debug-server`: where to serve the debug protocol.
     pub(crate) debug_server: Option<SocketAddr>,
+    /// `--port-file`: where to write the debug server's port once listening.
+    pub(crate) port_file: Option<PathBuf>,
     /// `--mcp`: serve the MCP tools over HTTP too; `Some(readonly)`.
     pub(crate) mcp_http: Option<bool>,
     /// `--network`: attach the network adapter.
@@ -147,6 +152,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut debug_server = None;
+    let mut port_file = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
 
@@ -184,6 +190,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--readonly" => readonly = true,
             "--mcp" => mcp = true,
             "--debug-server" => debug_server = Some(server_address(&value("--debug-server")?)?),
+            "--port-file" => port_file = Some(PathBuf::from(value("--port-file")?)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -209,6 +216,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let is_mcp = matches!(command, Command::Mcp { .. });
     if attach.is_some() && !is_mcp {
         return Err("--attach works with `mcp`".into());
+    }
+    if port_file.is_some() && debug_server.is_none() {
+        return Err("--port-file works with --debug-server".into());
     }
     if mcp && debug_server.is_none() {
         return Err("--mcp works with --debug-server".into());
@@ -272,6 +282,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         gs_inline,
         renderer,
         debug_server,
+        port_file,
         mcp_http: mcp.then_some(readonly),
         network,
     })
@@ -332,6 +343,7 @@ mod tests {
                 gs_inline: false,
                 renderer: RendererChoice::Default,
                 debug_server: None,
+                port_file: None,
                 mcp_http: None,
                 network: false,
             }
@@ -409,6 +421,11 @@ mod tests {
         assert!(parse_str("bios b.bin --debug-server 1 --trace 5").is_err());
         assert!(parse_str("bench --debug-server 1").is_err());
         assert_eq!(args.mcp_http, None);
+        assert_eq!(args.port_file, None);
+        let args = parse_str("bios b.bin --debug-server 0 --port-file p.json").unwrap();
+        assert_eq!(args.debug_server, Some("127.0.0.1:0".parse().unwrap()));
+        assert_eq!(args.port_file, Some(PathBuf::from("p.json")));
+        assert!(parse_str("bios b.bin --port-file p.json").is_err());
     }
 
     #[test]
