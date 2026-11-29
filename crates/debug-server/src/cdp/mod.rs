@@ -4,7 +4,7 @@
 //!
 //! CDP is self-describing (`Target.Describe` says what the console has),
 //! so a client written for it works here and for any other emulator. The
-//! PS2's deeper services (OS threads, IOP modules, the code index, network
+//! PS2's deeper services (OS threads, the code index, network
 //! capture) stay in `ps2debug.v1`, which Describe lists as an extension.
 //!
 //! [`Cdp`] wraps the `ps2debug` [`Service`] so the two protocols' traits
@@ -14,6 +14,7 @@
 mod debug;
 pub(crate) mod describe;
 mod media;
+pub(crate) mod modules;
 pub(crate) mod storage;
 
 use std::sync::atomic::Ordering;
@@ -36,6 +37,7 @@ use crate::{
         input_server::InputServer,
         media_server::MediaServer,
         memory_server::MemoryServer,
+        modules_server::ModulesServer,
         registers_server::RegistersServer,
         session_server::{Session, SessionServer},
         storage_server::StorageServer,
@@ -66,7 +68,7 @@ macro_rules! limited {
 }
 
 /// The CDP services served, for `Hello`.
-const SERVICES: [&str; 11] = [
+const SERVICES: [&str; 12] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -78,12 +80,13 @@ const SERVICES: [&str; 11] = [
     "consoledbg.v1.Input",
     "consoledbg.v1.Cheats",
     "consoledbg.v1.Storage",
+    "consoledbg.v1.Modules",
 ];
 
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols stay in
 /// `ps2debug.v1` for now, so `symbols` is not claimed.
-const CAPABILITIES: [&str; 13] = [
+const CAPABILITIES: [&str; 14] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -97,6 +100,7 @@ const CAPABILITIES: [&str; 13] = [
     "cheats.native",
     "storage.create",
     "storage.hot-swap",
+    "modules",
 ];
 
 /// The cheat format the patch engine applies: PS2 raw (decrypted) codes.
@@ -115,7 +119,8 @@ impl Cdp {
             .add_service(limited!(MediaServer, self.clone()))
             .add_service(limited!(InputServer, self.clone()))
             .add_service(limited!(CheatsServer, self.clone()))
-            .add_service(limited!(StorageServer, self));
+            .add_service(limited!(StorageServer, self.clone()))
+            .add_service(limited!(ModulesServer, self));
     }
 
     fn fields(&self) -> u64 {
@@ -357,9 +362,14 @@ impl Session for Cdp {
             Ok(text) => Ok(Some(console_event(&text))),
             Err(BroadcastStreamRecvError::Lagged(n)) => Err(n),
         });
+        let modules = BroadcastStream::new(shared.modules.subscribe()).map(|item| match item {
+            Ok(event) => Ok(Some(event::Kind::Module(event))),
+            Err(BroadcastStreamRecvError::Lagged(n)) => Err(n),
+        });
         let merged = debug
             .map(|r| r.map(|e| e.map(Either::Debug)))
-            .merge(console.map(|r| r.map(|e| e.map(Either::Console))));
+            .merge(console.map(|r| r.map(|e| e.map(Either::Console))))
+            .merge(modules.map(|r| r.map(|e| e.map(Either::Console))));
         let mut sequence = 0u64;
         let mut dropped = 0u64;
         let events = merged.filter_map(move |item| {
@@ -385,6 +395,8 @@ impl Session for Cdp {
     }
 }
 
+/// An event from the engine, or one already in CDP's form (console text,
+/// module loads).
 enum Either {
     Debug(proto::Event),
     Console(event::Kind),
