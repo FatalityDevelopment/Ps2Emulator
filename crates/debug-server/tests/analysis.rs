@@ -6,6 +6,7 @@ mod common;
 use common::{Emulator, MAIN};
 use std::time::Duration;
 
+use ps2_debug_server::cdp_proto::{self as cdp, code_client::CodeClient as CdpCodeClient};
 use ps2_debug_server::proto::{
     self, AddressSpace, HintLevel, IndexRegion, RefKind, SymbolKind,
     breakpoints_client::BreakpointsClient, code_client::CodeClient, event,
@@ -191,6 +192,20 @@ fn disassembly_hints_come_from_simulating_the_code() {
             hints(program.clone()).await,
             ["", "→ 0x80010000"],
             "running: t0 is not known, nor which way the branch goes"
+        );
+        let mut cdp_code = CdpCodeClient::new(channel.clone());
+        let request = cdp::DisassembleRequest {
+            cpu: "ee".into(),
+            address: Some(cdp::Address { space: "ee".into(), address: MAIN.into() }),
+            count: 2,
+            hints: cdp::HintLevel::Full.into(),
+            ..Default::default()
+        };
+        let lines = cdp_code.disassemble(request).await.unwrap().into_inner().instructions;
+        assert_eq!(
+            lines.iter().map(|l| l.hint.as_str()).collect::<Vec<_>>(),
+            ["", "→ 0x80010000"],
+            "CDP gives the same hints"
         );
         let given = proto::DisassembleRequest {
             address: CALLER,
