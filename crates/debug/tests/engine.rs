@@ -433,7 +433,16 @@ fn traces_record_iop_device_accesses_at_full_speed() {
     let trace = debugger.stop_trace(&mut system, id).unwrap();
     assert_eq!(
         trace.records(),
-        [Record::IopAccess { pc: 0x100c, address: 0x1f40_2016, size: 1, write: true, value: 3 }]
+        [Record::IopAccess {
+            pc: 0x100c,
+            address: 0x1f40_2016,
+            size: 1,
+            write: true,
+            value: 3,
+            code: IOP_PROGRAM[3],
+            module: None
+        }],
+        "no kernel, so no module"
     );
     debugger.run(&mut system, 100).unwrap();
     assert!(system.bus.iop_access_log.is_none(), "disarmed with the last trace");

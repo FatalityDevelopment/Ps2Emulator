@@ -25,8 +25,8 @@ use ps2_debug::AddressSpace;
 pub(crate) const MODULE_CHECK_FIELDS: u64 = 15;
 
 /// A module's id, stable while it stays loaded.
-pub(crate) fn module_id(m: &Module) -> String {
-    format!("iop:{}@{:#x}", m.name, m.text)
+pub(crate) fn module_id(name: &str, text: u32) -> String {
+    format!("iop:{name}@{text:#x}")
 }
 
 /// The modules seen last time, to tell what loaded and unloaded since.
@@ -67,7 +67,7 @@ fn to_wire(m: &Module) -> cdp::Module {
         })
         .collect();
     cdp::Module {
-        id: module_id(m),
+        id: module_id(&m.name, m.text),
         name: m.name.clone(),
         version: format!("{}.{}", m.version >> 8, m.version & 0xff),
         cpu: IOP.into(),

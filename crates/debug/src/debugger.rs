@@ -20,6 +20,7 @@ use crate::{
     Breakpoint, BreakpointSpec, ClientId, Event, EventQueue, PointId, StopReason, WatchHit,
     WatchSpec, Watchpoint,
     breakpoint::{Action, is_call},
+    iop_owner::IopOwners,
     space,
     trace::{Trace, TraceId, TraceObserver, TraceSpec},
     watch::WatchObserver,
@@ -72,6 +73,8 @@ pub struct Debugger {
     hits: Vec<WatchHit>,
     /// Armed traces and the clients that own them.
     traces: BTreeMap<TraceId, (ClientId, Trace)>,
+    /// Which module IOP trace records ran in, while IOP accesses are traced.
+    iop_owners: IopOwners,
 }
 
 impl Default for Debugger {
@@ -102,6 +105,7 @@ impl Debugger {
             events: EventQueue::default(),
             hits: Vec::new(),
             traces: BTreeMap::new(),
+            iop_owners: IopOwners::default(),
         }
     }
 
@@ -135,7 +139,10 @@ impl Debugger {
     /// accesses the bus logged since the last run.
     pub fn stop_trace(&mut self, system: &mut System, id: TraceId) -> Option<Trace> {
         self.take_iop_log(system);
-        self.traces.remove(&id).map(|(_, t)| t)
+        let (_, mut trace) = self.traces.remove(&id)?;
+        let owners = &self.iop_owners;
+        trace.confirm_modules(|m, pc, code| owners.confirms(&m.name, m.text, pc, code));
+        Some(trace)
     }
 
     /// Armed traces' ids.
@@ -195,6 +202,9 @@ impl Debugger {
         }
         // Ranges changed: what the old log holds goes to the traces first.
         self.take_iop_log(system);
+        if ranges.is_empty() {
+            self.iop_owners = IopOwners::default();
+        }
         system.bus.iop_access_log =
             (!ranges.is_empty()).then(|| Box::new(IopAccessLog::new(ranges)));
     }
@@ -203,11 +213,15 @@ impl Debugger {
     fn take_iop_log(&mut self, system: &mut System) {
         let Some(log) = system.bus.iop_access_log.as_deref_mut() else { return };
         let (accesses, lost) = log.take();
+        self.iop_owners.tick(system);
         if accesses.is_empty() && lost == 0 {
             return;
         }
+        let owners = self.iop_owners.owners(system, accesses.iter().map(|a| a.pc));
+        let list = self.iop_owners.list();
+        let owners: Vec<_> = owners.iter().map(|o| o.map(|i| &list[i])).collect();
         for (_, trace) in self.traces.values_mut() {
-            trace.iop_accesses(&accesses, lost);
+            trace.iop_accesses(&accesses, lost, &owners);
         }
     }
 

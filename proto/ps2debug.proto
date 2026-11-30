@@ -1151,6 +1151,11 @@ message AccessRecord {
   // Made by the IOP (an `iop_accesses` record): `pc` and `address` are IOP
   // addresses.
   bool iop = 6;
+  // IOP records: the module whose code `pc` was in when it ran (it may have
+  // been unloaded since), and `pc`'s offset into its text. Empty outside
+  // every module.
+  string module = 7;
+  uint32 module_offset = 8;
 }
 
 message TraceRecord {
