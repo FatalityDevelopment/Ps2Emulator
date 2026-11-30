@@ -27,6 +27,7 @@ pub mod patch;
 pub mod registers;
 pub mod space;
 pub mod symbols;
+pub mod syscalls;
 pub mod trace;
 mod watch;
 
