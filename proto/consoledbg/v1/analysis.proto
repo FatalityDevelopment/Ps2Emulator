@@ -52,6 +52,15 @@ service Modules {
   rpc List(ListModulesRequest) returns (ListModulesReply);
 }
 
+// What a CPU's operating system keeps about its threads, read in place (capability threads), and the calls a
+// thread is in (capability call-stack). Both are CPU-scoped: a CPU lists the ones it has.
+service Threads {
+  // The threads the OS on a CPU knows. Empty while it is not up.
+  rpc List(ListThreadsRequest) returns (ListThreadsReply);
+  // The calls a thread (or the CPU as it is now) is in, innermost first.
+  rpc CallStack(CallStackRequest) returns (CallStackReply);
+}
+
 service Trace {
   // Records executed instructions (trace.execution) or memory accesses to ranges (trace.access): "every
   // instruction that touches the CDVD registers".
@@ -309,6 +318,71 @@ message ListModulesRequest {
 
 message ListModulesReply {
   repeated Module modules = 1;
+}
+
+enum ThreadState {
+  THREAD_STATE_UNSPECIFIED = 0;
+  // On the CPU now.
+  THREAD_STATE_RUNNING = 1;
+  // Waiting for the CPU.
+  THREAD_STATE_READY = 2;
+  // Waiting for something (`Thread.wait` says what).
+  THREAD_STATE_WAITING = 3;
+  THREAD_STATE_SUSPENDED = 4;
+  THREAD_STATE_WAITING_SUSPENDED = 5;
+  // Created and not started, or exited.
+  THREAD_STATE_DORMANT = 6;
+}
+
+message Thread {
+  // The OS's id for it, as text ("3"); stable while the thread exists.
+  string id = 1;
+  string cpu = 2;
+  // When the OS names its threads.
+  string name = 3;
+  ThreadState state = 4;
+  // Where it runs or will resume: the CPU's PC for the running thread, the saved one for the others.
+  uint64 pc = 5;
+  // Its stack pointer (0 when not known).
+  uint64 sp = 6;
+  // Where it started.
+  uint64 entry = 7;
+  // As the OS numbers priorities (on the PS2 a lower number runs first).
+  uint32 priority = 8;
+  // What it waits for, for people ("semaphore 4", "sleep"); empty when it is not waiting.
+  string wait = 9;
+  // Its stack, when known.
+  AddressRange stack = 10;
+}
+
+message ListThreadsRequest {
+  string cpu = 1;
+}
+
+message ListThreadsReply {
+  repeated Thread threads = 1;
+}
+
+message CallStackRequest {
+  string cpu = 1;
+  // A thread's id from Threads.List; empty for the CPU as it is now.
+  string thread = 2;
+}
+
+message StackFrame {
+  // Where the frame is: the PC for the innermost, the return address into it for the others.
+  uint64 pc = 1;
+  uint64 sp = 2;
+  // Where its function starts, when found.
+  optional uint64 function = 3;
+  // The emulator's symbol for that function, if it has one (clients label it from their own knowledge too).
+  string function_name = 4;
+  // Bytes the frame takes on the stack.
+  uint32 frame_size = 5;
+}
+
+message CallStackReply {
+  repeated StackFrame frames = 1;
 }
 
 enum TraceKind {

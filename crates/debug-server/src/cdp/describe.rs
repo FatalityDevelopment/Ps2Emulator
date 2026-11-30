@@ -134,7 +134,7 @@ fn iop_groups() -> Vec<RegisterGroup> {
 
 /// The CPU-scoped capabilities each CPU has. A CPU that lists capabilities has only those of the CPU-scoped
 /// ones: breakpoints, stepping and hints are the EE's; both CPUs disassemble.
-const EE_CAPABILITIES: [&str; 8] = [
+const EE_CAPABILITIES: [&str; 10] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -143,8 +143,10 @@ const EE_CAPABILITIES: [&str; 8] = [
     "execution.run-to",
     "code.disassemble",
     "code.hints",
+    "threads",
+    "call-stack",
 ];
-const IOP_CAPABILITIES: [&str; 1] = ["code.disassemble"];
+const IOP_CAPABILITIES: [&str; 3] = ["code.disassemble", "threads", "call-stack"];
 
 pub(crate) fn cpus() -> Vec<cdp::Cpu> {
     vec![

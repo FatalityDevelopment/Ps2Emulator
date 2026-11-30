@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
 use std::time::Duration;
 
-use ps2_analysis::{address, stack};
+use ps2_analysis::{Cpu, address, stack};
 use ps2_debug::{
     AccessRange, AddressSpace, ClientId, Record, Trace, TraceId, TraceSpec,
     os::{self, ThreadStatus},
     space,
 };
+use ps2_system::System;
 use tonic::{Request, Response, Status};
 
 use crate::{
+    analysis::Built,
     host::Shared,
     proto::{self, Empty, os_server::Os, trace_server::Trace as TraceService},
     service::Service,
@@ -367,6 +369,44 @@ impl TraceService for Service {
     }
 }
 
+/// The calls a thread is in, innermost first: `thread` is an id from the
+/// CPU's thread list, or none for the CPU as it is now. Function starts
+/// come from the CPU's code index, when one is built.
+pub(crate) fn walk_stack(
+    system: &mut System,
+    cpu: Cpu,
+    thread: Option<u32>,
+    index: Option<&Built>,
+) -> Result<Vec<stack::Frame>, Status> {
+    let iop = cpu == Cpu::Iop;
+    let (pc, ra, sp, entry) = match thread {
+        None if iop => (system.iop.pc(), system.iop.gpr(31), system.iop.gpr(29), None),
+        None => (system.ee.pc(), system.ee.gpr(31) as u32, system.ee.gpr(29) as u32, None),
+        Some(id) => {
+            let threads = if iop { os::iop_threads(system) } else { os::ee_threads(system) };
+            let t = threads.iter().find(|t| t.id == id).ok_or_else(|| {
+                Status::not_found(format!("no {} thread {id}", if iop { "IOP" } else { "EE" }))
+            })?;
+            (t.pc, t.ra, t.sp, Some(t.entry))
+        }
+    };
+    // Function starts in the same segment as the address asked about.
+    let function_start = |a: u32| {
+        let at = address::normalize(a, iop);
+        let f = index?.index.function_at(at)?;
+        Some(a.wrapping_sub(at - f.start))
+    };
+    // IOP code addresses its 2 MiB of RAM through kseg0 and kseg1 too.
+    let (space, mask) =
+        if iop { (AddressSpace::IopRam, 0x001f_ffff) } else { (AddressSpace::EeVirtual, u32::MAX) };
+    let mut read = |a: u32| {
+        let mut word = [0; 4];
+        space::read(system, space, u64::from(a & mask), &mut word).ok()?;
+        Some(u32::from_le_bytes(word))
+    };
+    Ok(stack::walk(pc, ra, sp, entry, &function_start, &mut read))
+}
+
 fn state_to_wire(status: ThreadStatus) -> proto::ThreadState {
     match status {
         ThreadStatus::Running => proto::ThreadState::ThreadRunning,
@@ -437,33 +477,7 @@ impl Os for Service {
         let index = self.shared.analysis.ee_index();
         let frames = self
             .host
-            .call(move |system, _| {
-                let (pc, ra, sp, entry) = match thread {
-                    None => {
-                        (system.ee.pc(), system.ee.gpr(31) as u32, system.ee.gpr(29) as u32, None)
-                    }
-                    Some(id) => {
-                        let threads = os::ee_threads(system);
-                        let t = threads
-                            .iter()
-                            .find(|t| t.id == id)
-                            .ok_or_else(|| Status::not_found(format!("no EE thread {id}")))?;
-                        (t.pc, t.ra, t.sp, Some(t.entry))
-                    }
-                };
-                // Function starts in the same segment as the address asked about.
-                let function_start = |a: u32| {
-                    let at = address::normalize(a, false);
-                    let f = index.as_ref()?.index.function_at(at)?;
-                    Some(a.wrapping_sub(at - f.start))
-                };
-                let mut read = |a: u32| {
-                    let mut word = [0; 4];
-                    space::read(system, AddressSpace::EeVirtual, u64::from(a), &mut word).ok()?;
-                    Some(u32::from_le_bytes(word))
-                };
-                Ok::<_, Status>(stack::walk(pc, ra, sp, entry, &function_start, &mut read))
-            })
+            .call(move |system, _| walk_stack(system, Cpu::Ee, thread, index.as_deref()))
             .await??;
         let symbols = self.shared.analysis.symbols();
         let frames = frames

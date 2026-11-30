@@ -4,8 +4,8 @@
 //!
 //! CDP is self-describing (`Target.Describe` says what the console has),
 //! so a client written for it works here and for any other emulator. The
-//! PS2's deeper services (OS threads, the code index, network
-//! capture) stay in `ps2debug.v1`, which Describe lists as an extension.
+//! PS2's deeper services (the code index, network capture) stay in
+//! `ps2debug.v1`, which Describe lists as an extension.
 //!
 //! [`Cdp`] wraps the `ps2debug` [`Service`] so the two protocols' traits
 //! (both have a `Session`, a `Memory`...) stay apart; most handlers run the
@@ -17,6 +17,7 @@ mod media;
 pub(crate) mod modules;
 pub(crate) mod storage;
 mod symbols;
+mod threads;
 mod trace;
 
 use std::sync::atomic::Ordering;
@@ -45,6 +46,7 @@ use crate::{
         storage_server::StorageServer,
         symbols_server::SymbolsServer,
         target_server::{Target, TargetServer},
+        threads_server::ThreadsServer,
         trace_server::TraceServer,
     },
     convert::debug_error,
@@ -72,7 +74,7 @@ macro_rules! limited {
 }
 
 /// The CDP services served, for `Hello`.
-const SERVICES: [&str; 14] = [
+const SERVICES: [&str; 15] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -86,13 +88,14 @@ const SERVICES: [&str; 14] = [
     "consoledbg.v1.Storage",
     "consoledbg.v1.Modules",
     "consoledbg.v1.Symbols",
+    "consoledbg.v1.Threads",
     "consoledbg.v1.Trace",
 ];
 
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols are listed
 /// and looked up here; pushing them stays in `ps2debug.v1`.
-const CAPABILITIES: [&str; 17] = [
+const CAPABILITIES: [&str; 19] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -109,6 +112,8 @@ const CAPABILITIES: [&str; 17] = [
     "storage.hot-swap",
     "modules",
     "symbols",
+    "threads",
+    "call-stack",
     "trace.access",
 ];
 
@@ -131,6 +136,7 @@ impl Cdp {
             .add_service(limited!(StorageServer, self.clone()))
             .add_service(limited!(ModulesServer, self.clone()))
             .add_service(limited!(SymbolsServer, self.clone()))
+            .add_service(limited!(ThreadsServer, self.clone()))
             .add_service(limited!(TraceServer, self));
     }
 

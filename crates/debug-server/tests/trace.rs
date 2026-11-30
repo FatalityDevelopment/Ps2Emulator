@@ -1,4 +1,4 @@
-//! The Trace and Os services over a real socket, on the test program (a
+//! The Trace and Os services (and CDP's Threads) over a real socket, on the test program (a
 //! loop counting `t0` up).
 
 mod common;
@@ -6,6 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Emulator, MAIN};
+use ps2_debug_server::cdp_proto::{self as cdp, threads_client::ThreadsClient};
 use ps2_debug_server::proto::{
     self, Empty, os_client::OsClient, trace_client::TraceClient, trace_record::Kind,
 };
@@ -103,5 +104,31 @@ fn os_views_without_a_kernel_are_empty_and_the_stack_has_the_pc() {
         assert!((MAIN..MAIN + 12).contains(&frames[0].pc), "{frames:?}");
         let missing = os.stack_walk(proto::StackWalkRequest { thread: Some(3) }).await;
         assert_eq!(missing.unwrap_err().code(), Code::NotFound);
+    });
+}
+
+#[test]
+fn cdp_threads_are_empty_without_a_kernel_and_stacks_start_at_the_pc() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut threads = ThreadsClient::connect(emulator.url()).await.unwrap();
+        for cpu in ["ee", "iop"] {
+            let listed = threads.list(cdp::ListThreadsRequest { cpu: cpu.into() }).await.unwrap();
+            assert!(listed.into_inner().threads.is_empty(), "{cpu}: no kernel, no threads");
+        }
+        let request = |cpu: &str, thread: &str| cdp::CallStackRequest {
+            cpu: cpu.into(),
+            thread: thread.into(),
+        };
+        let frames = threads.call_stack(request("ee", "")).await.unwrap().into_inner().frames;
+        assert!((MAIN..MAIN + 12).contains(&(frames[0].pc as u32)), "{frames:?}");
+        let iop = threads.call_stack(request("iop", "")).await.unwrap().into_inner().frames;
+        assert!(!iop.is_empty(), "the IOP as it is now has a frame");
+        let missing = threads.call_stack(request("ee", "3")).await.unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+        let bad = threads.call_stack(request("ee", "main")).await.unwrap_err();
+        assert_eq!(bad.code(), Code::InvalidArgument);
+        let no_cpu = threads.list(cdp::ListThreadsRequest { cpu: "vu1".into() }).await.unwrap_err();
+        assert_eq!(no_cpu.code(), Code::NotFound);
     });
 }

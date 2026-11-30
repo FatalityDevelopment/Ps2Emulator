@@ -67,7 +67,7 @@ message TargetDescription {
   //   state.save, state.load
   //   storage.create, storage.hot-swap
   //   cheats.native
-  //   search, snapshots, modules, symbols, trace.execution, trace.access, settings.write
+  //   search, snapshots, modules, symbols, threads, call-stack, trace.execution, trace.access, settings.write
   repeated string capabilities = 10;
   // The emulator's settings as JSON Schema (draft 2020-12) with CDP UI hints; see settings.proto.
   string settings_schema_json = 11;
@@ -114,7 +114,7 @@ message Cpu {
   // Whether this CPU can be stepped and broken on independently ("vu1" may be stepped only with "ee").
   bool independently_steppable = 9;
   // The CPU-scoped capabilities this CPU has (breakpoints.*, execution.step-over, execution.step-out,
-  // execution.run-to, code.disassemble, code.assemble, trace.execution). Empty: every CPU-scoped capability the
+  // execution.run-to, code.disassemble, code.assemble, code.hints, threads, call-stack, trace.execution). Empty: every CPU-scoped capability the
   // target claims holds for this CPU. Not empty: only those listed do (Ps2Emulator's IOP lists only
   // code.disassemble, since it breaks and steps on the EE alone). Every id listed must also be claimed by the
   // target.
