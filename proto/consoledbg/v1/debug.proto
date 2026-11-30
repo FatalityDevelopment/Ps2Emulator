@@ -196,6 +196,19 @@ message DisassembleRequest {
   string isa = 4;
   // Also return instructions before `address` (up to this many), for scrolling up.
   uint32 before = 5;
+  // A comment for each instruction saying what it does with the values it
+  // sees (`Instruction.hint`); none by default. Servers that cannot leave
+  // `hint` empty.
+  HintLevel hints = 6;
+}
+
+enum HintLevel {
+  HINT_LEVEL_NONE = 0;
+  // Only hints that name a place: control flow, loads and stores, system
+  // calls, values that look like addresses.
+  HINT_LEVEL_ADDRESSES = 1;
+  // Everything: values, call arguments, stack frames as well.
+  HINT_LEVEL_FULL = 2;
 }
 
 message DisassembleReply {
@@ -214,6 +227,10 @@ message Instruction {
   InstructionFlow flow = 7;
   // MIPS delay slots, VLIW pairs: this instruction runs with the previous one.
   bool in_delay_slot = 8;
+  // What the instruction does with the values it sees (see
+  // `DisassembleRequest.hints`): `a0 = 0x00301234`, `v0 <- [0x00301000] =
+  // 0x00000005`, `-> 0x00102040`, `[TAKEN]`. Empty: nothing to say.
+  string hint = 9;
 }
 
 enum InstructionFlow {

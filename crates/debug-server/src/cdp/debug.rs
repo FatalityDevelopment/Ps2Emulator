@@ -7,6 +7,8 @@ use ps2_debug::{
 use ps2_ee::Instruction;
 use tonic::{Request, Response, Status};
 
+use ps2_analysis::hints::HintLevel;
+
 use super::{Cdp, Reply, describe, ee_only};
 use crate::{
     MAX_MESSAGE_BYTES,
@@ -16,6 +18,8 @@ use crate::{
         registers_server::Registers,
     },
     convert::debug_error,
+    hints,
+    proto::IndexRegion,
 };
 use describe::{EE, IOP};
 
@@ -397,6 +401,7 @@ pub(crate) fn instruction(address: u32, word: u32, after_branch: bool) -> cdp::I
         target,
         flow: flow.into(),
         in_delay_slot: after_branch,
+        hint: String::new(),
     }
 }
 
@@ -422,10 +427,20 @@ impl Code for Cdp {
         let start = (at.address & !3).saturating_sub(4 * before);
         let count =
             u64::from(request.count.min(MAX_LINES)) + (at.address & !3).saturating_sub(start) / 4;
-        let words = self
+        // Hints run the code on a copy of the EE, so only EE code seen as the
+        // EE sees it gets them.
+        let level = match cdp::HintLevel::try_from(request.hints).unwrap_or_default() {
+            _ if cpu != EE || space != AddressSpace::EeVirtual => None,
+            cdp::HintLevel::None => None,
+            cdp::HintLevel::Addresses => Some(HintLevel::Addresses),
+            cdp::HintLevel::Full => Some(HintLevel::Full),
+        };
+        let shared = std::sync::Arc::clone(&self.0.shared);
+        let index = shared.analysis.indexes[IndexRegion::IndexEeRam as usize].ready();
+        let (words, hints) = self
             .0
             .host
-            .call(move |system, _| {
+            .call(move |system, debugger| {
                 let mut words = Vec::with_capacity(count as usize);
                 for k in 0..count {
                     let address = start + 4 * k;
@@ -435,14 +450,21 @@ impl Code for Cdp {
                     }
                     words.push((address, u32::from_le_bytes(word)));
                 }
-                words
+                let hints = level.map(|level| {
+                    let lines: Vec<(u32, u32)> =
+                        words.iter().map(|&(a, w)| (a as u32, w)).collect();
+                    hints::hint(system, debugger, &lines, level, &shared.analysis, index.as_ref())
+                });
+                (words, hints.unwrap_or_default())
             })
             .await?;
+        let mut hints = hints.into_iter();
         let mut after_branch = false;
         let instructions = words
             .into_iter()
             .map(|(address, word)| {
-                let line = instruction(address as u32, word, after_branch);
+                let mut line = instruction(address as u32, word, after_branch);
+                line.hint = hints.next().unwrap_or_default();
                 after_branch = matches!(
                     InstructionFlow::try_from(line.flow),
                     Ok(InstructionFlow::Branch

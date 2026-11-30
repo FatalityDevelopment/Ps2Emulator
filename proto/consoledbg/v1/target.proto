@@ -61,7 +61,7 @@ message TargetDescription {
   //   breakpoints.exec, breakpoints.memory, breakpoints.condition, breakpoints.log
   //   execution.step-over, execution.step-out, execution.run-to, execution.frame-advance, execution.reset
   //   memory.peek, memory.watch, memory.translate
-  //   code.disassemble, code.assemble
+  //   code.disassemble, code.assemble, code.hints
   //   media.audio, media.frames.png, media.frames.jpeg
   //   input.inject
   //   state.save, state.load
