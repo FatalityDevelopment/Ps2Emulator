@@ -258,13 +258,24 @@ pub fn iop_threads(system: &mut System) -> Vec<Thread> {
             return Vec::new(); // not a thread: the list is not where expected
         }
         let context = field(system, 0x10);
-        let status = field(system, 0xc) & 0xff;
+        // thbase numbers states as the EE kernel does.
+        let status = ThreadStatus::from_ee(field(system, 0xc) & 0xff);
+        // The running thread's saved context is stale: it is on the CPU.
+        let (pc, sp, ra) = if status == ThreadStatus::Running {
+            (system.iop.pc(), system.iop.gpr(29), system.iop.gpr(31))
+        } else {
+            (
+                iop(system, context + 0x8c).unwrap_or(0),
+                iop(system, context + 0x74).unwrap_or(0),
+                iop(system, context + 0x7c).unwrap_or(0),
+            )
+        };
         threads.push(Thread {
             id: field(system, 8) >> 16,
-            status: ThreadStatus::from_ee(status),
-            pc: iop(system, context + 0x8c).unwrap_or(0),
-            sp: iop(system, context + 0x74).unwrap_or(0),
-            ra: iop(system, context + 0x7c).unwrap_or(0),
+            status,
+            pc,
+            sp,
+            ra,
             entry: field(system, 0x38),
             priority: field(system, 0xc) >> 16,
             wait_kind: field(system, 0x1c) & 0xffff,
