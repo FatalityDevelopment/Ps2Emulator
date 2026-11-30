@@ -225,7 +225,8 @@ impl Server {
             watch.reset();
             return;
         }
-        let ids = ps2_debug::os::iop_modules(system).iter().map(module_id).collect();
+        let ids =
+            ps2_debug::os::iop_modules(system).iter().map(|m| module_id(&m.name, m.text)).collect();
         for event in watch.check(ids) {
             let _ = self.shared.modules.send(event);
         }

@@ -352,6 +352,12 @@ message TraceRecord {
   uint64 pc = 4;
   // ACCESS traces: what was accessed.
   optional AccessRecord access = 5;
+  // The module (its Modules.List id) whose code `pc` was in when the record
+  // was made, and `pc`'s offset into the module's text. The module may have
+  // been unloaded since (an IOP reboot replaces them all), so records name
+  // the code that ran, not what is at `pc` now. Empty outside every module.
+  string module = 6;
+  uint64 module_offset = 7;
 }
 
 message AccessRecord {

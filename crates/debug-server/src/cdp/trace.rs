@@ -9,12 +9,13 @@
 
 use std::sync::atomic::Ordering;
 
-use ps2_debug::{AccessRange, ClientId, Record, TraceSpec};
+use ps2_debug::{AccessRange, ClientId, Record, Trace as EngineTrace, TraceSpec};
 use tonic::{Request, Response, Status};
 
 use super::{
     Cdp, Reply, Streamed,
     describe::{EE, IOP},
+    modules::module_id,
 };
 use crate::{
     cdp_proto::{
@@ -55,14 +56,17 @@ fn access_range(range: &cdp::AddressRange) -> Result<(&'static str, AccessRange)
 }
 
 /// A record as CDP sends it; `None` for records of other trace kinds.
-fn record_to_wire(index: u64, record: &Record) -> Option<cdp::TraceRecord> {
+fn record_to_wire(trace: &EngineTrace, index: u64, record: &Record) -> Option<cdp::TraceRecord> {
     let (cpu, pc, address, size, write, value) = match *record {
         Record::Access { pc, address, size, write, value } => (EE, pc, address, size, write, value),
-        Record::IopAccess { pc, address, size, write, value } => {
+        Record::IopAccess { pc, address, size, write, value, .. } => {
             (IOP, pc, address, size, write, u128::from(value))
         }
         _ => return None,
     };
+    let (module, module_offset) = trace
+        .module_of(record)
+        .map_or((String::new(), 0), |(m, offset)| (module_id(&m.name, m.text), offset.into()));
     Some(cdp::TraceRecord {
         index,
         frame: 0,
@@ -77,6 +81,8 @@ fn record_to_wire(index: u64, record: &Record) -> Option<cdp::TraceRecord> {
                 u64: Some(value as u64),
             }),
         }),
+        module,
+        module_offset,
     })
 }
 
@@ -128,7 +134,7 @@ impl Trace for Cdp {
         let records: Vec<_> = (r.offset..)
             .zip(trace.records().iter().skip(usize::try_from(r.offset).unwrap_or(usize::MAX)))
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .filter_map(|(index, record)| record_to_wire(index, record))
+            .filter_map(|(index, record)| record_to_wire(&trace, index, record))
             .map(Ok)
             .collect();
         Ok(Response::new(Box::pin(tokio_stream::iter(records))))
@@ -160,13 +166,22 @@ mod tests {
 
     #[test]
     fn records_carry_their_cpu_and_value_bytes() {
-        let iop =
-            Record::IopAccess { pc: 0x100c, address: 0x1f40_2016, size: 1, write: true, value: 3 };
-        let wire = record_to_wire(7, &iop).unwrap();
+        let iop = Record::IopAccess {
+            pc: 0x100c,
+            address: 0x1f40_2016,
+            size: 1,
+            write: true,
+            value: 3,
+            code: 0,
+            module: None,
+        };
+        let trace = EngineTrace::new(TraceSpec::default());
+        let wire = record_to_wire(&trace, 7, &iop).unwrap();
+        assert_eq!((wire.module.as_str(), wire.module_offset), ("", 0), "outside every module");
         let access = wire.access.unwrap();
         assert_eq!((wire.index, wire.cpu.as_str(), wire.pc), (7, IOP, 0x100c));
         assert_eq!(access.address.unwrap().address, 0x1f40_2016);
         assert_eq!((access.length, access.write, access.value.unwrap().bytes), (1, true, vec![3]));
-        assert!(record_to_wire(0, &Record::Instruction { pc: 0 }).is_none());
+        assert!(record_to_wire(&trace, 0, &Record::Instruction { pc: 0 }).is_none());
     }
 }

@@ -82,7 +82,7 @@ pub(crate) fn kept(shared: &Shared, id: u32) -> Result<Arc<Trace>, Status> {
     }
 }
 
-fn record_to_wire(record: &Record) -> proto::TraceRecord {
+fn record_to_wire(trace: &Trace, record: &Record) -> proto::TraceRecord {
     use proto::trace_record::Kind;
     let kind = match *record {
         Record::Call { from, to, sp, args, indirect } => {
@@ -100,8 +100,13 @@ fn record_to_wire(record: &Record) -> proto::TraceRecord {
             write,
             value: Some(proto::U128 { lo: value as u64, hi: (value >> 64) as u64 }),
             iop: false,
+            module: String::new(),
+            module_offset: 0,
         }),
-        Record::IopAccess { pc, address, size, write, value } => {
+        Record::IopAccess { pc, address, size, write, value, .. } => {
+            let (module, module_offset) = trace
+                .module_of(record)
+                .map_or((String::new(), 0), |(m, offset)| (m.name.clone(), offset));
             Kind::Access(proto::AccessRecord {
                 pc,
                 address,
@@ -109,6 +114,8 @@ fn record_to_wire(record: &Record) -> proto::TraceRecord {
                 write,
                 value: Some(proto::U128 { lo: u64::from(value), hi: 0 }),
                 iop: true,
+                module,
+                module_offset,
             })
         }
     };
@@ -278,7 +285,7 @@ impl TraceService for Service {
             .iter()
             .skip(r.from as usize)
             .take(limit as usize)
-            .map(record_to_wire)
+            .map(|record| record_to_wire(&trace, record))
             .collect();
         Ok(Response::new(proto::TraceRecordsPage { records, total: trace.records().len() as u64 }))
     }

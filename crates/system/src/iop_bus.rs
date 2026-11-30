@@ -83,12 +83,15 @@ impl IopBus<'_> {
     fn log<const N: usize>(&mut self, address: u32, bytes: [u8; N], write: bool) {
         let mut word = [0u8; 4];
         word[..N].copy_from_slice(&bytes);
+        let pc = self.pc & 0x1fff_fffc;
+        let code = if pc < RAM_WINDOW { u32::from_le_bytes(self.bus.iop_ram.read(pc)) } else { 0 };
         let access = IopAccess {
             pc: self.pc,
             address,
             size: N as u8,
             write,
             value: u32::from_le_bytes(word),
+            code,
         };
         if let Some(log) = self.bus.iop_access_log.as_deref_mut() {
             log.record(access);
@@ -363,7 +366,9 @@ mod tests {
             reads: true,
             writes: true,
         }])));
-        let mut iop = IopBus { bus: &mut system_bus, now: 0, pc: 0x0009_1234 };
+        // The instruction making them (`sb`), at the pc through KSEG0.
+        system_bus.iop_ram.write(0x0009_1234, 0xa102_2016u32.to_le_bytes());
+        let mut iop = IopBus { bus: &mut system_bus, now: 0, pc: 0x8009_1234 };
         iop.write8(CDVD_BASE + 0x17, 0x00);
         iop.write8(CDVD_BASE + 0x16, 0x03);
         let first = iop.read8(CDVD_BASE + 0x18);
@@ -377,11 +382,12 @@ mod tests {
         assert_eq!(
             seen,
             [
-                (0x0009_1234, CDVD_BASE + 0x17, 1, true, 0x00),
-                (0x0009_1234, CDVD_BASE + 0x16, 1, true, 0x03),
-                (0x0009_1234, CDVD_BASE + 0x18, 1, false, u32::from(first)),
+                (0x8009_1234, CDVD_BASE + 0x17, 1, true, 0x00),
+                (0x8009_1234, CDVD_BASE + 0x16, 1, true, 0x03),
+                (0x8009_1234, CDVD_BASE + 0x18, 1, false, u32::from(first)),
             ]
         );
+        assert!(records.iter().all(|a| a.code == 0xa102_2016), "the instruction, as it ran");
         assert_eq!(dropped, 0);
     }
 

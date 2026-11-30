@@ -38,6 +38,10 @@ pub struct IopAccess {
     pub write: bool,
     /// What was read or written.
     pub value: u32,
+    /// The instruction at `pc` as it ran (0 outside IOP RAM): the code there
+    /// may be replaced before the log is read (the IOP boot loads modules
+    /// over short-lived ones), so it is taken now.
+    pub code: u32,
 }
 
 /// The ranges being logged and what was logged since it was last taken.
@@ -89,7 +93,7 @@ mod tests {
     use super::*;
 
     fn access(address: u32, write: bool) -> IopAccess {
-        IopAccess { pc: 0x1000, address, size: 1, write, value: 0 }
+        IopAccess { pc: 0x1000, address, size: 1, write, value: 0, code: 0 }
     }
 
     #[test]
