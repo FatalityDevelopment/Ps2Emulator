@@ -144,7 +144,10 @@ pub fn walk(
             break;
         }
         frames.push(frame);
+        // With no thread entry (the CPU as it is now) no frame is it, even
+        // where no function start is known for the frame's entry either.
         let in_thread_entry = frame.entry.is_some()
+            && thread_entry.is_some()
             && (frame.entry == thread_entry
                 || frame.entry.and_then(function_start) == thread_entry);
         if in_thread_entry || frame.entry == previous_entry {
@@ -197,6 +200,20 @@ mod tests {
             Frame { pc: 0x1018, sp: 0x7f00, entry: Some(0x1000), stack_size: 32 }
         );
         assert_eq!(frames.len(), 2, "outer returns to the thread's entry: {frames:?}");
+    }
+
+    #[test]
+    fn walks_past_the_first_frame_with_no_thread_entry_or_function_starts() {
+        // The same calls as above, walked from the CPU as it is now.
+        let mut memory = std::collections::HashMap::new();
+        memory.insert(0x1000, addiu_sp(-32));
+        memory.insert(0x1004, sw_ra(16));
+        memory.insert(0x1ff8, JR_RA);
+        memory.insert(0x7f00 + 16, 0);
+        let mut read = |a: u32| Some(memory.get(&a).copied().unwrap_or(0));
+        let frames = walk(0x2008, 0x1018, 0x7f00, None, &|_| None, &mut read);
+        let pcs: Vec<_> = frames.iter().map(|f| f.pc).collect();
+        assert_eq!(pcs, [0x2008, 0x1018], "the caller is walked too");
     }
 
     #[test]
