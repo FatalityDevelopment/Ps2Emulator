@@ -288,10 +288,10 @@ fn run(args: &Args) -> Result<(), String> {
         execute(&mut system, args);
     }
     match &memcards {
-        Some(paths) => debugging::save_memcards(&system, paths)?,
+        Some(paths) => debugging::save_memcards(&mut system, paths)?,
         None => {
             if let Some(path) = &args.memcard {
-                save_memcard(&system, path)?;
+                save_memcard(&mut system, path)?;
             }
         }
     }
@@ -381,8 +381,17 @@ fn save_screenshot(system: &mut System, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads a memory card image, or starts a blank card if the file is absent.
+/// Loads a memory card image, or builds the card a folder holds (as PCSX2's
+/// folder cards), or starts a blank card if the file is absent.
 fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
+    if path.is_dir() {
+        let loaded =
+            ps2_sio2::folder::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for save in &loaded.skipped {
+            println!("memory card folder {}: {save} does not fit on the card", path.display());
+        }
+        return Ok(loaded.card);
+    }
     match std::fs::read(path) {
         Ok(image) => MemoryCard::from_image(image).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -393,9 +402,16 @@ fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
     }
 }
 
-/// Writes the slot 1 card back if its contents changed.
-fn save_memcard(system: &System, path: &Path) -> Result<(), String> {
-    let Some(card) = system.bus.sio2.memcard(0) else { return Ok(()) };
+/// Writes the slot 1 card back if its contents changed (a folder card's
+/// saves into its folder).
+fn save_memcard(system: &mut System, path: &Path) -> Result<(), String> {
+    let Some(card) = system.bus.sio2.memcard_mut(0) else { return Ok(()) };
+    if card.folder_saves().is_some() {
+        if ps2_sio2::folder::save(path, card).map_err(|e| format!("{}: {e}", path.display()))? {
+            println!("memory card saved to {}", path.display());
+        }
+        return Ok(());
+    }
     save_if_changed(path, card.image(), "memory card")
 }
 
