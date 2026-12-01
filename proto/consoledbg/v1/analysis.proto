@@ -37,6 +37,9 @@ service Snapshots {
   rpc List(ListSnapshotsRequest) returns (ListSnapshotsReply);
   rpc Drop(DropSnapshotRequest) returns (DropSnapshotReply);
   rpc Diff(DiffSnapshotsRequest) returns (DiffSnapshotsReply);
+  // The bytes at an address in every snapshot holding it, oldest first: how a value changed between them
+  // (capability snapshots.history).
+  rpc History(SnapshotHistoryRequest) returns (SnapshotHistoryReply);
 }
 
 // Symbols the emulator knows from the running program (ELF symbol tables, map files it loaded). Labels and
@@ -220,6 +223,8 @@ message SnapshotInfo {
   string name = 2;
   uint64 frame = 3;
   uint64 bytes = 4;
+  // When it was taken, Unix time in milliseconds (0 when not known).
+  uint64 taken_ms = 5;
 }
 
 message ListSnapshotsRequest {}
@@ -244,6 +249,20 @@ message DiffSnapshotsRequest {
 message DiffSnapshotsReply {
   repeated SnapshotChange changes = 1;
   uint64 total = 2;
+}
+
+message SnapshotHistoryRequest {
+  // At most 64 bytes.
+  AddressRange range = 1;
+}
+
+message SnapshotHistoryReply {
+  repeated SnapshotValue values = 1;
+}
+
+message SnapshotValue {
+  SnapshotInfo snapshot = 1;
+  bytes data = 2;
 }
 
 message SnapshotChange {

@@ -271,3 +271,87 @@ fn cdp_code_search_finds_text_regexes_and_branches_to_targets() {
         assert_eq!(code.search(huge).await.unwrap_err().code(), Code::InvalidArgument);
     });
 }
+
+#[test]
+fn cdp_snapshots_keep_an_addresss_history_and_diff() {
+    use ps2_debug_server::cdp_proto::{
+        memory_client::MemoryClient, snapshots_client::SnapshotsClient,
+    };
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let channel =
+            tonic::transport::Endpoint::new(emulator.url()).unwrap().connect().await.unwrap();
+        let mut snapshots = SnapshotsClient::new(channel.clone());
+        let mut memory = MemoryClient::new(channel);
+        let at = 0x0030_0000u64;
+        let write = |value: u32| cdp::WriteMemoryRequest {
+            address: Some(cdp::Address { space: "ee-ram".into(), address: at }),
+            data: value.to_le_bytes().to_vec(),
+        };
+        memory.write(write(0x1111_1111)).await.unwrap();
+        let take = |name: &str| cdp::TakeSnapshotRequest { ranges: vec![], name: name.into() };
+        let first = snapshots.take(take("before")).await.unwrap().into_inner();
+        memory.write(write(0x2222_2222)).await.unwrap();
+        let second = snapshots.take(take("after")).await.unwrap().into_inner();
+        assert!(first.taken_ms > 0 && second.bytes == 0x0200_0000, "{second:?}");
+
+        // The address as the EE sees it through kseg0 reaches the same RAM.
+        let range = cdp::AddressRange { space: "ee".into(), address: 0x8000_0000 | at, length: 4 };
+        let history = snapshots
+            .history(cdp::SnapshotHistoryRequest { range: Some(range) })
+            .await
+            .unwrap()
+            .into_inner()
+            .values;
+        let seen: Vec<_> = history
+            .iter()
+            .map(|v| (v.snapshot.as_ref().unwrap().name.as_str(), v.data.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("before", 0x1111_1111u32.to_le_bytes().to_vec()),
+                ("after", 0x2222_2222u32.to_le_bytes().to_vec())
+            ]
+        );
+
+        let diff = snapshots
+            .diff(cdp::DiffSnapshotsRequest {
+                from: first.id.clone(),
+                to: second.id.clone(),
+                limit: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(diff.changes.iter().any(|c| c.range.as_ref().unwrap().address == at), "{diff:?}");
+
+        snapshots.drop(cdp::DropSnapshotRequest { id: first.id }).await.unwrap();
+        let left = snapshots.list(cdp::ListSnapshotsRequest {}).await.unwrap().into_inner();
+        assert_eq!(left.snapshots.len(), 1);
+    });
+}
+
+#[test]
+fn cdp_disassembles_bytes_given_as_if_at_the_address() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut code = CdpCodeClient::connect(emulator.url()).await.unwrap();
+        // addiu v0, zero, 5; then a branch back to the first word, PC-relative to 0x100000.
+        let words = [0x2402_0005u32, 0x1000_fffe];
+        let reply = code
+            .disassemble(cdp::DisassembleRequest {
+                cpu: "ee".into(),
+                address: Some(cdp::Address { space: "ee".into(), address: 0x10_0000 }),
+                data: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let lines: Vec<_> =
+            reply.instructions.iter().map(|i| (i.address, i.text.as_str(), i.target)).collect();
+        assert_eq!(lines[0], (0x10_0000, "addiu   v0, zero, 5", None));
+        assert_eq!((lines[1].0, lines[1].2), (0x10_0004, Some(0x10_0000)));
+    });
+}

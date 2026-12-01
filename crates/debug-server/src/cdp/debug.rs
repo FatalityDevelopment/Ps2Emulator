@@ -405,6 +405,18 @@ pub(crate) fn instruction(address: u32, word: u32, after_branch: bool) -> cdp::I
     }
 }
 
+/// Whether the instruction after this one is in its delay slot (every
+/// branch, jump, call and return but `eret`).
+fn has_delay_slot(line: &cdp::Instruction) -> bool {
+    matches!(
+        InstructionFlow::try_from(line.flow),
+        Ok(InstructionFlow::Branch
+            | InstructionFlow::Call
+            | InstructionFlow::Jump
+            | InstructionFlow::Return)
+    ) && line.mnemonic != "eret"
+}
+
 #[tonic::async_trait]
 impl Code for Cdp {
     async fn disassemble(
@@ -423,6 +435,24 @@ impl Code for Cdp {
         }
         let at = request.address.unwrap_or_default();
         let space = space_of(if at.space.is_empty() { default_space } else { &at.space })?;
+        // Bytes given: those, as if at the address, with no memory read and no hints.
+        if !request.data.is_empty() {
+            let start = (at.address & !3) as u32;
+            let mut after_branch = false;
+            let instructions = request
+                .data
+                .chunks_exact(4)
+                .take(MAX_LINES as usize)
+                .enumerate()
+                .map(|(k, bytes)| {
+                    let word = u32::from_le_bytes(bytes.try_into().expect("4-byte chunk"));
+                    let line = instruction(start.wrapping_add(4 * k as u32), word, after_branch);
+                    after_branch = has_delay_slot(&line);
+                    line
+                })
+                .collect();
+            return Ok(Response::new(cdp::DisassembleReply { instructions }));
+        }
         let before = u64::from(request.before.min(MAX_LINES));
         let start = (at.address & !3).saturating_sub(4 * before);
         let count =
@@ -465,13 +495,7 @@ impl Code for Cdp {
             .map(|(address, word)| {
                 let mut line = instruction(address as u32, word, after_branch);
                 line.hint = hints.next().unwrap_or_default();
-                after_branch = matches!(
-                    InstructionFlow::try_from(line.flow),
-                    Ok(InstructionFlow::Branch
-                        | InstructionFlow::Call
-                        | InstructionFlow::Jump
-                        | InstructionFlow::Return)
-                ) && line.mnemonic != "eret";
+                after_branch = has_delay_slot(&line);
                 line
             })
             .collect();
