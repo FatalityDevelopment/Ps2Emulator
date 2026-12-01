@@ -509,10 +509,8 @@ impl Code for Cdp {
         self.code_search(request).await
     }
 
-    async fn assemble(&self, _: Request<cdp::AssembleRequest>) -> Reply<cdp::AssembleReply> {
-        Err(Status::unimplemented(
-            "Ps2Emulator has no assembler; Code Designer's PS2 pack assembles",
-        ))
+    async fn assemble(&self, request: Request<cdp::AssembleRequest>) -> Reply<cdp::AssembleReply> {
+        self.code_assemble(request).await
     }
 }
 

@@ -11,6 +11,7 @@
 //! (both have a `Session`, a `Memory`...) stay apart; most handlers run the
 //! same engine calls, some call the `ps2debug` handler and convert.
 
+mod assemble;
 mod code_search;
 mod debug;
 pub(crate) mod describe;
@@ -99,7 +100,7 @@ const SERVICES: [&str; 16] = [
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols are listed
 /// and looked up here; pushing them stays in `ps2debug.v1`.
-const CAPABILITIES: [&str; 22] = [
+const CAPABILITIES: [&str; 23] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -109,6 +110,7 @@ const CAPABILITIES: [&str; 22] = [
     "execution.frame-advance",
     "memory.peek",
     "code.disassemble",
+    "code.assemble",
     "code.hints",
     "code.search",
     "input.inject",

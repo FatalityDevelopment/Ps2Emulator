@@ -134,7 +134,7 @@ fn iop_groups() -> Vec<RegisterGroup> {
 
 /// The CPU-scoped capabilities each CPU has. A CPU that lists capabilities has only those of the CPU-scoped
 /// ones: breakpoints, stepping and hints are the EE's; both CPUs disassemble.
-const EE_CAPABILITIES: [&str; 11] = [
+const EE_CAPABILITIES: [&str; 12] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -142,12 +142,14 @@ const EE_CAPABILITIES: [&str; 11] = [
     "execution.step-out",
     "execution.run-to",
     "code.disassemble",
+    "code.assemble",
     "code.hints",
     "code.search",
     "threads",
     "call-stack",
 ];
-const IOP_CAPABILITIES: [&str; 4] = ["code.disassemble", "code.search", "threads", "call-stack"];
+const IOP_CAPABILITIES: [&str; 5] =
+    ["code.disassemble", "code.assemble", "code.search", "threads", "call-stack"];
 
 /// The game a disc with this serial holds. The title is not on the disc and
 /// the image is not hashed (gigabytes, read again on every Describe), so
