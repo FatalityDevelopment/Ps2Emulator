@@ -17,6 +17,7 @@ mod debug;
 pub(crate) mod describe;
 mod media;
 pub(crate) mod modules;
+mod search;
 mod snapshots;
 pub(crate) mod storage;
 mod symbols;
@@ -45,6 +46,7 @@ use crate::{
         memory_server::MemoryServer,
         modules_server::ModulesServer,
         registers_server::RegistersServer,
+        search_server::SearchServer,
         session_server::{Session, SessionServer},
         snapshots_server::SnapshotsServer,
         storage_server::StorageServer,
@@ -78,7 +80,7 @@ macro_rules! limited {
 }
 
 /// The CDP services served, for `Hello`.
-const SERVICES: [&str; 16] = [
+const SERVICES: [&str; 17] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -91,6 +93,7 @@ const SERVICES: [&str; 16] = [
     "consoledbg.v1.Cheats",
     "consoledbg.v1.Storage",
     "consoledbg.v1.Modules",
+    "consoledbg.v1.Search",
     "consoledbg.v1.Snapshots",
     "consoledbg.v1.Symbols",
     "consoledbg.v1.Threads",
@@ -100,7 +103,7 @@ const SERVICES: [&str; 16] = [
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols are listed
 /// and looked up here; pushing them stays in `ps2debug.v1`.
-const CAPABILITIES: [&str; 23] = [
+const CAPABILITIES: [&str; 24] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.log",
@@ -118,6 +121,7 @@ const CAPABILITIES: [&str; 23] = [
     "storage.create",
     "storage.hot-swap",
     "modules",
+    "search",
     "snapshots",
     "snapshots.history",
     "symbols",
@@ -144,6 +148,7 @@ impl Cdp {
             .add_service(limited!(CheatsServer, self.clone()))
             .add_service(limited!(StorageServer, self.clone()))
             .add_service(limited!(ModulesServer, self.clone()))
+            .add_service(limited!(SearchServer, self.clone()))
             .add_service(limited!(SnapshotsServer, self.clone()))
             .add_service(limited!(SymbolsServer, self.clone()))
             .add_service(limited!(ThreadsServer, self.clone()))
