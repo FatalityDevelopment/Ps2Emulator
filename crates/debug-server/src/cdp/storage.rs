@@ -1,16 +1,24 @@
-//! CDP's Storage service: the two memory card slots. Cards can be created,
+//! CDP's Storage service: the two memory card slots and the network
+//! adapter's hard disk (listed while the expansion bay has one fitted, see
+//! [`super::expansions`]). Cards can be created,
 //! inserted and ejected while the game runs (hot swap), and are saved to
 //! their own files when they leave a slot and on `Flush`. A card is an
 //! image (`.ps2`) or a folder of saves as PCSX2 keeps them
 //! ([`ps2_sio2::folder`]). The frontend saves
 //! each card to its current path on exit (see [`MemcardPaths`]), so a card
 //! swapped in through CDP is never written over the one given at launch.
+//!
+//! The hard disk is a raw image (as PCSX2's `DEV9hdd.raw`) the drive reads
+//! and writes in place; a new one is created sparse where the file system
+//! allows, so it takes no room until written. Swapping it needs the game
+//! stopped or restarted (drivers look for it at boot).
 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
+use ps2_dev9::Ata;
 use ps2_sio2::{MemoryCard, SECTOR_SIZE, SECTORS_8MB, folder};
 use ps2_system::System;
 use tonic::{Request, Response, Status};
@@ -28,6 +36,13 @@ const FORMAT: &str = "ps2-memcard-8mb";
 const FOLDER: &str = "folder";
 /// Bytes in a card image.
 pub(crate) const IMAGE_SIZE: u64 = (SECTORS_8MB * SECTOR_SIZE) as u64;
+/// The hard disk's slot.
+pub(crate) const HDD_SLOT: &str = "hdd";
+/// A raw hard disk image.
+const HDD_FORMAT: &str = "ps2-hdd-raw";
+const GIB: u64 = 1 << 30;
+/// Sizes a new hard disk can have (the first is the default: PCSX2's).
+const HDD_SIZES: [u64; 5] = [40 * GIB, 8 * GIB, 20 * GIB, 80 * GIB, 120 * GIB];
 
 /// The file each memory card slot's card belongs to, shared by the debug
 /// server (which swaps cards) and the frontend (which saves them on exit).
@@ -76,8 +91,36 @@ fn port_of(slot: &str) -> Result<usize, Status> {
     }
 }
 
-/// The slots as Describe and `Storage.List` report them.
-pub(crate) fn slots(system: &System, paths: &MemcardPaths) -> Vec<StorageSlot> {
+/// The slots as Describe and `Storage.List` report them: the hard disk's
+/// while one is in or the bay has one fitted.
+pub(crate) fn slots(system: &System, paths: &MemcardPaths, hdd_fitted: bool) -> Vec<StorageSlot> {
+    let mut slots = memcard_slots(system, paths);
+    let hdd = system.bus.dev9.hdd();
+    if hdd_fitted || hdd.is_some() {
+        slots.push(StorageSlot {
+            id: HDD_SLOT.into(),
+            name: "Hard disk (network adapter)".into(),
+            kind: StorageKind::HardDisk.into(),
+            formats: vec![StorageFormat {
+                id: HDD_FORMAT.into(),
+                name: "PS2 hard disk image (raw, as PCSX2's DEV9hdd.raw)".into(),
+                sizes: HDD_SIZES.to_vec(),
+                extensions: vec![".raw".into()],
+            }],
+            hot_swap: false,
+            current: hdd.map(|ata| StorageMedium {
+                path: ata.path().map(|p| p.display().to_string()).unwrap_or_default(),
+                format: HDD_FORMAT.into(),
+                size: ata.size(),
+                read_only: false,
+            }),
+            provided_by: String::new(),
+        });
+    }
+    slots
+}
+
+fn memcard_slots(system: &System, paths: &MemcardPaths) -> Vec<StorageSlot> {
     (0..PORTS)
         .map(|port| StorageSlot {
             id: slot_id(port),
@@ -134,9 +177,65 @@ fn load_card(path: &Path) -> Result<MemoryCard, Status> {
         .map_err(|e| Status::invalid_argument(format!("{}: {e}", path.display())))
 }
 
+/// Makes an empty hard disk image of `size` bytes, sparse where the file
+/// system allows (NTFS needs the file marked first).
+fn create_hdd_image(path: &Path, size: u64) -> std::io::Result<()> {
+    let file = std::fs::File::create_new(path)?;
+    #[cfg(windows)]
+    {
+        // Best effort: without it the image is a plain file of zeros.
+        let _ = std::process::Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    file.set_len(size)
+}
+
 impl Cdp {
     fn paths(&self) -> MemcardPaths {
         self.0.shared.memcards.clone()
+    }
+
+    fn hdd_fitted(&self) -> bool {
+        self.0.shared.hdd_fitted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Puts the image at `path` in the drive bay, replacing what was there.
+    async fn insert_hdd(&self, path: PathBuf) -> Result<StorageMedium, Status> {
+        let ata = Ata::open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                Status::not_found(format!("{} does not exist", path.display()))
+            }
+            _ => Status::invalid_argument(format!("{}: {e}", path.display())),
+        })?;
+        let medium = StorageMedium {
+            path: path.display().to_string(),
+            format: HDD_FORMAT.into(),
+            size: ata.size(),
+            read_only: false,
+        };
+        self.0
+            .host
+            .call(move |system, _| {
+                system.bus.dev9.eject_hdd();
+                system.bus.dev9.insert_hdd(ata);
+            })
+            .await?;
+        self.0.shared.hdd_fitted.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(medium)
+    }
+
+    async fn flush_hdd(&self) -> Result<(), Status> {
+        self.0
+            .host
+            .call(|system, _| match system.bus.dev9.hdd_mut() {
+                Some(ata) => ata.flush().map_err(|e| Status::internal(format!("hard disk: {e}"))),
+                None => Ok(()),
+            })
+            .await?
     }
 
     /// Takes the card out of `port`, saving it to its file first.
@@ -179,7 +278,8 @@ impl Cdp {
 impl Storage for Cdp {
     async fn list(&self, _: Request<cdp::ListStorageRequest>) -> Reply<cdp::ListStorageReply> {
         let paths = self.paths();
-        let slots = self.0.host.call(move |system, _| slots(system, &paths)).await?;
+        let fitted = self.hdd_fitted();
+        let slots = self.0.host.call(move |system, _| slots(system, &paths, fitted)).await?;
         Ok(Response::new(cdp::ListStorageReply { slots }))
     }
 
@@ -188,6 +288,36 @@ impl Storage for Cdp {
         request: Request<cdp::CreateStorageRequest>,
     ) -> Reply<cdp::CreateStorageReply> {
         let request = request.into_inner();
+        if request.slot == HDD_SLOT {
+            if !request.format.is_empty() && request.format != HDD_FORMAT {
+                return Err(Status::invalid_argument(format!("hard disks are {HDD_FORMAT}")));
+            }
+            let size = if request.size == 0 { HDD_SIZES[0] } else { request.size };
+            if size < 8 * GIB || size % ps2_dev9::SECTOR as u64 != 0 {
+                return Err(Status::invalid_argument("a hard disk is at least 8 GiB, in sectors"));
+            }
+            if request.path.is_empty() {
+                return Err(Status::invalid_argument("where should the hard disk be created?"));
+            }
+            let path = PathBuf::from(&request.path);
+            create_hdd_image(&path, size).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Status::already_exists(format!("{} already exists", path.display()))
+                }
+                _ => Status::internal(format!("{}: {e}", path.display())),
+            })?;
+            let medium = if request.insert {
+                self.insert_hdd(path).await?
+            } else {
+                StorageMedium {
+                    path: path.display().to_string(),
+                    format: HDD_FORMAT.into(),
+                    size,
+                    read_only: false,
+                }
+            };
+            return Ok(Response::new(cdp::CreateStorageReply { medium: Some(medium) }));
+        }
         let port = port_of(&request.slot)?;
         let as_folder = request.format == FOLDER;
         if !request.format.is_empty() && request.format != FORMAT && !as_folder {
@@ -231,6 +361,13 @@ impl Storage for Cdp {
         request: Request<cdp::InsertStorageRequest>,
     ) -> Reply<cdp::InsertStorageReply> {
         let request = request.into_inner();
+        if request.slot == HDD_SLOT {
+            if request.read_only {
+                return Err(Status::unimplemented("read-only hard disks are not supported"));
+            }
+            let medium = self.insert_hdd(PathBuf::from(&request.path)).await?;
+            return Ok(Response::new(cdp::InsertStorageReply { medium: Some(medium) }));
+        }
         let port = port_of(&request.slot)?;
         if request.read_only {
             return Err(Status::unimplemented("read-only memory cards are not supported"));
@@ -245,7 +382,12 @@ impl Storage for Cdp {
         &self,
         request: Request<cdp::EjectStorageRequest>,
     ) -> Reply<cdp::EjectStorageReply> {
-        let port = port_of(&request.into_inner().slot)?;
+        let slot = request.into_inner().slot;
+        if slot == HDD_SLOT {
+            self.0.host.call(|system, _| drop(system.bus.dev9.eject_hdd())).await?;
+            return Ok(Response::new(cdp::EjectStorageReply {}));
+        }
+        let port = port_of(&slot)?;
         self.eject_port(port).await?;
         Ok(Response::new(cdp::EjectStorageReply {}))
     }
@@ -255,6 +397,12 @@ impl Storage for Cdp {
         request: Request<cdp::FlushStorageRequest>,
     ) -> Reply<cdp::FlushStorageReply> {
         let slot = request.into_inner().slot;
+        if slot.is_empty() || slot == HDD_SLOT {
+            self.flush_hdd().await?;
+            if slot == HDD_SLOT {
+                return Ok(Response::new(cdp::FlushStorageReply {}));
+            }
+        }
         let ports = if slot.is_empty() { vec![0, 1] } else { vec![port_of(&slot)?] };
         let paths = self.paths();
         self.0
@@ -300,6 +448,32 @@ mod tests {
         assert!(dir.join("_pcsx2_superblock").exists());
         assert!(dir.join("BASLUS-00000TEST").join("_pcsx2_index").exists());
         assert!(!save_card(&dir, &mut card).unwrap(), "an unchanged card writes nothing");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_hard_disk_slot_shows_while_a_disk_is_fitted_or_in() {
+        let mut system =
+            System::new(ps2_system::Bios::new(vec![0; ps2_system::BIOS_SIZE]).unwrap());
+        let paths = MemcardPaths::default();
+        assert_eq!(slots(&system, &paths, false).len(), PORTS, "no bay, no hard disk slot");
+        let fitted = slots(&system, &paths, true);
+        assert_eq!(fitted[PORTS].id, HDD_SLOT);
+        assert_eq!(fitted[PORTS].formats[0].sizes[0], 40 * GIB);
+        assert!(fitted[PORTS].current.is_none());
+
+        let dir = std::env::temp_dir().join(format!("ps2-hdd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("DEV9hdd.raw");
+        create_hdd_image(&path, 8 * GIB).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8 * GIB);
+        assert!(create_hdd_image(&path, 8 * GIB).is_err(), "an image is never overwritten");
+        system.bus.dev9.insert_hdd(Ata::open(&path).unwrap());
+        let listed = slots(&system, &paths, false);
+        let medium = listed[PORTS].current.as_ref().expect("the disk is in");
+        assert_eq!((medium.size, medium.path.as_str()), (8 * GIB, path.to_str().unwrap()));
+        drop(system);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -12,6 +12,7 @@ ps2-analysis = { path = "../analysis" }
 ps2-cdvd = { path = "../cdvd" }
 ps2-debug = { path = "../debug" }
 ps2-dev9 = { path = "../dev9" }
+ps2-net = { path = "../net" }
 ps2-ee = { path = "../ee" }
 ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }

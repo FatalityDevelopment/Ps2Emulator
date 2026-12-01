@@ -15,6 +15,7 @@ mod assemble;
 mod code_search;
 mod debug;
 pub(crate) mod describe;
+pub(crate) mod expansions;
 mod media;
 pub(crate) mod modules;
 mod search;
@@ -41,6 +42,7 @@ use crate::{
         code_server::CodeServer,
         event,
         execution_server::{Execution, ExecutionServer},
+        expansions_server::ExpansionsServer,
         input_server::InputServer,
         media_server::MediaServer,
         memory_server::MemoryServer,
@@ -80,7 +82,7 @@ macro_rules! limited {
 }
 
 /// The CDP services served, for `Hello`.
-const SERVICES: [&str; 17] = [
+const SERVICES: [&str; 18] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -92,6 +94,7 @@ const SERVICES: [&str; 17] = [
     "consoledbg.v1.Input",
     "consoledbg.v1.Cheats",
     "consoledbg.v1.Storage",
+    "consoledbg.v1.Expansions",
     "consoledbg.v1.Modules",
     "consoledbg.v1.Search",
     "consoledbg.v1.Snapshots",
@@ -147,6 +150,7 @@ impl Cdp {
             .add_service(limited!(InputServer, self.clone()))
             .add_service(limited!(CheatsServer, self.clone()))
             .add_service(limited!(StorageServer, self.clone()))
+            .add_service(limited!(ExpansionsServer, self.clone()))
             .add_service(limited!(ModulesServer, self.clone()))
             .add_service(limited!(SearchServer, self.clone()))
             .add_service(limited!(SnapshotsServer, self.clone()))
@@ -209,12 +213,14 @@ impl Target for Cdp {
 
     async fn describe(&self, _: Request<cdp::DescribeRequest>) -> Reply<cdp::TargetDescription> {
         let paths = self.0.shared.memcards.clone();
-        let (spaces, storage, serial) = self
+        let fitted = self.0.shared.hdd_fitted.load(std::sync::atomic::Ordering::Relaxed);
+        let (spaces, storage, serial, bay) = self
             .0
             .host
             .call(move |system, _| {
                 let serial = system.bus.cdvd.disc().and_then(ps2_cdvd::Disc::serial);
-                (describe::spaces(system), storage::slots(system, &paths), serial)
+                let bay = expansions::bay(system, fitted);
+                (describe::spaces(system), storage::slots(system, &paths, fitted), serial, bay)
             })
             .await?;
         let screens = describe::screens();
@@ -226,7 +232,7 @@ impl Target for Cdp {
             screens,
             input_ports: describe::input_ports(),
             storage,
-            expansions: Vec::new(),
+            expansions: vec![bay],
             cheat_formats: vec![CHEAT_FORMAT.into()],
             capabilities: CAPABILITIES.iter().map(|&c| c.into()).collect(),
             settings_schema_json: r#"{"type":"object","properties":{}}"#.into(),
