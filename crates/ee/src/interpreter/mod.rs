@@ -24,7 +24,7 @@ impl Ee {
     pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, i: Instruction) -> ExecResult {
         let (rs, rt) = (i.rs(), i.rt());
         match i.opcode() {
-            0x00 => self.special(i),
+            0x00 => return self.special(i),
             0x01 => self.regimm(i),
             0x02 => self.op_j(i),
             0x03 => self.op_jal(i),
@@ -84,7 +84,7 @@ impl Ee {
 
     /// SPECIAL (opcode 0x00): register-register operations.
     #[inline(always)]
-    fn special(&mut self, i: Instruction) {
+    fn special(&mut self, i: Instruction) -> Result<(), EeError> {
         let (rs, rt, rd, sa) = (i.rs(), i.rt(), i.rd(), i.sa());
         let (s, t) = (self.gpr64(rs), self.gpr64(rt));
         match i.funct() {
@@ -99,7 +99,7 @@ impl Ee {
             0x0a if t == 0 => self.set_gpr64(rd, s),
             0x0b if t != 0 => self.set_gpr64(rd, s),
             0x0a | 0x0b => {}
-            0x0c => self.raise(Exception::Syscall),
+            0x0c => return self.op_syscall(),
             0x0d => self.raise(Exception::Breakpoint),
             // SYNC: memory ordering is always strict here.
             0x0f => {}
@@ -144,6 +144,20 @@ impl Ee {
             0x3f => self.set_gpr64(rd, ((t as i64) >> (sa + 32)) as u64),
             _ => self.raise(Exception::ReservedInstruction),
         }
+        Ok(())
+    }
+
+    /// `SYSCALL`: the syscall exception, unless the host asked to see this
+    /// syscall first ([`Ee::trap_syscall`]).
+    fn op_syscall(&mut self) -> Result<(), EeError> {
+        if let Some(number) = self.syscall_trap {
+            let v1 = self.gpr32(3) as i32;
+            if v1 == number || v1 == number.wrapping_neg() {
+                return Err(EeError::SyscallTrap { pc: self.current_pc, number });
+            }
+        }
+        self.raise(Exception::Syscall);
+        Ok(())
     }
 
     /// REGIMM (opcode 0x01): branches/traps against zero or an immediate.

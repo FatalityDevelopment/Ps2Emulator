@@ -451,6 +451,12 @@ impl Recompiler {
         FIRST_BLOCK + (self.blocks.len() - 1) as u32
     }
 
+    /// Drops every compiled block: for a host that changed code in RAM
+    /// behind the bus (fast boot loading the game).
+    pub fn flush(&mut self, ee: &mut Ee) {
+        self.clear(ee);
+    }
+
     /// Drops every block.
     fn clear(&mut self, ee: &mut Ee) {
         if let Some(arena) = &mut self.arena {

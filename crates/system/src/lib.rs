@@ -10,6 +10,7 @@ pub mod dmac;
 pub mod dve;
 mod ee_dma;
 pub mod elf;
+mod fast_boot;
 pub mod gif;
 mod gif_dma;
 pub mod intc;
