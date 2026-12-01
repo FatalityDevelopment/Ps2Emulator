@@ -59,11 +59,168 @@ struct Session {
     millis: u32,
 }
 
+/// A copy of a memory space, kept for diffs and an address's history.
 struct Snapshot {
     name: String,
     space: AddressSpace,
     field: u64,
+    /// When it was taken, Unix time in milliseconds.
+    taken_ms: u64,
     data: Arc<Vec<u8>>,
+}
+
+/// What a snapshot is, without its data (both protocols list snapshots).
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotMeta {
+    pub(crate) id: u32,
+    pub(crate) name: String,
+    pub(crate) space: AddressSpace,
+    pub(crate) field: u64,
+    pub(crate) taken_ms: u64,
+    pub(crate) size: u64,
+}
+
+fn meta(id: u32, s: &Snapshot) -> SnapshotMeta {
+    SnapshotMeta {
+        id,
+        name: s.name.clone(),
+        space: s.space,
+        field: s.field,
+        taken_ms: s.taken_ms,
+        size: s.data.len() as u64,
+    }
+}
+
+/// One stretch two snapshots (or a snapshot and memory now) differ in: its
+/// offset, length, and up to SPAN_BYTES of each side.
+pub(crate) struct ChangedSpan {
+    pub(crate) offset: usize,
+    pub(crate) length: usize,
+    pub(crate) before: Vec<u8>,
+    pub(crate) after: Vec<u8>,
+}
+
+/// Bytes an address's history shows, at most.
+pub(crate) const MAX_HISTORY_BYTES: usize = 64;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Service {
+    /// Copies a memory space into a new snapshot.
+    pub(crate) async fn take_snapshot(
+        &self,
+        name: String,
+        space: AddressSpace,
+    ) -> Result<SnapshotMeta, Status> {
+        if lock(&self.shared.search.snapshots).len() >= MAX_SNAPSHOTS {
+            return Err(Status::resource_exhausted(format!(
+                "{MAX_SNAPSHOTS} snapshots are kept: drop one first"
+            )));
+        }
+        let data = self
+            .host
+            .call(move |system, _| {
+                let size = space.size(system) as usize;
+                read_range(system, space, 0, size)
+            })
+            .await??;
+        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
+        let snapshot = Snapshot { name, space, field, taken_ms: now_ms(), data: Arc::new(data) };
+        let id = self.shared.search.id();
+        let info = meta(id, &snapshot);
+        lock(&self.shared.search.snapshots).insert(id, snapshot);
+        Ok(info)
+    }
+
+    /// The snapshots kept, oldest first.
+    pub(crate) fn snapshots(&self) -> Vec<SnapshotMeta> {
+        lock(&self.shared.search.snapshots).iter().map(|(&id, s)| meta(id, s)).collect()
+    }
+
+    pub(crate) fn drop_snapshot(&self, id: u32) -> Result<(), Status> {
+        match lock(&self.shared.search.snapshots).remove(&id) {
+            Some(_) => Ok(()),
+            None => Err(Status::not_found(format!("no snapshot {id}"))),
+        }
+    }
+
+    /// Where two snapshots differ (or a snapshot and memory now, with no
+    /// `after`), in `unit`-byte steps from `from`: at most `limit` spans,
+    /// the space, and the offset the next page starts at when there is more.
+    pub(crate) async fn diff_snapshots(
+        &self,
+        before: u32,
+        after: Option<u32>,
+        unit: usize,
+        from: usize,
+        limit: usize,
+    ) -> Result<(AddressSpace, Vec<ChangedSpan>, Option<u64>), Status> {
+        let (before, space) = {
+            let snapshots = lock(&self.shared.search.snapshots);
+            let s = snapshots
+                .get(&before)
+                .ok_or_else(|| Status::not_found(format!("no snapshot {before}")))?;
+            (Arc::clone(&s.data), s.space)
+        };
+        let after = match after {
+            Some(id) => {
+                let snapshots = lock(&self.shared.search.snapshots);
+                let s = snapshots
+                    .get(&id)
+                    .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))?;
+                if s.space != space {
+                    return Err(Status::invalid_argument("the snapshots are of different spaces"));
+                }
+                Arc::clone(&s.data)
+            }
+            None => {
+                let len = before.len();
+                Arc::new(self.host.call(move |system, _| read_range(system, space, 0, len)).await??)
+            }
+        };
+        let (spans, next) = blocking(move || {
+            // One past the limit says whether there is more.
+            let mut spans = scan::diff(&before, &after, unit, from, limit + 1);
+            let next = (spans.len() > limit).then(|| spans[limit].0 as u64);
+            spans.truncate(limit);
+            let side =
+                |data: &[u8], at: usize, len: usize| data[at..at + len.min(SPAN_BYTES)].to_vec();
+            let spans = spans
+                .into_iter()
+                .map(|(at, len)| ChangedSpan {
+                    offset: at,
+                    length: len,
+                    before: side(&before, at, len),
+                    after: side(&after, at, len),
+                })
+                .collect();
+            (spans, next)
+        })
+        .await?;
+        Ok((space, spans, next))
+    }
+
+    /// The bytes at an offset of a space in each snapshot of it, oldest
+    /// first (at most MAX_HISTORY_BYTES of them).
+    pub(crate) fn snapshot_history(
+        &self,
+        space: AddressSpace,
+        offset: usize,
+        length: usize,
+    ) -> Vec<(SnapshotMeta, Vec<u8>)> {
+        let length = length.clamp(1, MAX_HISTORY_BYTES);
+        lock(&self.shared.search.snapshots)
+            .iter()
+            .filter(|(_, s)| s.space == space)
+            .filter_map(|(&id, s)| {
+                Some((meta(id, s), s.data.get(offset..offset.checked_add(length)?)?.to_vec()))
+            })
+            .collect()
+    }
 }
 
 /// What Search and Snapshots keep.
@@ -449,13 +606,13 @@ impl Search for Service {
     }
 }
 
-fn snapshot_info(id: u32, s: &Snapshot) -> proto::SnapshotInfo {
+fn snapshot_info(m: &SnapshotMeta) -> proto::SnapshotInfo {
     proto::SnapshotInfo {
-        id,
-        name: s.name.clone(),
-        space: space_to_wire(s.space).into(),
-        size: s.data.len() as u64,
-        field: s.field,
+        id: m.id,
+        name: m.name.clone(),
+        space: space_to_wire(m.space).into(),
+        size: m.size,
+        field: m.field,
     }
 }
 
@@ -467,108 +624,51 @@ impl Snapshots for Service {
     ) -> Reply<proto::SnapshotInfo> {
         let r = request.into_inner();
         let space = memory_space(r.space, AddressSpace::EeRam)?;
-        if lock(&self.shared.search.snapshots).len() >= MAX_SNAPSHOTS {
-            return Err(Status::resource_exhausted(format!(
-                "{MAX_SNAPSHOTS} snapshots are kept: drop one first"
-            )));
-        }
-        let data = self
-            .host
-            .call(move |system, _| {
-                let size = space.size(system) as usize;
-                read_range(system, space, 0, size)
-            })
-            .await??;
-        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
-        let snapshot = Snapshot { name: r.name, space, field, data: Arc::new(data) };
-        let id = self.shared.search.id();
-        let reply = snapshot_info(id, &snapshot);
-        lock(&self.shared.search.snapshots).insert(id, snapshot);
+        let reply = snapshot_info(&self.take_snapshot(r.name, space).await?);
         Ok(Response::new(reply))
     }
 
     async fn list(&self, _: Request<Empty>) -> Reply<proto::SnapshotList> {
-        let snapshots = lock(&self.shared.search.snapshots)
-            .iter()
-            .map(|(&id, s)| snapshot_info(id, s))
-            .collect();
+        let snapshots = self.snapshots().iter().map(snapshot_info).collect();
         Ok(Response::new(proto::SnapshotList { snapshots }))
     }
 
     async fn drop(&self, request: Request<proto::SnapshotRef>) -> Reply<Empty> {
-        let id = request.into_inner().id;
-        match lock(&self.shared.search.snapshots).remove(&id) {
-            Some(_) => Ok(Response::new(Empty {})),
-            None => Err(Status::not_found(format!("no snapshot {id}"))),
-        }
+        self.drop_snapshot(request.into_inner().id)?;
+        Ok(Response::new(Empty {}))
     }
 
     async fn diff(&self, request: Request<proto::DiffRequest>) -> Reply<proto::DiffReply> {
         let r = request.into_inner();
-        let (before, space) = {
-            let snapshots = lock(&self.shared.search.snapshots);
-            let s = snapshots
-                .get(&r.before)
-                .ok_or_else(|| Status::not_found(format!("no snapshot {}", r.before)))?;
-            (Arc::clone(&s.data), s.space)
-        };
-        let after = match r.after {
-            Some(id) => {
-                let snapshots = lock(&self.shared.search.snapshots);
-                let s = snapshots
-                    .get(&id)
-                    .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))?;
-                if s.space != space {
-                    return Err(Status::invalid_argument("the snapshots are of different spaces"));
-                }
-                Arc::clone(&s.data)
-            }
-            None => {
-                let len = before.len();
-                Arc::new(self.host.call(move |system, _| read_range(system, space, 0, len)).await??)
-            }
-        };
         let unit = if r.unit == 0 { 4 } else { r.unit as usize };
         let limit = if r.limit == 0 { DEFAULT_SPANS } else { r.limit.min(MAX_SPANS) } as usize;
-        let from = r.from as usize;
-        let reply = blocking(move || {
-            // One past the limit says whether there is more.
-            let mut spans = scan::diff(&before, &after, unit, from, limit + 1);
-            let next = (spans.len() > limit).then(|| spans[limit].0 as u64);
-            spans.truncate(limit);
-            let side =
-                |data: &[u8], at: usize, len: usize| data[at..at + len.min(SPAN_BYTES)].to_vec();
-            proto::DiffReply {
-                spans: spans
-                    .into_iter()
-                    .map(|(at, len)| proto::DiffSpan {
-                        offset: at as u64,
-                        length: len as u32,
-                        before: side(&before, at, len),
-                        after: side(&after, at, len),
-                    })
-                    .collect(),
-                next,
-            }
-        })
-        .await?;
-        Ok(Response::new(reply))
+        let (_, spans, next) =
+            self.diff_snapshots(r.before, r.after, unit, r.from as usize, limit).await?;
+        Ok(Response::new(proto::DiffReply {
+            spans: spans
+                .into_iter()
+                .map(|c| proto::DiffSpan {
+                    offset: c.offset as u64,
+                    length: c.length as u32,
+                    before: c.before,
+                    after: c.after,
+                })
+                .collect(),
+            next,
+        }))
     }
 
     async fn history(&self, request: Request<proto::HistoryRequest>) -> Reply<proto::HistoryReply> {
         let r = request.into_inner();
         let space = memory_space(r.space, AddressSpace::EeRam)?;
-        let (at, len) = (r.offset as usize, r.length.clamp(1, 64) as usize);
-        let values = lock(&self.shared.search.snapshots)
-            .iter()
-            .filter(|(_, s)| s.space == space)
-            .filter_map(|(&id, s)| {
-                Some(proto::HistoryValue {
-                    snapshot: id,
-                    name: s.name.clone(),
-                    field: s.field,
-                    data: s.data.get(at..at + len)?.to_vec(),
-                })
+        let values = self
+            .snapshot_history(space, r.offset as usize, r.length as usize)
+            .into_iter()
+            .map(|(m, data)| proto::HistoryValue {
+                snapshot: m.id,
+                name: m.name,
+                field: m.field,
+                data,
             })
             .collect();
         Ok(Response::new(proto::HistoryReply { values }))

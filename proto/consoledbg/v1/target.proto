@@ -67,7 +67,8 @@ message TargetDescription {
   //   state.save, state.load
   //   storage.create, storage.hot-swap
   //   cheats.native
-  //   search, snapshots, modules, symbols, threads, call-stack, trace.execution, trace.access, settings.write
+  //   search, snapshots, snapshots.history, modules, symbols, threads, call-stack, trace.execution, trace.access,
+  //   settings.write
   repeated string capabilities = 10;
   // The emulator's settings as JSON Schema (draft 2020-12) with CDP UI hints; see settings.proto.
   string settings_schema_json = 11;

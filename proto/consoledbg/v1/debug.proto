@@ -203,6 +203,9 @@ message DisassembleRequest {
   // sees (`Instruction.hint`); none by default. Servers that cannot leave
   // `hint` empty.
   HintLevel hints = 6;
+  // Disassemble these bytes as if they were at `address`, instead of reading memory (a value from a snapshot, or
+  // bytes about to be written). `count` and `before` are ignored; no hints are given.
+  bytes data = 7;
 }
 
 enum HintLevel {
