@@ -19,6 +19,9 @@ usage:
   ps2 hardware-map [<out.json>]   the device register map, for console packs
   ps2 asm   [<line>...] [--at <address>] [--iop]   assemble lines (or standard input), with
             Code Designer's syntax and labels; prints address, word and disassembly
+  ps2 disasm <file> [--at <address>] [--offset <hex>] [--length <hex>] [--json]   disassemble a
+            memory dump's words (EE and IOP code) as if they were at <address> (default:
+            the offset); --json prints [{\"address\", \"word\", \"text\"}] for Code Designer Studio
   ps2 cds   check|compile <script.cds> [--json] [--labels <dir>]   compile a Code Designer
             Script: diagnostics, and with compile its codes; --labels names a folder of
             label sets (Studio's labels/<serial>) whose names :refs may use; <script.cds>
@@ -30,7 +33,8 @@ options:
                      the REPL's `gsdump`, replays of it, default 3), programs to run for
                      bench-vu (default: 2000)
   --trace N          print the last N executed instructions when execution stops
-  --memcard <path>   memory card image (or folder, as PCSX2 keeps them) for slot 1; blank if missing, saved on exit
+  --memcard <path>   memory card image (or a folder of saves, as PCSX2's folder cards) for
+                     slot 1; created blank if missing, saved on exit
   --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
                      defaults if missing, saved on exit
   --disc <path>      ISO disc image to insert into the drive
@@ -106,6 +110,15 @@ pub(crate) enum Command {
         path: PathBuf,
         json: bool,
         labels: Option<PathBuf>,
+    },
+    /// Disassembles the words of a file from `offset` (`length` bytes, or to
+    /// its end) as if they were at `at` (default: the offset).
+    Disasm {
+        path: PathBuf,
+        at: Option<u32>,
+        offset: u64,
+        length: Option<u64>,
+        json: bool,
     },
 }
 
@@ -184,6 +197,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut network = false;
     let (mut at, mut iop) = (None, false);
     let (mut json, mut labels) = (false, None);
+    let (mut offset, mut length) = (None, None);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -211,6 +225,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--at" => at = Some(hex_address(&value("--at")?)?),
             "--iop" => iop = true,
             "--json" => json = true,
+            "--offset" => offset = Some(u64::from(hex_address(&value("--offset")?)?)),
+            "--length" => length = Some(u64::from(hex_address(&value("--length")?)?)),
             "--labels" => labels = Some(PathBuf::from(value("--labels")?)),
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
@@ -261,13 +277,31 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             };
             (Command::Cds { compile, path, json, labels: labels.take() }, 0)
         }
+        "disasm" => {
+            let path = path()?;
+            let disasm = Command::Disasm {
+                path,
+                at: at.take(),
+                offset: offset.take().unwrap_or(0),
+                length: length.take(),
+                json,
+            };
+            (disasm, 0)
+        }
         other => return Err(format!("unknown command `{other}`")),
     };
-    if (json || labels.is_some()) && !matches!(command, Command::Cds { .. }) {
-        return Err("--json and --labels work with `cds`".into());
+    let is_disasm = matches!(command, Command::Disasm { .. });
+    if json && !is_disasm && !matches!(command, Command::Cds { .. }) {
+        return Err("--json works with `cds` and `disasm`".into());
+    }
+    if labels.is_some() && !matches!(command, Command::Cds { .. }) {
+        return Err("--labels works with `cds`".into());
     }
     if (at.is_some() || iop) && !matches!(command, Command::Asm { .. }) {
-        return Err("--at and --iop work with `asm`".into());
+        return Err("--at works with `asm` and `disasm`, --iop with `asm`".into());
+    }
+    if (offset.is_some() || length.is_some()) && !is_disasm {
+        return Err("--offset and --length work with `disasm`".into());
     }
     let is_mcp = matches!(command, Command::Mcp { .. });
     if attach.is_some() && !is_mcp {
@@ -420,6 +454,22 @@ mod tests {
         assert_eq!(args.memcard, Some("card.ps2".into()));
         assert_eq!(parse_str("bios b.bin --nvram b.nvm").unwrap().nvram, Some("b.nvm".into()));
         assert_eq!(parse_str("bios b.bin --disc game.iso").unwrap().disc, Some("game.iso".into()));
+        assert_eq!(
+            parse_str("disasm ram.bin --at 0x100000 --offset 100000 --length 4000 --json")
+                .unwrap()
+                .command,
+            Command::Disasm {
+                path: "ram.bin".into(),
+                at: Some(0x10_0000),
+                offset: 0x10_0000,
+                length: Some(0x4000),
+                json: true,
+            }
+        );
+        assert!(parse_str("disasm").is_err());
+        assert!(parse_str("disasm ram.bin --iop").is_err());
+        assert!(parse_str("bios b.bin --offset 4").is_err());
+        assert!(parse_str("bios b.bin --json").is_err());
     }
 
     #[test]

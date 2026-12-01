@@ -76,6 +76,51 @@ fn assemble(lines: &[String], at: u32, iop: bool) -> Result<(), String> {
     }
 }
 
+/// Bytes `ps2 disasm` reads at most: EE RAM twice over.
+const DISASM_MAX: u64 = 64 << 20;
+
+/// `ps2 disasm`: a memory dump's words as the debugger disassembles them,
+/// one `address word text` line each, or as JSON for Code Designer Studio's
+/// Disassembly of a dump.
+fn disassemble_file(
+    path: &Path,
+    at: Option<u32>,
+    offset: u64,
+    length: Option<u64>,
+    json: bool,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let size = file.metadata().map_err(failed)?.len();
+    let length = length.unwrap_or_else(|| size.saturating_sub(offset)).min(DISASM_MAX);
+    file.seek(SeekFrom::Start(offset)).map_err(failed)?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes).map_err(failed)?;
+    let at = at.unwrap_or(offset as u32);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut write = |text: String| out.write_all(text.as_bytes()).map_err(|e| e.to_string());
+    if json {
+        write("[".into())?;
+    }
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let address = at.wrapping_add(4 * i as u32);
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let text = ps2_ee::disassemble(ps2_ee::Instruction(word), address);
+        if json {
+            let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+            let comma = if i == 0 { "" } else { "," };
+            write(format!("{comma}{{\"address\":{address},\"word\":{word},\"text\":\"{text}\"}}"))?;
+        } else {
+            write(format!("{address:08x}  {word:08x}  {text}\n"))?;
+        }
+    }
+    if json {
+        write("]\n".into())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 /// `ps2 cds check|compile`: diagnostics as `file:line:column: severity`
 /// lines (and the codes when compiling), or everything as JSON. Fails
 /// when the script has errors.
@@ -153,6 +198,9 @@ fn run(args: &Args) -> Result<(), String> {
     if let Command::Asm { lines, at, iop } = &args.command {
         return assemble(lines, *at, *iop);
     }
+    if let Command::Disasm { path, at, offset, length, json } = &args.command {
+        return disassemble_file(path, *at, *offset, *length, *json);
+    }
     if let Command::Cds { compile, path, json, labels } = &args.command {
         return cds(*compile, path, *json, labels.as_deref());
     }
@@ -179,6 +227,7 @@ fn run(args: &Args) -> Result<(), String> {
         | Command::HardwareMap { .. }
         | Command::Mcp { .. }
         | Command::Asm { .. }
+        | Command::Disasm { .. }
         | Command::Cds { .. } => {
             unreachable!("handled above")
         }
@@ -266,6 +315,7 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::HardwareMap { .. }
             | Command::Mcp { .. }
             | Command::Asm { .. }
+            | Command::Disasm { .. }
             | Command::Cds { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
