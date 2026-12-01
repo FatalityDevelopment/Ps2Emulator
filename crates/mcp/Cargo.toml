@@ -8,7 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ps2-cds = { path = "../cds" }
 ps2-debug-server = { path = "../debug-server" }
+ps2-ee = { path = "../ee" }
 rmcp = { version = "3.11", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false }
 schemars = "1"
