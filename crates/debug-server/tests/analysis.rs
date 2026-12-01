@@ -355,3 +355,41 @@ fn cdp_disassembles_bytes_given_as_if_at_the_address() {
         assert_eq!((lines[1].0, lines[1].2), (0x10_0004, Some(0x10_0000)));
     });
 }
+
+#[test]
+fn cdp_assembles_lines_with_labels_and_reports_errors() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut code = CdpCodeClient::connect(emulator.url()).await.unwrap();
+        let request = |isa: &str, source: &str| cdp::AssembleRequest {
+            isa: isa.into(),
+            address: 0x10_0000,
+            source: source.into(),
+            symbols: [("helper".to_owned(), 0x10_0400)].into(),
+        };
+        let reply = code
+            .assemble(request(
+                "mips-r5900",
+                "loop:
+ addiu t0, t0, -1
+ bne t0, zero, :loop
+ jal :helper
+ frob",
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let words: Vec<u32> =
+            reply.data.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(words, [0x2508_ffff, 0x1500_fffe, 0x0c04_0100, 0]);
+        assert_eq!(reply.errors.len(), 1);
+        assert_eq!((reply.errors[0].line, reply.errors[0].column), (5, 2));
+        assert_eq!(reply.line_addresses[&3], 0x10_0004);
+
+        let iop =
+            code.assemble(request("mips-r3000", "pand v0, a0, a1")).await.unwrap().into_inner();
+        assert!(iop.errors[0].message.contains("R3000A"), "{iop:?}");
+        let other = code.assemble(request("arm7", "nop")).await.unwrap_err();
+        assert_eq!(other.code(), Code::Unimplemented);
+    });
+}

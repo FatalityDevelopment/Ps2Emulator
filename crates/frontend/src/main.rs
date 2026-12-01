@@ -42,6 +42,40 @@ fn main() -> ExitCode {
     }
 }
 
+/// `ps2 asm`: assembles lines (standard input when none are given) and
+/// prints each word's address, the word and its disassembly; errors go to
+/// standard error with their line and column.
+fn assemble(lines: &[String], at: u32, iop: bool) -> Result<(), String> {
+    use std::io::Read;
+    let source = if lines.is_empty() {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("reading standard input: {e}"))?;
+        text
+    } else {
+        lines.join("\n")
+    };
+    let cpu = if iop { ps2_ee::asm::Cpu::R3000 } else { ps2_ee::asm::Cpu::R5900 };
+    let mut failed = 0;
+    for line in ps2_ee::asm::assemble_source(&source, at, cpu, &std::collections::HashMap::new()) {
+        match line.word {
+            Ok(word) => {
+                let text = ps2_ee::disassemble(ps2_ee::Instruction(word), line.address);
+                println!("{:08x}  {word:08x}  {text}", line.address);
+            }
+            Err(e) => {
+                eprintln!("line {}, column {}: {}", line.line, e.column, e.message);
+                failed += 1;
+            }
+        }
+    }
+    match failed {
+        0 => Ok(()),
+        n => Err(format!("{n} line{} did not assemble", if n == 1 { "" } else { "s" })),
+    }
+}
+
 fn run(args: &Args) -> Result<(), String> {
     if let Command::BenchGs { trace } = &args.command {
         match trace {
@@ -66,6 +100,9 @@ fn run(args: &Args) -> Result<(), String> {
             }
         };
     }
+    if let Command::Asm { lines, at, iop } = &args.command {
+        return assemble(lines, *at, *iop);
+    }
     // Standard output belongs to the MCP protocol: print nothing else.
     if let Command::Mcp { attach, readonly } = &args.command {
         return debugging::run_mcp(attach, *readonly);
@@ -87,7 +124,8 @@ fn run(args: &Args) -> Result<(), String> {
         Command::BenchGs { .. }
         | Command::BenchVu
         | Command::HardwareMap { .. }
-        | Command::Mcp { .. } => {
+        | Command::Mcp { .. }
+        | Command::Asm { .. } => {
             unreachable!("handled above")
         }
     };
@@ -172,7 +210,8 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::BenchGs { .. }
             | Command::BenchVu
             | Command::HardwareMap { .. }
-            | Command::Mcp { .. } => None,
+            | Command::Mcp { .. }
+            | Command::Asm { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name, session)?;

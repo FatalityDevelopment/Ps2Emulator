@@ -17,6 +17,8 @@ usage:
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
   ps2 hardware-map [<out.json>]   the device register map, for console packs
+  ps2 asm   [<line>...] [--at <address>] [--iop]   assemble lines (or standard input), with
+            Code Designer's syntax and labels; prints address, word and disassembly
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
@@ -84,6 +86,13 @@ pub(crate) enum Command {
     Mcp {
         attach: String,
         readonly: bool,
+    },
+    /// Assembles `lines` (standard input when empty) from `at`, for the IOP
+    /// with `iop`.
+    Asm {
+        lines: Vec<String>,
+        at: u32,
+        iop: bool,
     },
 }
 
@@ -160,6 +169,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut port_file = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
+    let (mut at, mut iop) = (None, false);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -184,6 +194,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--network" => network = true,
+            "--at" => at = Some(hex_address(&value("--at")?)?),
+            "--iop" => iop = true,
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
@@ -217,8 +229,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             let attach = attach.take().unwrap_or_else(|| crate::debugging::DEFAULT_ATTACH.into());
             (Command::Mcp { attach, readonly }, 0)
         }
+        "asm" => {
+            let lines = positional.drain(..).map(|p| p.to_string_lossy().into_owned()).collect();
+            (Command::Asm { lines, at: at.take().unwrap_or(0), iop }, 0)
+        }
         other => return Err(format!("unknown command `{other}`")),
     };
+    if (at.is_some() || iop) && !matches!(command, Command::Asm { .. }) {
+        return Err("--at and --iop work with `asm`".into());
+    }
     let is_mcp = matches!(command, Command::Mcp { .. });
     if attach.is_some() && !is_mcp {
         return Err("--attach works with `mcp`".into());
@@ -305,6 +324,12 @@ fn server_address(text: &str) -> Result<SocketAddr, String> {
 
 /// A count; `_` separators and the suffixes `k`, `m` and `g` (thousands,
 /// millions, billions) are accepted.
+/// An address in hex, with or without 0x (`--at 0x00100000`).
+fn hex_address(text: &str) -> Result<u32, String> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    u32::from_str_radix(digits, 16).map_err(|_| format!("`{text}` is not a hex address"))
+}
+
 pub(crate) fn number(text: &str) -> Result<u64, String> {
     let digits = text.replace('_', "").to_ascii_lowercase();
     let (digits, scale) = match digits.chars().last() {
