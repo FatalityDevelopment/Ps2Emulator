@@ -7,7 +7,7 @@ use crate::input::Press;
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
-            [--memcard2 <card.ps2>] [--network] [--hdd <image.raw>]
+            [--memcard2 <card.ps2>] [--network] [--hdd <image.raw>] [--fast-boot]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
             [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
@@ -67,6 +67,8 @@ options:
                      learn the port (the server speaks ps2debug and the Console Debug Protocol)
   --mcp              with --debug-server: also serve the MCP tools over streamable HTTP
                      at http://<address:port>/mcp, for MCP hosts that connect to a URL
+  --fast-boot        with --disc: skip the BIOS logo and browser and start the game (the
+                     BIOS still boots the kernels; its start of OSDSYS starts the game)
   --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
                      gives the PS2 192.0.2.100, DNS and the internet are reached through
                      host sockets, and the gateway 192.0.2.1 is the host's loopback
@@ -168,6 +170,8 @@ pub(crate) struct Args {
     pub(crate) mcp_http: Option<bool>,
     /// `--network`: attach the network adapter.
     pub(crate) network: bool,
+    /// `--fast-boot`: start the disc's game without the BIOS screens.
+    pub(crate) fast_boot: bool,
     /// `--hdd`: the hard disk image on the network adapter.
     pub(crate) hdd: Option<PathBuf>,
 }
@@ -203,6 +207,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut port_file = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
+    let mut fast_boot = false;
     let mut hdd = None;
     let mut memcard2 = None;
     let (mut at, mut iop) = (None, false);
@@ -233,6 +238,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--network" => network = true,
+            "--fast-boot" => fast_boot = true,
             "--hdd" => hdd = Some(PathBuf::from(value("--hdd")?)),
             "--at" => at = Some(hex_address(&value("--at")?)?),
             "--iop" => iop = true,
@@ -362,6 +368,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
         return Err("--network works with `bios` and `elf`".into());
     }
+    if fast_boot && !matches!(command, Command::Bios { .. }) {
+        return Err("--fast-boot works with `bios` (and --disc)".into());
+    }
     if hdd.is_some() && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
         return Err("--hdd works with `bios` and `elf`".into());
     }
@@ -391,6 +400,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         port_file,
         mcp_http: mcp.then_some(readonly),
         network,
+        fast_boot,
         hdd,
     })
 }
@@ -460,6 +470,7 @@ mod tests {
                 port_file: None,
                 mcp_http: None,
                 network: false,
+                fast_boot: false,
                 hdd: None,
             }
         );
@@ -539,6 +550,9 @@ mod tests {
         assert!(parse_str("bench --network").is_err());
         assert_eq!(parse_str("bios b.bin --hdd d.raw").unwrap().hdd, Some("d.raw".into()));
         assert!(parse_str("bench --hdd d.raw").is_err());
+        assert!(parse_str("bios b.bin --disc g.iso --fast-boot").unwrap().fast_boot);
+        assert!(!parse_str("bios b.bin").unwrap().fast_boot);
+        assert!(parse_str("elf g.elf --fast-boot").is_err());
     }
 
     #[test]

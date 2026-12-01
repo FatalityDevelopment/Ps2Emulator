@@ -146,6 +146,13 @@ impl Disc {
         self.boot_path.as_deref().and_then(serial_of)
     }
 
+    /// A file in the disc's root directory (case-insensitive, `;1` ignored),
+    /// or `None` when it is not there or the disc is not ISO 9660.
+    /// Files up to 32 MiB (main RAM) are read.
+    pub fn read_root_file(&mut self, name: &str) -> Option<Vec<u8>> {
+        crate::iso9660::read_file_up_to(self.source.as_mut(), name, 32 << 20)
+    }
+
     /// First sector of layer 1 on a dual-layer DVD (`None`: single layer).
     pub fn layer1_start(&self) -> Option<u32> {
         self.layer1_start

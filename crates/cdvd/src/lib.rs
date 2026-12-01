@@ -260,6 +260,11 @@ impl Cdvd {
         self.disc.as_ref()
     }
 
+    /// The disc in the drive, to read files from.
+    pub fn disc_mut(&mut self) -> Option<&mut Disc> {
+        self.disc.as_mut()
+    }
+
     /// Whether a read or TOC request is waiting for the DMA pump.
     #[inline]
     pub fn has_job(&self) -> bool {

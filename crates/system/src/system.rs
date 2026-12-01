@@ -56,7 +56,7 @@ pub struct System {
     /// INT0 as currently asserted to the EE (lags the INTC; see [`INT0_DELAY`]).
     int0: bool,
     /// EE code compiled to native code, used by [`System::run`].
-    recompiler: Recompiler,
+    pub(crate) recompiler: Recompiler,
 }
 
 impl System {
@@ -100,7 +100,10 @@ impl System {
             now = self.run_events(now);
         }
         self.bus.now = now;
-        self.ee.step(&mut self.bus)
+        match self.ee.step(&mut self.bus) {
+            Err(error) => self.on_ee_error(error),
+            ok => ok,
+        }
     }
 
     /// Like [`System::step`], reporting the instruction's bus accesses to
@@ -112,7 +115,10 @@ impl System {
             now = self.run_events(now);
         }
         self.bus.now = now;
-        self.ee.step(&mut Observed { bus: &mut self.bus, observer })
+        match self.ee.step(&mut Observed { bus: &mut self.bus, observer }) {
+            Err(error) => self.on_ee_error(error),
+            ok => ok,
+        }
     }
 
     /// Display timing: field and vertical blank lengths in EE cycles.
@@ -127,10 +133,18 @@ impl System {
     /// where it can (see [`System::set_recompiler`]), with the same result.
     pub fn run(&mut self, count: u64) -> Result<(), EeError> {
         let end = self.ee.cycles().saturating_add(count);
-        if self.recompiler.is_enabled() {
-            self.run_compiled(end)
-        } else {
-            self.run_interpreted(end)
+        loop {
+            let ran = if self.recompiler.is_enabled() {
+                self.run_compiled(end)
+            } else {
+                self.run_interpreted(end)
+            };
+            // A syscall the host asked to see (fast boot) is handled, then
+            // the run goes on.
+            match ran {
+                Err(error) => self.on_ee_error(error)?,
+                Ok(()) => return Ok(()),
+            }
         }
     }
 

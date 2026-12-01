@@ -302,6 +302,13 @@ fn run(args: &Args) -> Result<(), String> {
             disc.boot_path().unwrap_or("(no SYSTEM.CNF)")
         );
         system.bus.cdvd.insert_disc(disc);
+        if args.fast_boot {
+            if system.enable_fast_boot() {
+                println!("fast boot: the game starts where the BIOS would start OSDSYS");
+            } else {
+                println!("fast boot: not a PS2 disc; the BIOS boots as usual");
+            }
+        }
     }
     let session = match args.debug_server {
         Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
