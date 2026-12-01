@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 ps2-analysis = { path = "../analysis" }
 ps2-ee = { path = "../ee" }
+ps2-cds = { path = "../cds" }
+serde_json = "1"
 ps2-cdvd = { path = "../cdvd" }
 ps2-gs = { path = "../gs" }
 ps2-gpu = { path = "../gpu" }

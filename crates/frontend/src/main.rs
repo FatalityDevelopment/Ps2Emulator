@@ -76,6 +76,46 @@ fn assemble(lines: &[String], at: u32, iop: bool) -> Result<(), String> {
     }
 }
 
+/// `ps2 cds check|compile`: diagnostics as `file:line:column: severity`
+/// lines (and the codes when compiling), or everything as JSON. Fails
+/// when the script has errors.
+fn cds(compile: bool, path: &Path, json: bool, labels: Option<&Path>) -> Result<(), String> {
+    let labels = labels.map(ps2_cds::load_labels).unwrap_or_default();
+    let compiled =
+        ps2_cds::compile_file(path, labels).map_err(|e| format!("{}: {e}", path.display()))?;
+    if json {
+        let mut value = compiled.to_json();
+        if !compile {
+            for key in ["codes", "words", "sidecars"] {
+                value.as_object_mut().expect("an object").remove(key);
+            }
+        }
+        println!("{value}");
+    } else {
+        for d in &compiled.diagnostics {
+            let severity = match d.severity {
+                ps2_cds::Severity::Error => "error",
+                ps2_cds::Severity::Warning => "warning",
+            };
+            let code = d.code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
+            eprintln!(
+                "{}:{}:{}: {severity}{code}: {}",
+                path.display(),
+                d.line,
+                d.column,
+                d.message
+            );
+        }
+        if compile {
+            print!("{}", compiled.code_text());
+        }
+    }
+    if compiled.has_errors() {
+        return Err(format!("{} has errors", path.display()));
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), String> {
     if let Command::BenchGs { trace } = &args.command {
         match trace {
@@ -103,6 +143,9 @@ fn run(args: &Args) -> Result<(), String> {
     if let Command::Asm { lines, at, iop } = &args.command {
         return assemble(lines, *at, *iop);
     }
+    if let Command::Cds { compile, path, json, labels } = &args.command {
+        return cds(*compile, path, *json, labels.as_deref());
+    }
     // Standard output belongs to the MCP protocol: print nothing else.
     if let Command::Mcp { attach, readonly } = &args.command {
         return debugging::run_mcp(attach, *readonly);
@@ -125,7 +168,8 @@ fn run(args: &Args) -> Result<(), String> {
         | Command::BenchVu
         | Command::HardwareMap { .. }
         | Command::Mcp { .. }
-        | Command::Asm { .. } => {
+        | Command::Asm { .. }
+        | Command::Cds { .. } => {
             unreachable!("handled above")
         }
     };
@@ -211,7 +255,8 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::BenchVu
             | Command::HardwareMap { .. }
             | Command::Mcp { .. }
-            | Command::Asm { .. } => None,
+            | Command::Asm { .. }
+            | Command::Cds { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name, session)?;

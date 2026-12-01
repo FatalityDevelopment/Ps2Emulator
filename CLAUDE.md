@@ -5,7 +5,8 @@ A PlayStation 2 emulator written in Rust: `crates/ee` (R5900 core),
 `crates/spu2` (sound), `crates/sio2` (controller/memory card ports),
 `crates/system` (memory maps, BIOS, scheduler, devices), `crates/gs`
 (Graphics Synthesizer), `crates/vu` (vector units, VIF), `crates/ipu`
-(MPEG decoder), `crates/jit` (native code backend), `crates/gpu` (Vulkan
+(MPEG decoder), `crates/cds` (Code Designer Script compiler),
+`crates/jit` (native code backend), `crates/gpu` (Vulkan
 compute backend for the GS, see `docs/gpu-renderer.md`), `crates/debug`
 (debugger engine for remote debuggers, see `docs/codedesigner-analysis.md`),
 `crates/debug-server` (its opt-in gRPC server, `proto/ps2debug.proto`),

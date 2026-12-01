@@ -241,7 +241,7 @@ fn number(o: Operand) -> Result<i64, AsmError> {
     };
     let lower = body.to_ascii_lowercase();
     let parsed = if let Some(hex) = lower.strip_prefix("0x").or_else(|| lower.strip_prefix('$')) {
-        if hex.len() > 8 {
+        if hex.len() > 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(error(
                 o.column,
                 format!("{:?} has {} hex digits; at most 8", o.text, hex.len()),
