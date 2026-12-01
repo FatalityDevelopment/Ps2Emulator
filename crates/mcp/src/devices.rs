@@ -110,7 +110,7 @@ fn button_name(b: i32) -> &'static str {
     NAMES.get(b as usize).copied().unwrap_or("?")
 }
 
-fn patch_text(p: &proto::PatchInfo) -> String {
+pub(crate) fn patch_text(p: &proto::PatchInfo) -> String {
     let mut text = format!(
         "patch {:?}: {}, {} rows, applied in {} fields",
         p.name,
