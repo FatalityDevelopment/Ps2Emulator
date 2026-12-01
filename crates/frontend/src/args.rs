@@ -21,7 +21,8 @@ usage:
             Code Designer's syntax and labels; prints address, word and disassembly
   ps2 cds   check|compile <script.cds> [--json] [--labels <dir>]   compile a Code Designer
             Script: diagnostics, and with compile its codes; --labels names a folder of
-            label sets (Studio's labels/<serial>) whose names :refs may use
+            label sets (Studio's labels/<serial>) whose names :refs may use; <script.cds>
+            `-` reads standard input, its includes relative to the working folder
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);

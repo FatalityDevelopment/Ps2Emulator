@@ -81,8 +81,18 @@ fn assemble(lines: &[String], at: u32, iop: bool) -> Result<(), String> {
 /// when the script has errors.
 fn cds(compile: bool, path: &Path, json: bool, labels: Option<&Path>) -> Result<(), String> {
     let labels = labels.map(ps2_cds::load_labels).unwrap_or_default();
-    let compiled =
-        ps2_cds::compile_file(path, labels).map_err(|e| format!("{}: {e}", path.display()))?;
+    let compiled = if path.as_os_str() == "-" {
+        // An editor's unsaved text: includes are relative to the working folder.
+        use std::io::Read;
+        let mut source = String::new();
+        std::io::stdin()
+            .read_to_string(&mut source)
+            .map_err(|e| format!("reading standard input: {e}"))?;
+        let options = ps2_cds::Options { base_dir: std::env::current_dir().ok(), labels };
+        ps2_cds::compile(&source, &options)
+    } else {
+        ps2_cds::compile_file(path, labels).map_err(|e| format!("{}: {e}", path.display()))?
+    };
     if json {
         let mut value = compiled.to_json();
         if !compile {
