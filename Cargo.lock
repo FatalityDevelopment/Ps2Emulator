@@ -1222,6 +1222,7 @@ dependencies = [
  "font8x8",
  "minifb",
  "ps2-analysis",
+ "ps2-cds",
  "ps2-cdvd",
  "ps2-debug-server",
  "ps2-ee",
@@ -1232,6 +1233,7 @@ dependencies = [
  "ps2-sio2",
  "ps2-system",
  "ps2-vu",
+ "serde_json",
 ]
 
 [[package]]
@@ -1239,6 +1241,15 @@ name = "ps2-analysis"
 version = "0.1.0"
 dependencies = [
  "ps2-ee",
+]
+
+[[package]]
+name = "ps2-cds"
+version = "0.1.0"
+dependencies = [
+ "ps2-ee",
+ "regex",
+ "serde_json",
 ]
 
 [[package]]

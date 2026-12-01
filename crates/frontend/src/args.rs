@@ -19,6 +19,9 @@ usage:
   ps2 hardware-map [<out.json>]   the device register map, for console packs
   ps2 asm   [<line>...] [--at <address>] [--iop]   assemble lines (or standard input), with
             Code Designer's syntax and labels; prints address, word and disassembly
+  ps2 cds   check|compile <script.cds> [--json] [--labels <dir>]   compile a Code Designer
+            Script: diagnostics, and with compile its codes; --labels names a folder of
+            label sets (Studio's labels/<serial>) whose names :refs may use
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
@@ -93,6 +96,15 @@ pub(crate) enum Command {
         lines: Vec<String>,
         at: u32,
         iop: bool,
+    },
+    /// Compiles a CDS script: `check` reports its diagnostics, `compile`
+    /// its codes too; as JSON with `json`. `labels` is a folder of label
+    /// sets its `:refs` may name.
+    Cds {
+        compile: bool,
+        path: PathBuf,
+        json: bool,
+        labels: Option<PathBuf>,
     },
 }
 
@@ -170,6 +182,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
     let (mut at, mut iop) = (None, false);
+    let (mut json, mut labels) = (false, None);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -196,6 +209,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--network" => network = true,
             "--at" => at = Some(hex_address(&value("--at")?)?),
             "--iop" => iop = true,
+            "--json" => json = true,
+            "--labels" => labels = Some(PathBuf::from(value("--labels")?)),
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
@@ -233,8 +248,23 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             let lines = positional.drain(..).map(|p| p.to_string_lossy().into_owned()).collect();
             (Command::Asm { lines, at: at.take().unwrap_or(0), iop }, 0)
         }
+        "cds" => {
+            if positional.len() != 2 {
+                return Err("usage: ps2 cds check|compile <file> [--json] [--labels <dir>]".into());
+            }
+            let path = positional.pop().expect("two arguments");
+            let compile = match positional.pop().expect("two arguments").to_str() {
+                Some("check") => false,
+                Some("compile") => true,
+                _ => return Err("`cds` is `cds check <file>` or `cds compile <file>`".into()),
+            };
+            (Command::Cds { compile, path, json, labels: labels.take() }, 0)
+        }
         other => return Err(format!("unknown command `{other}`")),
     };
+    if (json || labels.is_some()) && !matches!(command, Command::Cds { .. }) {
+        return Err("--json and --labels work with `cds`".into());
+    }
     if (at.is_some() || iop) && !matches!(command, Command::Asm { .. }) {
         return Err("--at and --iop work with `asm`".into());
     }
@@ -409,6 +439,25 @@ mod tests {
         assert!(parse_str("bios b.bin --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);
+    }
+
+    #[test]
+    fn parses_the_cds_command() {
+        let args = parse_str("cds compile mod.cds --json --labels labels/SCUS-97275").unwrap();
+        assert_eq!(
+            args.command,
+            Command::Cds {
+                compile: true,
+                path: "mod.cds".into(),
+                json: true,
+                labels: Some("labels/SCUS-97275".into()),
+            }
+        );
+        let check = parse_str("cds check mod.cds").unwrap();
+        assert!(matches!(check.command, Command::Cds { compile: false, json: false, .. }));
+        assert!(parse_str("cds build mod.cds").is_err());
+        assert!(parse_str("cds mod.cds").is_err());
+        assert!(parse_str("bench --json").is_err());
     }
 
     #[test]

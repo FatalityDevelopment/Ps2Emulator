@@ -1,0 +1,16 @@
+[package]
+name = "ps2-cds"
+description = "Code Designer Script (CDS): the PS2 patch language, compiled to codes and patch words"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-ee = { path = "../ee" }
+regex = "1"
+serde_json = "1"
+
+[lints]
+workspace = true
