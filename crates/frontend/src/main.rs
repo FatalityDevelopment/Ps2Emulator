@@ -270,8 +270,10 @@ fn run(args: &Args) -> Result<(), String> {
             .set_renderer(|cpu| Ok::<_, std::convert::Infallible>(threaded(Box::new(cpu))));
         let Ok(()) = made;
     }
-    if let Some(path) = &args.memcard {
-        system.bus.sio2.insert_memcard(0, load_memcard(path)?);
+    for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
+        if let Some(path) = card {
+            system.bus.sio2.insert_memcard(port, load_memcard(path)?);
+        }
     }
     if let Some(path) = &args.nvram {
         load_nvram(&mut system, path)?;
@@ -283,6 +285,11 @@ fn run(args: &Args) -> Result<(), String> {
         system.bus.dev9.attach(Box::new(backend));
         let mac = system.bus.dev9.mac().map(|b| format!("{b:02x}")).join(":");
         println!("network: adapter {mac}, NAT gateway {} (PS2 {})", config.gateway, config.ps2);
+    }
+    if let Some(path) = &args.hdd {
+        let ata = ps2_dev9::Ata::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("hard disk {}: {} MiB", path.display(), ata.size() >> 20);
+        system.bus.dev9.insert_hdd(ata);
     }
     if let Some(path) = &args.disc {
         let disc = Disc::open_iso(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -303,8 +310,12 @@ fn run(args: &Args) -> Result<(), String> {
     // With a debug server, clients may swap memory cards: each card is saved
     // to its own file on exit, not the slot-1 card to --memcard's.
     let memcards = session.as_ref().map(debugging::memcard_paths);
-    if let (Some(paths), Some(path)) = (&memcards, &args.memcard) {
-        debugging::set_memcard_path(paths, 0, path);
+    if let Some(paths) = &memcards {
+        for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
+            if let Some(path) = card {
+                debugging::set_memcard_path(paths, port, path);
+            }
+        }
     }
     if args.window {
         let name = match &args.command {
@@ -340,8 +351,10 @@ fn run(args: &Args) -> Result<(), String> {
     match &memcards {
         Some(paths) => debugging::save_memcards(&mut system, paths)?,
         None => {
-            if let Some(path) = &args.memcard {
-                save_memcard(&mut system, path)?;
+            for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
+                if let Some(path) = card {
+                    save_memcard(&mut system, port, path)?;
+                }
             }
         }
     }
@@ -452,10 +465,10 @@ fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
     }
 }
 
-/// Writes the slot 1 card back if its contents changed (a folder card's
+/// Writes the card in `port` back if its contents changed (a folder card's
 /// saves into its folder).
-fn save_memcard(system: &mut System, path: &Path) -> Result<(), String> {
-    let Some(card) = system.bus.sio2.memcard_mut(0) else { return Ok(()) };
+fn save_memcard(system: &mut System, port: usize, path: &Path) -> Result<(), String> {
+    let Some(card) = system.bus.sio2.memcard_mut(port) else { return Ok(()) };
     if card.folder_saves().is_some() {
         if ps2_sio2::folder::save(path, card).map_err(|e| format!("{}: {e}", path.display()))? {
             println!("memory card saved to {}", path.display());

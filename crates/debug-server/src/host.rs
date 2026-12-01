@@ -53,6 +53,9 @@ pub(crate) struct Shared {
     pub(crate) devices: DeviceState,
     /// The files of the cards in the memory card slots.
     pub(crate) memcards: crate::cdp::storage::MemcardPaths,
+    /// A hard disk bay was fitted through `Expansions.Set` (it shows the
+    /// hard disk slot before an image is in it).
+    pub(crate) hdd_fitted: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -72,6 +75,7 @@ impl Shared {
             traces: TraceState::default(),
             devices: DeviceState::default(),
             memcards: crate::cdp::storage::MemcardPaths::default(),
+            hdd_fitted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }

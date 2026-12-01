@@ -7,6 +7,7 @@ use crate::input::Press;
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
+            [--memcard2 <card.ps2>] [--network] [--hdd <image.raw>]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
             [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
@@ -35,6 +36,7 @@ options:
   --trace N          print the last N executed instructions when execution stops
   --memcard <path>   memory card image (or a folder of saves, as PCSX2's folder cards) for
                      slot 1; created blank if missing, saved on exit
+  --memcard2 <path>  the same for slot 2
   --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
                      defaults if missing, saved on exit
   --disc <path>      ISO disc image to insert into the drive
@@ -67,7 +69,9 @@ options:
                      at http://<address:port>/mcp, for MCP hosts that connect to a URL
   --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
                      gives the PS2 192.0.2.100, DNS and the internet are reached through
-                     host sockets, and the gateway 192.0.2.1 is the host's loopback";
+                     host sockets, and the gateway 192.0.2.1 is the host's loopback
+  --hdd <path>       put a hard disk on the network adapter: a raw image (as PCSX2's
+                     DEV9hdd.raw), read and written in place";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -138,6 +142,8 @@ pub(crate) struct Args {
     pub(crate) steps: u64,
     pub(crate) trace: usize,
     pub(crate) memcard: Option<PathBuf>,
+    /// `--memcard2`: the card in slot 2.
+    pub(crate) memcard2: Option<PathBuf>,
     pub(crate) nvram: Option<PathBuf>,
     pub(crate) disc: Option<PathBuf>,
     pub(crate) screenshot: Option<PathBuf>,
@@ -162,6 +168,8 @@ pub(crate) struct Args {
     pub(crate) mcp_http: Option<bool>,
     /// `--network`: attach the network adapter.
     pub(crate) network: bool,
+    /// `--hdd`: the hard disk image on the network adapter.
+    pub(crate) hdd: Option<PathBuf>,
 }
 
 impl Args {
@@ -195,6 +203,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut port_file = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
+    let mut hdd = None;
+    let mut memcard2 = None;
     let (mut at, mut iop) = (None, false);
     let (mut json, mut labels) = (false, None);
     let (mut offset, mut length) = (None, None);
@@ -206,6 +216,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--trace" => trace = number(&value("--trace")?)? as usize,
             "--bios" => bios = Some(PathBuf::from(value("--bios")?)),
             "--memcard" => memcard = Some(PathBuf::from(value("--memcard")?)),
+            "--memcard2" => memcard2 = Some(PathBuf::from(value("--memcard2")?)),
             "--nvram" => nvram = Some(PathBuf::from(value("--nvram")?)),
             "--disc" => disc = Some(PathBuf::from(value("--disc")?)),
             "--screenshot" => screenshot = Some(PathBuf::from(value("--screenshot")?)),
@@ -222,6 +233,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--network" => network = true,
+            "--hdd" => hdd = Some(PathBuf::from(value("--hdd")?)),
             "--at" => at = Some(hex_address(&value("--at")?)?),
             "--iop" => iop = true,
             "--json" => json = true,
@@ -350,6 +362,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
         return Err("--network works with `bios` and `elf`".into());
     }
+    if hdd.is_some() && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--hdd works with `bios` and `elf`".into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
@@ -361,6 +376,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         steps,
         trace,
         memcard,
+        memcard2,
         nvram,
         disc,
         screenshot,
@@ -375,6 +391,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         port_file,
         mcp_http: mcp.then_some(readonly),
         network,
+        hdd,
     })
 }
 
@@ -428,6 +445,7 @@ mod tests {
                 steps: 1000,
                 trace: 5,
                 memcard: None,
+                memcard2: None,
                 nvram: None,
                 disc: None,
                 screenshot: None,
@@ -442,6 +460,7 @@ mod tests {
                 port_file: None,
                 mcp_http: None,
                 network: false,
+                hdd: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -452,6 +471,8 @@ mod tests {
         assert_eq!(parse_str("bench-gs").unwrap().steps, 100);
         let args = parse_str("bios b.bin --memcard card.ps2").unwrap();
         assert_eq!(args.memcard, Some("card.ps2".into()));
+        let args = parse_str("bios b.bin --memcard2 Mcd002.ps2").unwrap();
+        assert_eq!(args.memcard2, Some("Mcd002.ps2".into()));
         assert_eq!(parse_str("bios b.bin --nvram b.nvm").unwrap().nvram, Some("b.nvm".into()));
         assert_eq!(parse_str("bios b.bin --disc game.iso").unwrap().disc, Some("game.iso".into()));
         assert_eq!(
@@ -516,6 +537,8 @@ mod tests {
         assert!(!parse_str("bios b.bin").unwrap().network);
         assert!(parse_str("bios b.bin --network").unwrap().network);
         assert!(parse_str("bench --network").is_err());
+        assert_eq!(parse_str("bios b.bin --hdd d.raw").unwrap().hdd, Some("d.raw".into()));
+        assert!(parse_str("bench --hdd d.raw").is_err());
     }
 
     #[test]
