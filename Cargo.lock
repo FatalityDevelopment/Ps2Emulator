@@ -1267,6 +1267,7 @@ dependencies = [
  "ps2-ee",
  "ps2-sio2",
  "ps2-system",
+ "regex",
  "tokio",
  "tokio-stream",
  "tonic",
