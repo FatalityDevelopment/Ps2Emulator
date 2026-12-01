@@ -36,6 +36,9 @@ service Code {
   rpc Disassemble(DisassembleRequest) returns (DisassembleReply);
   // Assembles source for an instruction set; needs no game running (capability code.assemble).
   rpc Assemble(AssembleRequest) returns (AssembleReply);
+  // The instructions in a range whose disassembly matches a pattern (capability code.search): what a client would
+  // find disassembling the whole range itself, far faster.
+  rpc Search(CodeSearchRequest) returns (CodeSearchReply);
 }
 
 message Breakpoint {
@@ -213,6 +216,32 @@ enum HintLevel {
 
 message DisassembleReply {
   repeated Instruction instructions = 1;
+}
+
+message CodeSearchRequest {
+  // Empty for the target's first CPU.
+  string cpu = 1;
+  // What is searched, decoded as `cpu` runs it. Servers may refuse very long ranges (Ps2Emulator: over 64 MiB).
+  AddressRange range = 2;
+  // Matched against each instruction as "<address as 8 lowercase hex digits> <mnemonic> <operands>", one space
+  // apart whatever padding Instruction.text has: "00100008 jal 0x0012a000". Empty matches nothing (only `targets`
+  // then).
+  string pattern = 3;
+  // `pattern` is a regular expression (RE2 syntax: the subset most engines share); otherwise text, matched anywhere in
+  // the line ignoring case. A bad expression is INVALID_ARGUMENT.
+  bool regex = 4;
+  // Branches, jumps and calls into these ranges match too (their `space` is ignored): a client adds the stretch each
+  // of its labels whose name matches would name ("sceCdRead+0x14"), since the server does not know them.
+  repeated AddressRange targets = 5;
+  // Matches returned, at most; 0 for the server's default (10000).
+  uint32 limit = 6;
+}
+
+message CodeSearchReply {
+  // The matching instructions' addresses, ascending.
+  repeated uint64 addresses = 1;
+  // More matched than `addresses` holds.
+  bool truncated = 2;
 }
 
 message Instruction {

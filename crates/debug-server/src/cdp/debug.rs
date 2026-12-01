@@ -30,7 +30,7 @@ const READ_OVERHEAD: u64 = 64;
 /// Most reads in one `ReadMany`.
 const MAX_BATCH: usize = 65536;
 
-fn space_of(id: &str) -> Result<AddressSpace, Status> {
+pub(super) fn space_of(id: &str) -> Result<AddressSpace, Status> {
     describe::space_from_id(id).ok_or_else(|| Status::not_found(format!("no memory space {id:?}")))
 }
 
@@ -476,6 +476,13 @@ impl Code for Cdp {
             })
             .collect();
         Ok(Response::new(cdp::DisassembleReply { instructions }))
+    }
+
+    async fn search(
+        &self,
+        request: Request<cdp::CodeSearchRequest>,
+    ) -> Reply<cdp::CodeSearchReply> {
+        self.code_search(request).await
     }
 
     async fn assemble(&self, _: Request<cdp::AssembleRequest>) -> Reply<cdp::AssembleReply> {

@@ -61,7 +61,7 @@ message TargetDescription {
   //   breakpoints.exec, breakpoints.memory, breakpoints.condition, breakpoints.log
   //   execution.step-over, execution.step-out, execution.run-to, execution.frame-advance, execution.reset
   //   memory.peek, memory.watch, memory.translate
-  //   code.disassemble, code.assemble, code.hints
+  //   code.disassemble, code.assemble, code.hints, code.search
   //   media.audio, media.frames.png, media.frames.jpeg
   //   input.inject
   //   state.save, state.load
@@ -114,10 +114,10 @@ message Cpu {
   // Whether this CPU can be stepped and broken on independently ("vu1" may be stepped only with "ee").
   bool independently_steppable = 9;
   // The CPU-scoped capabilities this CPU has (breakpoints.*, execution.step-over, execution.step-out,
-  // execution.run-to, code.disassemble, code.assemble, code.hints, threads, call-stack, trace.execution). Empty: every CPU-scoped capability the
-  // target claims holds for this CPU. Not empty: only those listed do (Ps2Emulator's IOP lists only
-  // code.disassemble, since it breaks and steps on the EE alone). Every id listed must also be claimed by the
-  // target.
+  // execution.run-to, code.disassemble, code.assemble, code.hints, code.search, threads, call-stack,
+  // trace.execution). Empty: every CPU-scoped capability the target claims holds for this CPU. Not empty: only those
+  // listed do (Ps2Emulator's IOP lists no breakpoints or stepping, since it breaks and steps on the EE alone). Every
+  // id listed must also be claimed by the target.
   repeated string capabilities = 10;
 }
 

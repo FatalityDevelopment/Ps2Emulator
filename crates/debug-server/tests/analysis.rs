@@ -234,3 +234,40 @@ fn disassembly_hints_come_from_simulating_the_code() {
         assert_eq!(paused[1], "→ 0x80010000 [TAKEN] [loop]");
     });
 }
+
+#[test]
+fn cdp_code_search_finds_text_regexes_and_branches_to_targets() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut code = CdpCodeClient::connect(emulator.url()).await.unwrap();
+        // The program: addiu t0, t0, 1; a branch back to MAIN; nop.
+        let request =
+            |pattern: &str, regex: bool, targets: Vec<cdp::AddressRange>| cdp::CodeSearchRequest {
+                cpu: "ee".into(),
+                range: Some(cdp::AddressRange {
+                    space: "ee".into(),
+                    address: MAIN.into(),
+                    length: 12,
+                }),
+                pattern: pattern.into(),
+                regex,
+                targets,
+                limit: 0,
+            };
+        let found = |reply: cdp::CodeSearchReply| reply.addresses;
+        let main = u64::from(MAIN);
+        let text = code.search(request("ADDIU t0", false, vec![])).await.unwrap().into_inner();
+        assert_eq!(found(text), [main]);
+        let re = code.search(request("^8001000[48] ", true, vec![])).await.unwrap().into_inner();
+        assert_eq!(found(re), [main + 4, main + 8]);
+        let to_main = cdp::AddressRange { space: "ee".into(), address: main, length: 4 };
+        let branch = code.search(request("", false, vec![to_main])).await.unwrap().into_inner();
+        assert_eq!(found(branch), [main + 4], "the loop branches back to MAIN");
+
+        let bad = code.search(request("(", true, vec![])).await.unwrap_err();
+        assert_eq!(bad.code(), Code::InvalidArgument);
+        let mut huge = request("nop", false, vec![]);
+        huge.range.as_mut().unwrap().length = 1 << 30;
+        assert_eq!(code.search(huge).await.unwrap_err().code(), Code::InvalidArgument);
+    });
+}
