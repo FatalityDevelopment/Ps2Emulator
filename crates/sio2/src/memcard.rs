@@ -6,7 +6,7 @@
 //! bits, erases set a 16-sector block to `0xff`. Behaviour follows PCSX2's
 //! `MemoryCardProtocol`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Data bytes per sector.
 pub const SECTOR_DATA: usize = 512;
@@ -65,6 +65,8 @@ pub struct MemoryCard {
     data: Vec<u8>,
     terminator: u8,
     transfer_address: usize,
+    /// For a folder card, the saves its folder holds (see [`crate::folder`]).
+    folder_saves: Option<BTreeSet<String>>,
 }
 
 impl MemoryCard {
@@ -78,7 +80,23 @@ impl MemoryCard {
         if data.is_empty() || data.len() % (SECTOR_SIZE * ERASE_BLOCK_SECTORS) != 0 {
             return Err(InvalidImageSize(data.len()));
         }
-        Ok(Self { data, terminator: terminator::NOT_READY, transfer_address: 0 })
+        Ok(Self {
+            data,
+            terminator: terminator::NOT_READY,
+            transfer_address: 0,
+            folder_saves: None,
+        })
+    }
+
+    /// For a card built from a folder, the saves the folder holds; `None`
+    /// for an image.
+    pub fn folder_saves(&self) -> Option<&BTreeSet<String>> {
+        self.folder_saves.as_ref()
+    }
+
+    /// Records the saves the card's folder holds.
+    pub fn set_folder_saves(&mut self, saves: Option<BTreeSet<String>>) {
+        self.folder_saves = saves;
     }
 
     /// Raw image contents (e.g. to save to disk).

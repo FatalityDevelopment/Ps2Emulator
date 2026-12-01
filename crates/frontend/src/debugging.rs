@@ -60,12 +60,12 @@ pub(crate) fn set_memcard_path(paths: &MemcardPaths, port: usize, path: &Path) {
 /// Saves each memory card to its current file, if it changed.
 #[cfg(feature = "debug-server")]
 pub(crate) fn save_memcards(
-    system: &ps2_system::System,
+    system: &mut ps2_system::System,
     paths: &MemcardPaths,
 ) -> Result<(), String> {
     for port in 0..2 {
-        if let (Some(card), Some(path)) = (system.bus.sio2.memcard(port), paths.get(port))
-            && ps2_debug_server::save_card(&path, card.image())
+        if let (Some(card), Some(path)) = (system.bus.sio2.memcard_mut(port), paths.get(port))
+            && ps2_debug_server::save_card(&path, card)
                 .map_err(|e| format!("{}: {e}", path.display()))?
         {
             println!("memory card saved to {}", path.display());
@@ -104,7 +104,7 @@ pub(crate) fn set_memcard_path(paths: &MemcardPaths, _port: usize, _path: &Path)
 
 #[cfg(not(feature = "debug-server"))]
 pub(crate) fn save_memcards(
-    _system: &ps2_system::System,
+    _system: &mut ps2_system::System,
     paths: &MemcardPaths,
 ) -> Result<(), String> {
     match *paths {}

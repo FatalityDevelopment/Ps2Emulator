@@ -30,7 +30,7 @@ options:
                      the REPL's `gsdump`, replays of it, default 3), programs to run for
                      bench-vu (default: 2000)
   --trace N          print the last N executed instructions when execution stops
-  --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
+  --memcard <path>   memory card image (or folder, as PCSX2 keeps them) for slot 1; blank if missing, saved on exit
   --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
                      defaults if missing, saved on exit
   --disc <path>      ISO disc image to insert into the drive

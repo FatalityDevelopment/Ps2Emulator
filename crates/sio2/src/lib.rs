@@ -11,6 +11,8 @@
 //! reported missing or disconnected. Behaviour follows PCSX2's SIO2 model. DMA (IOP
 //! channels 11/12) is not implemented.
 
+pub mod folder;
+pub mod mcfs;
 mod memcard;
 mod pad;
 
@@ -136,6 +138,12 @@ impl Sio2 {
     /// The memory card in `port`, if any (e.g. to save its image).
     pub fn memcard(&self, port: usize) -> Option<&MemoryCard> {
         self.memcards[port].as_ref()
+    }
+
+    /// The memory card in `port`, to change (saving a folder card records
+    /// which saves the folder now holds).
+    pub fn memcard_mut(&mut self, port: usize) -> Option<&mut MemoryCard> {
+        self.memcards[port].as_mut()
     }
 
     /// Plugs a DualShock 2 into `port` (0 or 1).
