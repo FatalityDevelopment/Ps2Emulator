@@ -333,6 +333,73 @@ fn cdp_snapshots_keep_an_addresss_history_and_diff() {
 }
 
 #[test]
+fn cdp_search_narrows_values_pages_results_and_undoes() {
+    use ps2_debug_server::cdp_proto::{
+        ScanComparison, ScanValueType, memory_client::MemoryClient, search_client::SearchClient,
+    };
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let channel =
+            tonic::transport::Endpoint::new(emulator.url()).unwrap().connect().await.unwrap();
+        let mut search = SearchClient::new(channel.clone());
+        let mut memory = MemoryClient::new(channel);
+        let (a, b) = (0x0030_0000u64, 0x0030_0040u64);
+        let write = |at: u64, value: u32| cdp::WriteMemoryRequest {
+            address: Some(cdp::Address { space: "ee-ram".into(), address: at }),
+            data: value.to_le_bytes().to_vec(),
+        };
+        let value = |v: u32| Some(cdp::Value { bytes: v.to_le_bytes().to_vec(), u64: None });
+        let range = cdp::AddressRange { space: "ee".into(), address: 0x8030_0000, length: 0x100 };
+
+        assert_eq!(
+            search.results(cdp::SearchResultsRequest::default()).await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+        memory.write(write(a, 1234)).await.unwrap();
+        memory.write(write(b, 1234)).await.unwrap();
+        let start = cdp::StartSearchRequest {
+            ranges: vec![range],
+            r#type: ScanValueType::U32.into(),
+            comparison: ScanComparison::Equal.into(),
+            value: value(1234),
+            aligned: true,
+            ..Default::default()
+        };
+        let first = search.start(start).await.unwrap().into_inner();
+        assert_eq!((first.results, first.scans), (2, 1));
+
+        memory.write(write(b, 1240)).await.unwrap();
+        let next = cdp::NextSearchRequest {
+            comparison: ScanComparison::IncreasedBy.into(),
+            value: value(6),
+            ..Default::default()
+        };
+        assert_eq!(search.next(next).await.unwrap().into_inner().results, 1);
+        let page = search
+            .results(cdp::SearchResultsRequest { offset: 0, limit: 10 })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(page.total, 1);
+        let hit = &page.results[0];
+        assert_eq!(
+            hit.address.as_ref().unwrap(),
+            &cdp::Address { space: "ee-ram".into(), address: b }
+        );
+        assert_eq!(hit.value.as_ref().unwrap().u64, Some(1240));
+        assert_eq!(hit.previous.as_ref().unwrap().u64, Some(1240));
+
+        let undone = search.undo(cdp::UndoSearchRequest {}).await.unwrap().into_inner();
+        assert_eq!(undone.results, 2);
+        search.end(cdp::EndSearchRequest {}).await.unwrap();
+        assert_eq!(
+            search.undo(cdp::UndoSearchRequest {}).await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+    });
+}
+
+#[test]
 fn cdp_disassembles_bytes_given_as_if_at_the_address() {
     let emulator = Emulator::start(false);
     runtime().block_on(async {
