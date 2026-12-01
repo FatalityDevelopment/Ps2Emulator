@@ -214,3 +214,10 @@ fn lines_are_the_source_lines_not_the_expanded_ones() {
     assert_eq!(lines, [(8, Some("CDS0002")), (10, Some("CDS0002"))]);
     assert_eq!(out.codes.iter().map(|c| c.line).collect::<Vec<_>>(), [7, 8, 10]);
 }
+
+#[test]
+fn columns_count_from_the_line_as_written() {
+    let out = compile("address $00100000\n    li q9, 1\n\tla a0, :nowhere\n", &Options::default());
+    let places: Vec<_> = out.diagnostics.iter().map(|d| (d.line, d.column)).collect();
+    assert_eq!(places, [(2, 8), (3, 9)]);
+}

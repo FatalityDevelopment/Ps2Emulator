@@ -369,7 +369,7 @@ impl<'a> Preprocessor<'a> {
                 let otherwise = format!("__cds_if_{id}_else");
                 let target = if block.otherwise.is_some() { &otherwise } else { &end };
                 let mut branch = Vec::new();
-                self.emit_branch(&mut branch, &lhs, &op, &rhs, target, number, &clean);
+                self.emit_branch(&mut branch, &lhs, &op, &rhs, target, number, &raw);
                 push_lines(&mut output, &branch.join("\n"), number);
                 let then = block.then.join("\n");
                 self.nested(&mut output, &then, base, depth + 1, |k| number + k);
@@ -412,7 +412,7 @@ impl<'a> Preprocessor<'a> {
                 let top = format!("__cds_while_{id}_top");
                 let end = format!("__cds_while_{id}_end");
                 let mut branch = vec![format!("{top}:")];
-                self.emit_branch(&mut branch, &lhs, &op, &rhs, &end, number, &clean);
+                self.emit_branch(&mut branch, &lhs, &op, &rhs, &end, number, &raw);
                 push_lines(&mut output, &branch.join("\n"), number);
                 let then = block.then.join("\n");
                 self.nested(&mut output, &then, base, depth + 1, |k| number + k);
@@ -449,7 +449,7 @@ impl<'a> Preprocessor<'a> {
                     Severity::Warning,
                     number,
                     "register $t9 is clobbered by repeat expansion".into(),
-                    &clean,
+                    &raw,
                     "$t9",
                     "CDS1004",
                 );

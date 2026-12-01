@@ -1632,7 +1632,7 @@ pub(crate) fn parse(source: &str, external: &HashMap<String, u32>) -> Parsed {
         );
     }
     let last = lines.len().max(1);
-    let last_text = lines.last().copied().unwrap_or("");
+    let last_text = lines.last().map_or("", |l| l.trim());
     while let Some(scope) = p.scopes.pop() {
         p.diag(
             Severity::Error,
@@ -1675,5 +1675,11 @@ pub(crate) fn parse(source: &str, external: &HashMap<String, u32>) -> Parsed {
     items.iter().for_each(|i| item_words(i, &mut words));
     let mut out_sidecars = Vec::new();
     sidecars(&items, &mut out_sidecars);
+    // Columns were found in the trimmed line (as Code Designer finds them);
+    // editors want them in the line as written.
+    for d in &mut diagnostics {
+        let raw = lines.get(d.line.wrapping_sub(1)).copied().unwrap_or("");
+        d.column += raw.chars().take_while(|c| c.is_whitespace()).count();
+    }
     Parsed { codes: out_codes, words, sidecars: out_sidecars, diagnostics }
 }
