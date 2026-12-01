@@ -149,6 +149,29 @@ const EE_CAPABILITIES: [&str; 11] = [
 ];
 const IOP_CAPABILITIES: [&str; 4] = ["code.disassemble", "code.search", "threads", "call-stack"];
 
+/// The game a disc with this serial holds. The title is not on the disc and
+/// the image is not hashed (gigabytes, read again on every Describe), so
+/// clients name and key it by serial.
+pub(crate) fn game(serial: String) -> cdp::Game {
+    // The third letter of Sony's prefixes says where the disc was sold:
+    // SCUS/SLUS, SCES/SLES, SCPS/SLPS/SLPM, SCKA/SLKA, SCAJ/SLAJ.
+    let region = match serial.as_bytes().get(2) {
+        Some(b'U') => "NTSC-U",
+        Some(b'E') => "PAL",
+        Some(b'P') => "NTSC-J",
+        Some(b'K') => "NTSC-K",
+        Some(b'A') => "NTSC-A",
+        _ => "",
+    };
+    cdp::Game {
+        title: String::new(),
+        serial,
+        sha1: String::new(),
+        path: String::new(),
+        region: region.into(),
+    }
+}
+
 pub(crate) fn cpus() -> Vec<cdp::Cpu> {
     vec![
         cdp::Cpu {
@@ -621,6 +644,15 @@ pub(crate) fn engine_register(cpu: &str, id: &str) -> Option<Engine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_are_keyed_by_serial_with_the_region_it_names() {
+        let us = game("SCUS-97275".into());
+        assert_eq!((us.serial.as_str(), us.region.as_str()), ("SCUS-97275", "NTSC-U"));
+        assert_eq!(game("SLES-50330".into()).region, "PAL");
+        assert_eq!(game("SLPM-65001".into()).region, "NTSC-J");
+        assert_eq!(game("ABCD-1".into()).region, "");
+    }
 
     #[test]
     fn values_are_little_endian_of_the_register_width() {

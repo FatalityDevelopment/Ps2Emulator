@@ -1262,6 +1262,7 @@ dependencies = [
  "prost",
  "protox",
  "ps2-analysis",
+ "ps2-cdvd",
  "ps2-debug",
  "ps2-dev9",
  "ps2-ee",

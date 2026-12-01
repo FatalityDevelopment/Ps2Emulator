@@ -196,15 +196,18 @@ impl Target for Cdp {
 
     async fn describe(&self, _: Request<cdp::DescribeRequest>) -> Reply<cdp::TargetDescription> {
         let paths = self.0.shared.memcards.clone();
-        let (spaces, storage) = self
+        let (spaces, storage, serial) = self
             .0
             .host
-            .call(move |system, _| (describe::spaces(system), storage::slots(system, &paths)))
+            .call(move |system, _| {
+                let serial = system.bus.cdvd.disc().and_then(ps2_cdvd::Disc::serial);
+                (describe::spaces(system), storage::slots(system, &paths), serial)
+            })
             .await?;
         let screens = describe::screens();
         Ok(Response::new(cdp::TargetDescription {
             system: Some(system()),
-            game: None,
+            game: serial.map(describe::game),
             cpus: describe::cpus(),
             spaces,
             screens,
