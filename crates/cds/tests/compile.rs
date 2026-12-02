@@ -221,3 +221,29 @@ fn columns_count_from_the_line_as_written() {
     let places: Vec<_> = out.diagnostics.iter().map(|d| (d.line, d.column)).collect();
     assert_eq!(places, [(2, 8), (3, 9)]);
 }
+
+#[test]
+fn label_folders_give_the_ee_sets_names_only() {
+    let dir = std::env::temp_dir().join(format!("cds-labels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let set = |name: &str, space: Option<&str>, label: &str, address: &str| {
+        let space = space.map_or(String::new(), |s| format!(r#""space": "{s}","#));
+        format!(
+            r#"{{"setName": "{name}", {space} "entries": [{{"address": "{address}", "name": "{label}"}}, {{"address": "{address}:+0x0004", "name": "member"}}]}}"#
+        )
+    };
+    let files = [
+        ("player.json", set("player", None, "Player", "0x0040853C")),
+        ("ee.json", set("ee", Some("ee"), "Weapons", "0x004B8A54")),
+        ("IOP_ intrman.json", set("IOP: intrman", None, "imp_CpuSuspendIntr", "0x00006338")),
+        ("iop.json", set("iop", Some("iop-ram"), "sceCdRead", "0x0002D000")),
+    ];
+    for (file, text) in &files {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let labels = ps2_cds::load_labels(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut names: Vec<_> = labels.into_iter().collect();
+    names.sort();
+    assert_eq!(names, [("player".to_owned(), 0x0040_853C), ("weapons".to_owned(), 0x004B_8A54)]);
+}

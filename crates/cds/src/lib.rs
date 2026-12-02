@@ -241,7 +241,9 @@ impl Compiled {
 /// Studio keeps them in `labels/<serial>/`): every entry with a plain
 /// address and a name. Members (addresses through pointers) are known
 /// only at run time and are left out. Files that are not label sets are
-/// skipped.
+/// skipped, and so are sets of another CPU's addresses (scripts patch the
+/// EE): those whose `space` is not `"ee"`, and Code Designer's IOP module
+/// sets, named `IOP: <module>`.
 pub fn load_labels(dir: &Path) -> HashMap<String, u32> {
     let mut labels = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return labels };
@@ -257,6 +259,11 @@ pub fn load_labels(dir: &Path) -> HashMap<String, u32> {
         else {
             continue;
         };
+        let space = set.get("space").and_then(|s| s.as_str()).unwrap_or("");
+        let name = set.get("setName").and_then(|s| s.as_str()).unwrap_or("");
+        if !(space.is_empty() || space == "ee") || (space.is_empty() && name.starts_with("IOP: ")) {
+            continue;
+        }
         let Some(list) = set.get("entries").and_then(|e| e.as_array()) else { continue };
         for entry in list {
             let name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
