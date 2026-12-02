@@ -458,14 +458,22 @@ impl<'a> Card<'a> {
         out
     }
 
+    /// A directory's entries: as many as its `.` entry counts, as MCMAN
+    /// reads them. The slots after those were never written (erased flash
+    /// reads as `0xff`, which would parse as an existing folder).
     fn read_dir(&self, start: u32) -> Vec<Entry> {
-        self.chain(start)
+        let mut entries: Vec<Entry> = self
+            .chain(start)
             .into_iter()
             .flat_map(|c| {
                 let data = self.read_cluster(self.alloc_offset + c as usize);
                 (0..CLUSTER / ENTRY).map(move |i| Entry::parse(&data[i * ENTRY..(i + 1) * ENTRY]))
             })
-            .collect()
+            .collect();
+        if let Some(dot) = entries.first().filter(|e| e.exists() && e.name == ".") {
+            entries.truncate(dot.length as usize);
+        }
+        entries
     }
 
     fn read_data(&self, e: &Entry) -> Vec<u8> {
@@ -704,6 +712,22 @@ mod tests {
                 assert_eq!(&page[PAGE..PAGE + 12], &spare(&page[..PAGE])[..12]);
             }
         }
+    }
+
+    #[test]
+    fn erased_slots_past_a_directorys_count_are_not_entries() {
+        let mut image = format(NOW);
+        let mut card = Card::open(&mut image).unwrap();
+        card.add_save(&save("BASLUS-12345GAME", &[("a", 1)])).unwrap();
+        // The root holds ".", ".." and the save: its second cluster's last
+        // slot is unused. Erase it, as MCMAN leaves a new cluster.
+        let last = *card.chain(card.root).last().unwrap();
+        let at = card.alloc_offset + last as usize;
+        let mut data = card.read_cluster(at);
+        data[ENTRY..].fill(0xff);
+        write_cluster(card.image, at, &data);
+        let names: Vec<_> = card.saves().into_iter().map(|s| s.entry.name).collect();
+        assert_eq!(names, ["BASLUS-12345GAME"]);
     }
 
     #[test]
