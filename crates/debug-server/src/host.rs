@@ -51,6 +51,8 @@ pub(crate) struct Shared {
     pub(crate) traces: TraceState,
     /// Patches and held pad input.
     pub(crate) devices: DeviceState,
+    /// The online servers, when the emulator runs them.
+    pub(crate) online: Mutex<Option<Arc<ps2_online::Online>>>,
     /// The files of the cards in the memory card slots.
     pub(crate) memcards: crate::cdp::storage::MemcardPaths,
     /// A hard disk bay was fitted through `Expansions.Set` (it shows the
@@ -74,6 +76,7 @@ impl Shared {
             search: SearchState::default(),
             traces: TraceState::default(),
             devices: DeviceState::default(),
+            online: Mutex::new(None),
             memcards: crate::cdp::storage::MemcardPaths::default(),
             hdd_fitted: std::sync::atomic::AtomicBool::new(false),
         }

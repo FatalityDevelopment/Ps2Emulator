@@ -7,13 +7,16 @@ use crate::input::Press;
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
-            [--memcard2 <card.ps2>] [--network] [--hdd <image.raw>] [--fast-boot]
+            [--memcard2 <card.ps2>] [--network] [--online [--online-settings <file.json>]]
+            [--hdd <image.raw>] [--fast-boot]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
             [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
             [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 mcp   [--attach <address:port>] [--readonly]
+  ps2 online [<settings.json>]   run the private online servers (DNS, DNAS, patch, MUIS, MAS,
+            MLS, NAT, DME) for real consoles on the network, until stopped
   ps2 bench [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
@@ -72,6 +75,11 @@ options:
   --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
                      gives the PS2 192.0.2.100, DNS and the internet are reached through
                      host sockets, and the gateway 192.0.2.1 is the host's loopback
+  --online           run the private online servers (DNAS and the Medius servers SOCOM II
+                     and other games use) inside the emulator and lead the console to them
+                     through the network adapter's gateway; implies --network
+  --online-settings <path>  the online servers' settings (JSON, camelCase fields; anything
+                     missing keeps its default)
   --hdd <path>       put a hard disk on the network adapter: a raw image (as PCSX2's
                      DEV9hdd.raw), read and written in place";
 
@@ -126,6 +134,10 @@ pub(crate) enum Command {
         length: Option<u64>,
         json: bool,
     },
+    /// The online servers for real consoles, with these settings.
+    Online {
+        settings: Option<PathBuf>,
+    },
 }
 
 /// Which GS renderer `--renderer` asks for.
@@ -170,6 +182,10 @@ pub(crate) struct Args {
     pub(crate) mcp_http: Option<bool>,
     /// `--network`: attach the network adapter.
     pub(crate) network: bool,
+    /// `--online`: run the online servers behind the network's gateway.
+    pub(crate) online: bool,
+    /// `--online-settings`: their settings file.
+    pub(crate) online_settings: Option<PathBuf>,
     /// `--fast-boot`: start the disc's game without the BIOS screens.
     pub(crate) fast_boot: bool,
     /// `--hdd`: the hard disk image on the network adapter.
@@ -207,6 +223,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut port_file = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
+    let (mut online, mut online_settings) = (false, None);
     let mut fast_boot = false;
     let mut hdd = None;
     let mut memcard2 = None;
@@ -238,6 +255,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--network" => network = true,
+            "--online" => online = true,
+            "--online-settings" => {
+                online_settings = Some(PathBuf::from(value("--online-settings")?));
+            }
             "--fast-boot" => fast_boot = true,
             "--hdd" => hdd = Some(PathBuf::from(value("--hdd")?)),
             "--at" => at = Some(hex_address(&value("--at")?)?),
@@ -306,6 +327,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             };
             (disasm, 0)
         }
+        "online" => (Command::Online { settings: positional.pop() }, 0),
         other => return Err(format!("unknown command `{other}`")),
     };
     let is_disasm = matches!(command, Command::Disasm { .. });
@@ -368,6 +390,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
         return Err("--network works with `bios` and `elf`".into());
     }
+    if online && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--online works with `bios` and `elf`".into());
+    }
+    if online_settings.is_some() && !online {
+        return Err("--online-settings works with --online".into());
+    }
     if fast_boot && !matches!(command, Command::Bios { .. }) {
         return Err("--fast-boot works with `bios` (and --disc)".into());
     }
@@ -399,7 +427,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         debug_server,
         port_file,
         mcp_http: mcp.then_some(readonly),
-        network,
+        network: network || online,
+        online,
+        online_settings,
         fast_boot,
         hdd,
     })
@@ -470,6 +500,8 @@ mod tests {
                 port_file: None,
                 mcp_http: None,
                 network: false,
+                online: false,
+                online_settings: None,
                 fast_boot: false,
                 hdd: None,
             }
@@ -548,6 +580,14 @@ mod tests {
         assert!(!parse_str("bios b.bin").unwrap().network);
         assert!(parse_str("bios b.bin --network").unwrap().network);
         assert!(parse_str("bench --network").is_err());
+        let online = parse_str("bios b.bin --online --online-settings s.json").unwrap();
+        assert!(online.online && online.network, "--online implies --network");
+        assert_eq!(online.online_settings, Some(PathBuf::from("s.json")));
+        assert!(parse_str("bios b.bin --online-settings s.json").is_err());
+        assert_eq!(
+            parse_str("online s.json").unwrap().command,
+            Command::Online { settings: Some(PathBuf::from("s.json")) }
+        );
         assert_eq!(parse_str("bios b.bin --hdd d.raw").unwrap().hdd, Some("d.raw".into()));
         assert!(parse_str("bench --hdd d.raw").is_err());
         assert!(parse_str("bios b.bin --disc g.iso --fast-boot").unwrap().fast_boot);

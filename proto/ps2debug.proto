@@ -1524,3 +1524,67 @@ message InjectReply {
   // False when the adapter is absent or its queue is full.
   bool accepted = 1;
 }
+
+// The private online servers (DNS, DNAS, patch, MUIS, MAS, MLS, NAT, DME)
+// the emulator runs with --online. Code Designer Studio shows their log as
+// the "PS2 Online" output channel and their state on its status screen.
+service Online {
+  // The servers' state; running is false without --online.
+  rpc Status(Empty) returns (OnlineStatus);
+  // The servers' log: with backlog, the lines kept so far, then each new
+  // line as it is written.
+  rpc Log(OnlineLogRequest) returns (stream OnlineLogLine);
+}
+
+message OnlineServer {
+  // DNS, DNAS, Patch, MUIS, MAS, MLS, NAT, DME.
+  string name = 1;
+  string description = 2;
+  // TCP or UDP.
+  string protocol = 3;
+  // The port consoles use (inside the emulator, the gateway's port).
+  uint32 port = 4;
+  // online, starting, disabled, external or failed.
+  string state = 5;
+  // Why it failed, or where DNAS goes instead.
+  string detail = 6;
+  // Where it listens (host address:port), once it does.
+  string address = 7;
+  uint32 connections = 8;
+  uint64 total_connections = 9;
+  uint64 requests = 10;
+  uint64 errors = 11;
+  uint64 bytes_in = 12;
+  uint64 bytes_out = 13;
+  // The last time a client did something, ms since the Unix epoch (0: never).
+  uint64 last_activity_ms = 14;
+}
+
+message OnlineActivity {
+  uint32 accounts = 1;
+  uint32 players_online = 2;
+  uint32 games = 3;
+  uint32 players_in_games = 4;
+  uint32 dnas_logins = 5;
+}
+
+message OnlineStatus {
+  bool running = 1;
+  // The address consoles are told to use.
+  string server_ip = 2;
+  repeated OnlineServer servers = 3;
+  OnlineActivity activity = 4;
+}
+
+message OnlineLogRequest {
+  // Start with the lines kept so far.
+  bool backlog = 1;
+}
+
+message OnlineLogLine {
+  uint64 time_ms = 1;
+  // debug, info, warning or error.
+  string level = 2;
+  string server = 3;
+  string text = 4;
+}

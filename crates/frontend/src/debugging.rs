@@ -42,6 +42,12 @@ pub(crate) fn run_mcp(attach: &str, readonly: bool) -> Result<(), String> {
     ps2_mcp::run_stdio(attach, readonly)
 }
 
+/// Serves the online servers' status and log to the session's clients.
+#[cfg(feature = "debug-server")]
+pub(crate) fn set_online(session: &Session, online: std::sync::Arc<ps2_online::Online>) {
+    session.server.set_online(online);
+}
+
 #[cfg(feature = "debug-server")]
 pub(crate) use ps2_debug_server::MemcardPaths;
 
@@ -138,6 +144,11 @@ pub(crate) fn start(
     _port_file: Option<&Path>,
 ) -> Result<Session, String> {
     Err(format!("--debug-server: {NOT_BUILT}"))
+}
+
+#[cfg(not(feature = "debug-server"))]
+pub(crate) fn set_online(session: &Session, _online: std::sync::Arc<ps2_online::Online>) {
+    match *session {}
 }
 
 #[cfg(not(feature = "debug-server"))]

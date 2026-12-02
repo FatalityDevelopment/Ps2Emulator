@@ -9,6 +9,7 @@ mod controller;
 mod debugging;
 mod hardware_map;
 mod input;
+mod online;
 mod repl;
 mod window;
 
@@ -208,6 +209,9 @@ fn run(args: &Args) -> Result<(), String> {
     if let Command::Mcp { attach, readonly } = &args.command {
         return debugging::run_mcp(attach, *readonly);
     }
+    if let Command::Online { settings } = &args.command {
+        return online::run_standalone(settings.as_deref());
+    }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
         Command::Elf { path, bios } => {
@@ -228,7 +232,8 @@ fn run(args: &Args) -> Result<(), String> {
         | Command::Mcp { .. }
         | Command::Asm { .. }
         | Command::Disasm { .. }
-        | Command::Cds { .. } => {
+        | Command::Cds { .. }
+        | Command::Online { .. } => {
             unreachable!("handled above")
         }
     };
@@ -278,9 +283,18 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(path) = &args.nvram {
         load_nvram(&mut system, path)?;
     }
+    let mut online = None;
     if args.network {
         let config = ps2_net::Config::default();
-        let backend = ps2_net::Sockets::start(config)
+        let services = if args.online {
+            let (servers, services) =
+                online::start_in_emulator(args.online_settings.as_deref(), config.gateway)?;
+            online = Some(servers);
+            services
+        } else {
+            ps2_net::Services::default()
+        };
+        let backend = ps2_net::Sockets::start_with(config, services)
             .map_err(|e| format!("cannot start the network: {e}"))?;
         system.bus.dev9.attach(Box::new(backend));
         let mac = system.bus.dev9.mac().map(|b| format!("{b:02x}")).join(":");
@@ -316,6 +330,9 @@ fn run(args: &Args) -> Result<(), String> {
     };
     // With a debug server, clients may swap memory cards: each card is saved
     // to its own file on exit, not the slot-1 card to --memcard's.
+    if let (Some(session), Some(servers)) = (&session, &online) {
+        debugging::set_online(session, std::sync::Arc::clone(servers));
+    }
     let memcards = session.as_ref().map(debugging::memcard_paths);
     if let Some(paths) = &memcards {
         for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
@@ -334,7 +351,8 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::Mcp { .. }
             | Command::Asm { .. }
             | Command::Disasm { .. }
-            | Command::Cds { .. } => None,
+            | Command::Cds { .. }
+            | Command::Online { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name, session)?;

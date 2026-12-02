@@ -11,6 +11,10 @@
 //!   internet without privileges or a TAP device. Traffic to the gateway
 //!   itself goes to the host's loopback interface.
 //!
+//! [`Services`] puts servers behind the gateway: names it answers itself
+//! and gateway ports that lead to a host address (the private online
+//! servers of `ps2-online`, listening on loopback ports of their own).
+//!
 //! The NAT runs on its own thread; the emulator only exchanges frames
 //! with it through channels.
 
@@ -21,8 +25,9 @@ mod packet;
 mod tcp;
 
 use std::{
+    collections::HashMap,
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
     time::Duration,
@@ -59,6 +64,32 @@ impl Default for Config {
     }
 }
 
+/// Servers the gateway stands in for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Services {
+    /// Names DNS answers itself, as `(suffix, address)`: a suffix matches
+    /// the name and every name under it (`dnas.playstation.org` matches
+    /// `gate1.us.dnas.playstation.org`). The first match wins.
+    pub names: Vec<(String, Ipv4Addr)>,
+    /// Gateway TCP ports and the host addresses they lead to.
+    pub tcp: HashMap<u16, SocketAddr>,
+    /// Gateway UDP ports and the host addresses they lead to.
+    pub udp: HashMap<u16, SocketAddr>,
+}
+
+impl Services {
+    /// The address `name` is answered with, if a rule covers it.
+    pub fn resolve(&self, name: &str) -> Option<Ipv4Addr> {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        self.names.iter().find_map(|(suffix, address)| {
+            let suffix = suffix.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase();
+            let matches = name == suffix
+                || name.strip_suffix(&suffix).is_some_and(|head| head.ends_with('.'));
+            matches.then_some(*address)
+        })
+    }
+}
+
 /// A message to the NAT thread.
 enum Message {
     Frame(Vec<u8>),
@@ -75,10 +106,15 @@ pub struct Sockets {
 impl Sockets {
     /// Starts the NAT thread.
     pub fn start(config: Config) -> io::Result<Self> {
+        Self::start_with(config, Services::default())
+    }
+
+    /// Starts the NAT thread with `services` behind the gateway.
+    pub fn start_with(config: Config, services: Services) -> io::Result<Self> {
         let (to_nat, requests) = mpsc::channel();
         let (to_ps2, from_nat) = mpsc::channel();
         thread::Builder::new().name("net-nat".into()).spawn(move || {
-            let mut nat = Nat::new(config, to_ps2);
+            let mut nat = Nat::new(config, services, to_ps2);
             loop {
                 match requests.recv_timeout(POLL_INTERVAL) {
                     Ok(message) => handle(&mut nat, message),
