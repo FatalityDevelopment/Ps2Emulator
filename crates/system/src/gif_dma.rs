@@ -13,7 +13,7 @@
 use crate::{
     System,
     dmac::Ring,
-    ee_dma::{chcr, is_chain},
+    ee_dma::{chain_ends_after_block, chcr, is_chain},
     intc::Interrupt,
     mfifo::ChainState,
 };
@@ -43,9 +43,11 @@ impl System {
         if !self.bus.gif_dma.continues(start) {
             // Normal mode is one plain block even while the MFIFO is enabled
             // (PCSX2's `dmaGIF` sets `gspath3done`).
-            let last_block = !is_chain(&self.bus.dmac.channels[GIF]);
+            let channel = &self.bus.dmac.channels[GIF];
+            let plain = !is_chain(channel);
+            let last_block = plain || chain_ends_after_block(channel);
             self.bus.gif_dma = ChainState::start(last_block, start);
-            self.bus.gif_dma.plain = last_block;
+            self.bus.gif_dma.plain = plain;
         }
         if self.bus.gif_dma.plain {
             ring = None;

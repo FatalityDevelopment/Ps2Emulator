@@ -117,6 +117,46 @@ fn gif_dma_source_chain_follows_tags() {
 }
 
 #[test]
+fn a_chain_started_with_a_count_and_an_ending_tag_sends_only_that_block() {
+    // SOCOM II's network setup utility: CHCR = chain mode with a zero tag
+    // (REFE) and QWC already set. The block is all; TADR (here pointing at
+    // a tag that would draw red over it) is not followed.
+    let mut system = system();
+    let packet = sprite_packet(0xff << 64); // blue
+    store(&mut system, 0x10000, &packet);
+    let mut red = vec![u128::from((1u64 << 28) | 9)];
+    red.extend(sprite_packet(RED));
+    red.push(u128::from(7u64 << 28));
+    store(&mut system, 0x20000, &red);
+    system.bus.write32(D_CTRL, 1);
+    system.bus.write32(GIF_MADR, 0x10000);
+    system.bus.write32(GIF_QWC, packet.len() as u32);
+    system.bus.write32(GIF_TADR, 0x20000);
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
+    system.run(10).unwrap();
+    assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff], "only the block was sent");
+    assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
+
+    // With a tag that continues the chain (CNT in CHCR.TAG), TADR is followed.
+    let mut system = system_with(&packet, &red);
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN | (1 << 28));
+    system.run(10).unwrap();
+    assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff], "then the chain at TADR");
+}
+
+/// A system with `block` at 0x10000 (MADR/QWC) and `chain` at 0x20000 (TADR).
+fn system_with(block: &[u128], chain: &[u128]) -> System {
+    let mut system = system();
+    store(&mut system, 0x10000, block);
+    store(&mut system, 0x20000, chain);
+    system.bus.write32(D_CTRL, 1);
+    system.bus.write32(GIF_MADR, 0x10000);
+    system.bus.write32(GIF_QWC, block.len() as u32);
+    system.bus.write32(GIF_TADR, 0x20000);
+    system
+}
+
+#[test]
 fn quadword_stores_to_the_gif_fifo_draw_directly() {
     let mut system = system();
     for qword in sprite_packet(0xff << 32) {
