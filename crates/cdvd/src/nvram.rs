@@ -5,6 +5,11 @@
 pub const NVRAM_SIZE: usize = 1024;
 /// Size of the PStwo region parameters area.
 pub const REGION_PARAMS_SIZE: usize = 12;
+/// The i.LINK ID a new NVRAM gets (PCSX2's), and the one CdReadILinkId
+/// reports when the NVRAM has none.
+pub(crate) const DEFAULT_ILINK_ID: [u8; 8] = [0x00, 0xac, 0xff, 0xff, 0xff, 0xff, 0xb9, 0x86];
+/// The checksum stored after the ID from BIOS 1.70 on.
+const DEFAULT_ILINK_CHECKSUM: [u8; 2] = [0x00, 0x18];
 
 /// Byte offsets of the NVRAM areas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,11 +124,16 @@ impl Nvram {
     }
 
     /// Writes the factory contents of a new NVRAM for the BIOS with this
-    /// `ROMVER`, as PCSX2's `cdvdCreateNewNVM` does. Only the PStwo region
-    /// parameters are written so far.
+    /// `ROMVER`, as PCSX2's `cdvdCreateNewNVM` does: the PStwo region
+    /// parameters and the i.LINK ID (the language is left to the BIOS's
+    /// first-run setup).
     pub fn write_defaults(&mut self, romver: Option<&str>) {
         if let Some(params) = romver.and_then(default_region_params) {
             self.write(self.layout.region_params, &params);
+        }
+        self.write(self.layout.ilink_id, &DEFAULT_ILINK_ID);
+        if self.layout == NvmLayout::V1 {
+            self.write(self.layout.ilink_id + 8, &DEFAULT_ILINK_CHECKSUM);
         }
     }
 
@@ -187,6 +197,18 @@ mod tests {
         }
         let mut nvram = Nvram::new(NvmLayout::V0);
         nvram.write_defaults(None);
-        assert!(nvram.data().iter().all(|&b| b == 0));
+        let ilink = NvmLayout::V0.ilink_id;
+        assert_eq!(nvram.data()[ilink..ilink + 8], DEFAULT_ILINK_ID, "only the i.LINK ID");
+        assert_eq!(nvram.data().iter().filter(|&&b| b != 0).count(), 7);
+    }
+
+    #[test]
+    fn new_nvram_gets_the_ilink_id_and_from_1_70_its_checksum() {
+        let mut nvram = Nvram::new(NvmLayout::V1);
+        nvram.write_defaults(Some("0200AC20040614"));
+        assert_eq!(
+            nvram.data()[0x1e0..0x1ea],
+            [0x00, 0xac, 0xff, 0xff, 0xff, 0xff, 0xb9, 0x86, 0x00, 0x18]
+        );
     }
 }
