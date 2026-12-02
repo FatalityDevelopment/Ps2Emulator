@@ -17,24 +17,95 @@ use serde::{Deserialize, Serialize};
 use crate::{crypto, log::now_ms};
 
 const SNAPSHOT: &str = "server-data.json";
+
+/// Reading Code Designer's multiplayer server's snapshot too (its
+/// `server-data.json`: PascalCase names, base64 stats, ISO 8601 times), so
+/// its accounts and clans carry over when the file is copied in.
+mod compat {
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Time {
+        Millis(u64),
+        Text(String),
+        Null(()),
+    }
+
+    /// Milliseconds since the Unix epoch, from a number or an ISO 8601 UTC
+    /// time (`2026-10-08T08:24:03.927Z`); before 1970 or unreadable is 0.
+    pub(super) fn millis<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        Ok(match Time::deserialize(d)? {
+            Time::Millis(ms) => ms,
+            Time::Text(text) => iso_millis(&text).unwrap_or(0),
+            Time::Null(()) => 0,
+        })
+    }
+
+    pub(super) fn iso_millis(text: &str) -> Option<u64> {
+        let (date, time) = text.trim_end_matches('Z').split_once('T')?;
+        let mut d = date.splitn(3, '-').map(str::parse::<i64>);
+        let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+        let (clock, fraction) = time.split_once('.').unwrap_or((time, "0"));
+        let mut t = clock.splitn(3, ':').map(str::parse::<i64>);
+        let (h, min, s) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+        let millis: i64 = format!("{fraction:0<3}")[..3].parse().ok()?;
+        // Days from 1970-01-01 to the civil date (Howard Hinnant's algorithm).
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        u64::try_from(((days * 24 + h) * 60 + min) * 60_000 + s * 1000 + millis).ok()
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bytes {
+        List(Vec<u8>),
+        Text(String),
+        Null(()),
+    }
+
+    /// Bytes from a list of numbers or base64 text.
+    pub(super) fn bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        Ok(match Bytes::deserialize(d)? {
+            Bytes::List(list) => list,
+            Bytes::Text(text) => crate::crypto::base64(&text).unwrap_or_default(),
+            Bytes::Null(()) => Vec::new(),
+        })
+    }
+}
 const BANS: &str = "bans.json";
 
 /// A player account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Account {
+    #[serde(alias = "AccountId")]
     pub(crate) account_id: i32,
+    #[serde(alias = "AccountName")]
     pub(crate) account_name: String,
     /// SHA-1 of the password, lowercase hex (empty: none).
+    #[serde(alias = "PasswordHash")]
     pub(crate) password_hash: String,
+    #[serde(alias = "IsBanned")]
     pub(crate) is_banned: bool,
+    #[serde(alias = "CreatedAt", deserialize_with = "compat::millis")]
     pub(crate) created_ms: u64,
+    #[serde(alias = "LastLoginAt", deserialize_with = "compat::millis")]
     pub(crate) last_login_ms: u64,
     /// The game's own 256-byte stats block.
+    #[serde(alias = "AccountStats", deserialize_with = "compat::bytes")]
     pub(crate) account_stats: Vec<u8>,
+    #[serde(alias = "LadderStats")]
     pub(crate) ladder_stats: Option<Vec<i32>>,
+    #[serde(alias = "Buddies")]
     pub(crate) buddies: Vec<i32>,
+    #[serde(alias = "Ignores")]
     pub(crate) ignores: Vec<i32>,
+    #[serde(alias = "ClanId")]
     pub(crate) clan_id: i32,
 }
 
@@ -60,16 +131,26 @@ impl Default for Account {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Clan {
+    #[serde(alias = "ClanId")]
     pub(crate) clan_id: i32,
+    #[serde(alias = "AppId")]
     pub(crate) app_id: i32,
+    #[serde(alias = "ClanName")]
     pub(crate) clan_name: String,
+    #[serde(alias = "LeaderAccountId")]
     pub(crate) leader_account_id: i32,
+    #[serde(alias = "Members")]
     pub(crate) members: Vec<i32>,
+    #[serde(alias = "Stats", deserialize_with = "compat::bytes")]
     pub(crate) stats: Vec<u8>,
+    #[serde(alias = "LadderStats")]
     pub(crate) ladder_stats: Option<Vec<i32>>,
     /// Medius clan status: 0 active, 1 disbanded.
+    #[serde(alias = "Status")]
     pub(crate) status: i32,
+    #[serde(alias = "CreatedAt", deserialize_with = "compat::millis")]
     pub(crate) created_ms: u64,
+    #[serde(alias = "Messages")]
     pub(crate) messages: Vec<ClanMessage>,
 }
 
@@ -94,10 +175,14 @@ impl Default for Clan {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ClanMessage {
+    #[serde(alias = "MessageId")]
     pub(crate) message_id: i32,
+    #[serde(alias = "Text")]
     pub(crate) text: String,
     /// 0 unread, 1 modified, 2 deleted, 3 read.
+    #[serde(alias = "Status")]
     pub(crate) status: i32,
+    #[serde(alias = "CreatedAt", deserialize_with = "compat::millis")]
     pub(crate) created_ms: u64,
 }
 
@@ -105,13 +190,20 @@ pub(crate) struct ClanMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Invitation {
+    #[serde(alias = "InvitationId")]
     pub(crate) invitation_id: i32,
+    #[serde(alias = "ClanId")]
     pub(crate) clan_id: i32,
+    #[serde(alias = "AccountId")]
     pub(crate) account_id: i32,
+    #[serde(alias = "Message")]
     pub(crate) message: String,
     /// 0 undecided, 1 accepted, 2 declined, 3 revoked.
+    #[serde(alias = "Status")]
     pub(crate) status: i32,
+    #[serde(alias = "ResponseMessage")]
     pub(crate) response_message: String,
+    #[serde(alias = "ResponseTime", deserialize_with = "compat::millis")]
     pub(crate) response_ms: u64,
 }
 
@@ -183,12 +275,19 @@ pub(crate) const IN_GAME_WORLD: i32 = 3;
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Snapshot {
+    #[serde(alias = "NextAccountId")]
     next_account_id: i32,
+    #[serde(alias = "NextClanId")]
     next_clan_id: i32,
+    #[serde(alias = "NextInvitationId")]
     next_invitation_id: i32,
+    #[serde(alias = "NextClanMessageId")]
     next_clan_message_id: i32,
+    #[serde(alias = "Accounts")]
     accounts: Vec<Account>,
+    #[serde(alias = "Clans")]
     clans: Vec<Clan>,
+    #[serde(alias = "Invitations")]
     invitations: Vec<Invitation>,
 }
 
@@ -585,6 +684,36 @@ mod tests {
         store.bans.lock().unwrap().0 = None;
         assert_eq!(store.ban(Some("cheater"), None).as_deref(), Some("aimbot"));
         assert_eq!(store.ban(None, Some("10.0.0.5".parse().unwrap())).as_deref(), Some("spam"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_designers_snapshot_is_read() {
+        let dir = std::env::temp_dir().join(format!("ps2-online-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A record as CodeDesigner.Ps2.Multiplayer's InMemoryStorage writes it.
+        fs::write(
+            dir.join(SNAPSHOT),
+            r#"{"NextAccountId": 8, "NextClanId": 0, "NextInvitationId": 0, "NextClanMessageId": 0,
+               "Accounts": [{"AccountId": 2, "AccountName": "qqq", "PasswordHash": "40fa37ec",
+                 "Stats": "", "IsBanned": false, "CreatedAt": "2026-10-08T08:24:03.9270812Z",
+                 "LastLoginAt": "2026-10-26T01:46:03.7394004Z", "AccountStats": "RYUgACMD",
+                 "LadderStats": [803, 0], "Buddies": [5], "Ignores": [], "ClanId": 0}],
+               "Clans": [], "Invitations": []}"#,
+        )
+        .unwrap();
+        let store = Store::open(Some(dir.clone())).unwrap();
+        let data = store.lock();
+        let account = data.account_by_name("QQQ").unwrap();
+        assert_eq!((account.account_id, account.password_hash.as_str()), (2, "40fa37ec"));
+        assert_eq!(account.account_stats, [0x45, 0x85, 0x20, 0x00, 0x23, 0x03]);
+        assert_eq!(account.ladder_stats, Some(vec![803, 0]));
+        assert_eq!(account.buddies, [5]);
+        // 2026-10-08T08:24:03.927Z.
+        assert_eq!(account.created_ms, 1_791_447_843_927);
+        drop(data);
+        assert_eq!(store.lock().create_account("New", String::new()).account_id, 9);
         let _ = fs::remove_dir_all(&dir);
     }
 
