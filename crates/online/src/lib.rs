@@ -14,6 +14,7 @@
 
 pub mod config;
 mod crypto;
+mod debug_api;
 mod dnas;
 mod dns;
 pub mod log;
@@ -109,21 +110,27 @@ impl Online {
         online.start_patch();
         let port = shared.config.muis_port;
         online.start_medius(
-            medius::muis::Muis { shared: Arc::clone(&shared) },
+            Arc::new(medius::muis::Muis { shared: Arc::clone(&shared) }),
             "Universe list",
             port,
         );
         let port = shared.config.mas_port;
         online.start_medius(
-            medius::mas::Mas { shared: Arc::clone(&shared) },
+            Arc::new(medius::mas::Mas { shared: Arc::clone(&shared) }),
             "Account login",
             port,
         );
         let port = shared.config.mls_port;
-        online.start_medius(medius::mls::Mls::new(Arc::clone(&shared)), "Lobby", port);
+        let mls = Arc::new(medius::mls::Mls::new(Arc::clone(&shared)));
+        online.start_medius(Arc::clone(&mls), "Lobby", port);
         online.start_nat();
         let port = shared.config.dme_port;
-        online.start_medius(medius::dme::Dme { shared: Arc::clone(&shared) }, "Game worlds", port);
+        online.start_medius(
+            Arc::new(medius::dme::Dme { shared: Arc::clone(&shared) }),
+            "Game worlds",
+            port,
+        );
+        online.start_debug_api(mls);
         let saver = Arc::clone(&shared);
         online.runtime.spawn(async move {
             loop {
@@ -294,7 +301,7 @@ impl Online {
 
     fn start_medius<H: medius::base::Handler>(
         &mut self,
-        handler: H,
+        handler: Arc<H>,
         description: &'static str,
         port: u16,
     ) {
@@ -305,7 +312,39 @@ impl Online {
         }
         if let Some(listener) = self.listen(&probe) {
             let shared = Arc::clone(&self.shared);
-            self.runtime.spawn(medius::base::serve(listener, Arc::new(handler), shared, probe));
+            self.runtime.spawn(medius::base::serve(listener, handler, shared, probe));
+        }
+    }
+
+    /// The debug API, on loopback only, when a port is set.
+    fn start_debug_api(&mut self, mls: Arc<medius::mls::Mls>) {
+        let shared = Arc::clone(&self.shared);
+        let port = shared.config.debug_api_port;
+        let probe = self.probe(
+            debug_api::NAME,
+            "Lobby and game-world tools for scripts (localhost)",
+            "TCP",
+            port,
+        );
+        if port == 0 {
+            probe.set_state(State::Disabled);
+            return;
+        }
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        match self.runtime.block_on(TcpListener::bind(address)) {
+            Ok(listener) => {
+                probe.listening(address);
+                shared.log.warn(
+                    debug_api::NAME,
+                    format!("listening on {address} (fake clients enabled)"),
+                );
+                self.runtime.spawn(debug_api::serve(listener, shared, mls, probe));
+            }
+            Err(error) => {
+                let text = format!("cannot listen on {address}: {error}");
+                shared.log.error(debug_api::NAME, text.clone());
+                probe.set_state(State::Failed(text));
+            }
         }
     }
 
@@ -356,7 +395,8 @@ impl Online {
     /// loopback port.
     pub fn services(&self, gateway: Ipv4Addr) -> ps2_net::Services {
         let mut services = name_rules(&self.shared, gateway);
-        for probe in &self.probes {
+        // The debug API is for this machine's scripts, not the console.
+        for probe in self.probes.iter().filter(|p| p.name != debug_api::NAME) {
             let Some(address) = probe.address() else { continue };
             let table = if probe.protocol == "UDP" { &mut services.udp } else { &mut services.tcp };
             table.insert(probe.port, address);

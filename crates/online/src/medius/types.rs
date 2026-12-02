@@ -293,6 +293,7 @@ pub(crate) mod join_type {
 
 /// `MediusChatMessageType`.
 pub(crate) mod chat {
+    pub(crate) const BROADCAST: i32 = 0;
     pub(crate) const WHISPER: i32 = 1;
     pub(crate) const BROADCAST_ACROSS_ENTIRE_UNIVERSE: i32 = 2;
     pub(crate) const MEDIUS_CLAN_CHAT_TYPE: i32 = 3;
@@ -301,6 +302,7 @@ pub(crate) mod chat {
 
 /// `CheatQueryType`.
 pub(crate) mod cheat {
+    pub(crate) const RAW_MEMORY: u8 = 0;
     pub(crate) const SALTY_MD5_HASH: u8 = 6;
 }
 

@@ -3,16 +3,23 @@
 //! relays game traffic between the world's players.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 
-use super::base::Peer;
+use super::{
+    base::Peer,
+    scert::{Packet, context},
+    types::rt,
+};
 
 /// Players a world holds at most.
 pub(crate) const MAX_CLIENTS: usize = 32;
 /// World IDs run 1 to 255.
 const MAX_WORLD_ID: i32 = 255;
+/// Messages a world keeps for its fake clients (the oldest go first).
+const FAKE_INBOX: usize = 500;
 
 /// `RT_RECV_FLAG` bits.
 pub(crate) mod recv {
@@ -50,6 +57,15 @@ impl Slot {
     pub(crate) fn live(&self) -> bool {
         self.connected
     }
+
+    /// Relays `data` from slot `source` as CLIENT_APP_SINGLE
+    /// (`[source:2][data]`, the index in the clear).
+    pub(crate) fn forward(&self, source: u16, data: &[u8]) {
+        let Some(peer) = &self.peer else { return };
+        let mut payload = source.to_le_bytes().to_vec();
+        payload.extend_from_slice(data);
+        peer.send(Packet::new(rt::CLIENT_APP_SINGLE, payload), context::SERVER_SESSION);
+    }
 }
 
 /// A game world.
@@ -62,12 +78,88 @@ pub(crate) struct World {
     /// Destroy it when its last player leaves.
     pub(crate) self_destruct: bool,
     pub(crate) slots: HashMap<u16, Slot>,
+    /// Slots held by the debug API's fake clients: no connection behind
+    /// them, but players see them join and what is sent to them is kept.
+    pub(crate) fakes: BTreeSet<u16>,
+    /// What real players sent the fake clients, oldest first.
+    pub(crate) fake_inbox: VecDeque<FakeMessage>,
+}
+
+/// A message a real player sent a fake client (or broadcast while fake
+/// clients were in the world).
+#[derive(Debug, Clone)]
+pub(crate) struct FakeMessage {
+    pub(crate) at: SystemTime,
+    pub(crate) from: u16,
+    /// The fake client's index, or `None` for a broadcast.
+    pub(crate) to: Option<u16>,
+    pub(crate) payload: Vec<u8>,
 }
 
 impl World {
     /// Players connected now.
     pub(crate) fn connected(&self) -> usize {
         self.slots.values().filter(|s| s.live()).count()
+    }
+
+    /// Connected players who joined as spectators.
+    pub(crate) fn spectators(&self) -> usize {
+        self.slots.values().filter(|s| s.live() && s.spectator).count()
+    }
+
+    fn free(&self, index: u16) -> bool {
+        !self.slots.contains_key(&index) && !self.fakes.contains(&index)
+    }
+
+    /// Holds slot `index` (or the first free one) for a fake client.
+    pub(crate) fn reserve_fake(&mut self, index: Option<u16>) -> Option<u16> {
+        let index = match index {
+            Some(index) => Some(index).filter(|&i| usize::from(i) < MAX_CLIENTS && self.free(i)),
+            None => (0..self.max_players as u16).find(|&i| self.free(i)),
+        }?;
+        self.fakes.insert(index);
+        Some(index)
+    }
+
+    /// Frees fake client `index`; `false` when it is not one.
+    pub(crate) fn release_fake(&mut self, index: u16) -> bool {
+        self.fakes.remove(&index)
+    }
+
+    /// Sends one RT message to every joined player, whatever their
+    /// receive flags; returns how many got it.
+    pub(crate) fn send_to_joined(&self, kind: u8, payload: &[u8]) -> usize {
+        let mut sent = 0;
+        for peer in self.slots.values().filter(|s| s.joined).filter_map(|s| s.peer.as_ref()) {
+            peer.send(Packet::new(kind, payload.to_vec()), context::SERVER_SESSION);
+            sent += 1;
+        }
+        sent
+    }
+
+    /// Relays app data to every joined player but `source`, as if player
+    /// `source` sent it; returns how many got it.
+    pub(crate) fn forward_from(&self, source: u16, data: &[u8]) -> usize {
+        let mut sent = 0;
+        for slot in self.slots.values().filter(|s| s.joined && s.index != source) {
+            slot.forward(source, data);
+            sent += 1;
+        }
+        sent
+    }
+
+    /// Keeps a message real player `from` sent fake client `to` (`None`:
+    /// a broadcast).
+    pub(crate) fn record_for_fakes(&mut self, from: u16, to: Option<u16>, payload: &[u8]) {
+        self.fake_inbox.push_back(FakeMessage {
+            at: SystemTime::now(),
+            from,
+            to,
+            payload: payload.to_vec(),
+        });
+        while self.fake_inbox.len() > FAKE_INBOX {
+            self.fake_inbox.pop_front();
+        }
     }
 
     /// The slot holding `access_key`.
@@ -107,6 +199,8 @@ impl Data {
                     max_players: (max_players.max(1) as usize).min(MAX_CLIENTS),
                     self_destruct: true,
                     slots: HashMap::new(),
+                    fakes: BTreeSet::new(),
+                    fake_inbox: VecDeque::new(),
                 });
                 return Some(id);
             }
@@ -143,7 +237,7 @@ impl Data {
             slot.spectator = spectator;
             return Some((slot.index, slot.access_key.clone()));
         }
-        let index = (0..world.max_players as u16).find(|i| !world.slots.contains_key(i))?;
+        let index = (0..world.max_players as u16).find(|&i| world.free(i))?;
         let access_key = super::session_key();
         world.slots.insert(
             index,
@@ -202,5 +296,29 @@ mod tests {
         assert!(!data.release(id, a));
         assert!(data.release(id, b), "the last one out destroys it");
         assert!(!data.alive(id, 0x4402));
+    }
+
+    #[test]
+    fn fake_clients_hold_slots() {
+        let worlds = Worlds::default();
+        let mut data = worlds.lock();
+        let id = data.create(0x4402, 10683, 3).unwrap();
+        let world = data.worlds.get_mut(&id).unwrap();
+        assert_eq!(world.reserve_fake(Some(0)), Some(0));
+        assert_eq!(world.reserve_fake(Some(0)), None, "taken");
+        assert_eq!(world.reserve_fake(Some(MAX_CLIENTS as u16)), None, "out of range");
+        assert_eq!(world.reserve_fake(Some(5)), Some(5), "any slot below 32");
+        let (real, _) = data.reserve(id, "S1", 1, false).unwrap();
+        assert_eq!(real, 1, "players skip fake slots");
+        let world = data.worlds.get_mut(&id).unwrap();
+        assert_eq!(world.reserve_fake(None), Some(2));
+        assert_eq!(world.reserve_fake(None), None, "full");
+        assert!(world.release_fake(2));
+        assert!(!world.release_fake(1), "a real player");
+        for n in 0..FAKE_INBOX + 3 {
+            world.record_for_fakes(1, None, &[n as u8]);
+        }
+        assert_eq!(world.fake_inbox.len(), FAKE_INBOX);
+        assert_eq!(world.fake_inbox[0].payload, [3]);
     }
 }

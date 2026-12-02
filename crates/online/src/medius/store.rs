@@ -266,6 +266,8 @@ pub(crate) struct Presence {
     pub(crate) game_world_id: i32,
     pub(crate) game_name: String,
     connections: u32,
+    /// Put there by the debug API: no console behind it.
+    pub(crate) virtual_player: bool,
 }
 
 /// Player status values.
@@ -464,6 +466,7 @@ impl Data {
     pub(crate) fn connected(&mut self, account: i32, world: i32, lobby: &str) {
         let presence = self.presence.entry(account).or_default();
         presence.connections += 1;
+        presence.virtual_player = false;
         presence.status = IN_CHAT_WORLD;
         presence.lobby_world_id = world;
         presence.lobby_name = lobby.to_owned();
@@ -473,12 +476,39 @@ impl Data {
 
     /// A connection of `account` left.
     pub(crate) fn disconnected(&mut self, account: i32) {
-        if let Some(presence) = self.presence.get_mut(&account) {
+        if let Some(presence) = self.presence.get_mut(&account)
+            && !presence.virtual_player
+        {
             presence.connections = presence.connections.saturating_sub(1);
             if presence.connections == 0 {
                 self.presence.remove(&account);
             }
         }
+    }
+
+    /// Puts `account` in lobby `world` as a virtual player (the debug
+    /// API): room lists, counts and FindPlayer show it as online. Adding
+    /// it again moves it.
+    pub(crate) fn add_virtual(&mut self, account: i32, world: i32, lobby: &str) {
+        self.presence.insert(
+            account,
+            Presence {
+                status: IN_CHAT_WORLD,
+                lobby_world_id: world,
+                lobby_name: lobby.to_owned(),
+                virtual_player: true,
+                ..Presence::default()
+            },
+        );
+    }
+
+    /// Takes virtual player `account` out; `false` when it is not one.
+    pub(crate) fn remove_virtual(&mut self, account: i32) -> bool {
+        if self.presence.get(&account).is_some_and(|p| p.virtual_player) {
+            self.presence.remove(&account);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn joined_game(&mut self, account: i32, world: i32, name: &str) {
@@ -728,5 +758,19 @@ mod tests {
         assert!(data.presence.contains_key(&7));
         data.disconnected(7);
         assert!(!data.presence.contains_key(&7));
+    }
+
+    #[test]
+    fn virtual_players_stay_until_removed() {
+        let mut data = Data::default();
+        data.add_virtual(8, 0x44, "US EAST");
+        data.disconnected(8);
+        assert_eq!(data.presence[&8].lobby_world_id, 0x44, "no connection to lose");
+        data.add_virtual(8, 0x45, "US CENTRAL");
+        assert_eq!(data.presence[&8].lobby_world_id, 0x45, "moved");
+        assert!(data.remove_virtual(8));
+        assert!(!data.remove_virtual(8));
+        data.connected(9, 0x44, "US EAST");
+        assert!(!data.remove_virtual(9), "a real player");
     }
 }
