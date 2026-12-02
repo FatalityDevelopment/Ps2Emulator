@@ -186,7 +186,9 @@ impl Gif {
             }
             packed::FOG => out(GifOutput::Register(reg::FOG, bits(word(3), 4, 0xff) << 56)),
             packed::AD => {
-                let register = (qword >> 64) as u8;
+                // The GS decodes seven address bits (PCSX2 masks A+D
+                // addresses with 0x7f).
+                let register = (qword >> 64) as u8 & 0x7f;
                 out(GifOutput::Register(register, qword as u64));
             }
             packed::NOP => {}
@@ -241,6 +243,21 @@ pub(crate) mod tests {
         assert_eq!(out[0], GifOutput::Register(reg::PRIM, 6));
         assert_eq!(out[1], GifOutput::Register(reg::RGBAQ, 0x3f80_0000_8030_2010), "Q = 1.0");
         assert_eq!(out[2], GifOutput::Register(reg::XYZ2, 0x1234_0200_0100));
+    }
+
+    #[test]
+    fn ad_addresses_keep_seven_bits() {
+        // TEST and XYOFFSET_1 written as 0xc7 and 0x98.
+        let ad = |address: u128, value: u128| value | (address << 64);
+        let out =
+            run(&[tag(2, true, None, 0, &[packed::AD]), ad(0xc7, 0x3_0000), ad(0x98, 0x6c00)]);
+        assert_eq!(
+            out,
+            [
+                GifOutput::Register(reg::TEST_1, 0x3_0000),
+                GifOutput::Register(reg::XYOFFSET_1, 0x6c00)
+            ]
+        );
     }
 
     #[test]
