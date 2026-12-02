@@ -152,7 +152,8 @@ pub struct Entry {
     pub created: Tod,
     /// Relative to the first allocatable cluster.
     pub cluster: u32,
-    /// The entry's index in its parent folder (MCMAN leaves it 0).
+    /// In a folder's `.` entry, the folder's index in its parent (with
+    /// [`Entry::cluster`] the parent's cluster); 0 elsewhere.
     pub parent_entry: u32,
     /// When it was last written.
     pub modified: Tod,
@@ -458,22 +459,26 @@ impl<'a> Card<'a> {
         out
     }
 
-    /// A directory's entries: as many as its `.` entry counts, as MCMAN
-    /// reads them. The slots after those were never written (erased flash
-    /// reads as `0xff`, which would parse as an existing folder).
-    fn read_dir(&self, start: u32) -> Vec<Entry> {
-        let mut entries: Vec<Entry> = self
-            .chain(start)
+    /// The first `count` entries of the directory at `start`, as MCMAN
+    /// reads them: a folder's count is in its entry in its parent, the
+    /// root's in its `.` entry. The slots after those were never written
+    /// (erased flash reads as `0xff`, which would parse as an existing
+    /// folder).
+    fn read_dir(&self, start: u32, count: usize) -> Vec<Entry> {
+        self.chain(start)
             .into_iter()
             .flat_map(|c| {
                 let data = self.read_cluster(self.alloc_offset + c as usize);
                 (0..CLUSTER / ENTRY).map(move |i| Entry::parse(&data[i * ENTRY..(i + 1) * ENTRY]))
             })
-            .collect();
-        if let Some(dot) = entries.first().filter(|e| e.exists() && e.name == ".") {
-            entries.truncate(dot.length as usize);
-        }
-        entries
+            .take(count)
+            .collect()
+    }
+
+    /// The root directory's entries.
+    fn read_root(&self) -> Vec<Entry> {
+        let dot = Entry::parse(&self.read_cluster(self.alloc_offset + self.root as usize)[..ENTRY]);
+        self.read_dir(self.root, dot.length as usize)
     }
 
     fn read_data(&self, e: &Entry) -> Vec<u8> {
@@ -491,12 +496,12 @@ impl<'a> Card<'a> {
 
     /// Every save on the card, with its files' data.
     pub fn saves(&self) -> Vec<Save> {
-        self.read_dir(self.root)
+        self.read_root()
             .into_iter()
             .filter(|e| e.is_dir() && e.name != "." && e.name != "..")
             .map(|entry| {
                 let files = self
-                    .read_dir(entry.cluster)
+                    .read_dir(entry.cluster, entry.length as usize)
                     .into_iter()
                     .filter(Entry::is_file)
                     .map(|f| {
@@ -563,31 +568,40 @@ impl<'a> Card<'a> {
 
     /// Writes a save that is not on the card yet.
     pub fn add_save(&mut self, save: &Save) -> Result<(), CardError> {
-        let mut root = self.read_dir(self.root);
+        let mut root = self.read_root();
         if root.iter().any(|e| e.is_dir() && e.name.eq_ignore_ascii_case(&save.entry.name)) {
             return error(format!("{} is already on the card", save.entry.name));
         }
+        // Where the save's entry goes: a deleted entry's slot, or the end.
+        let slot = root
+            .iter()
+            .position(|e| !e.exists() && e.name != "." && e.name != "..")
+            .unwrap_or(root.len());
         // A new root entry may need a cluster too.
         let need = Self::clusters_for(save) + usize::from(root.len() % (CLUSTER / ENTRY) == 0);
         if need * CLUSTER > self.free() {
             return error(format!("{} does not fit on the card", save.entry.name));
         }
         let dir = self.allocate(1)?[0];
+        // A folder's ".." is a plain folder entry (only the root's is hidden).
         let parent = Entry {
-            mode: PARENT_MODE,
+            mode: DIR_MODE,
             length: 0,
             created: save.entry.created,
-            cluster: self.root,
+            cluster: 0,
             parent_entry: 0,
             modified: save.entry.modified,
             attr: 0,
             name: "..".into(),
         };
+        // As MCMAN writes it, "." points at the folder's own entry: the
+        // parent's cluster and the entry's index there. MCMAN follows it
+        // to find the folder's entry count.
         let mut entries = vec![
             Entry {
                 mode: DIR_MODE,
-                length: save.files.len() as u32 + 2,
-                cluster: dir,
+                cluster: self.root,
+                parent_entry: slot as u32,
                 name: ".".into(),
                 ..parent.clone()
             },
@@ -619,9 +633,10 @@ impl<'a> Card<'a> {
             attr: 0,
             ..save.entry.clone()
         };
-        match root.iter().position(|e| !e.exists() && e.name != "." && e.name != "..") {
-            Some(slot) => root[slot] = entry,
-            None => root.push(entry),
+        if slot < root.len() {
+            root[slot] = entry;
+        } else {
+            root.push(entry);
         }
         let length = root.len() as u32;
         if let Some(dot) = root.iter_mut().find(|e| e.name == ".") {
@@ -728,6 +743,26 @@ mod tests {
         write_cluster(card.image, at, &data);
         let names: Vec<_> = card.saves().into_iter().map(|s| s.entry.name).collect();
         assert_eq!(names, ["BASLUS-12345GAME"]);
+    }
+
+    #[test]
+    fn a_folders_dot_entry_points_at_its_entry_in_the_root() {
+        let mut image = format(NOW);
+        let mut card = Card::open(&mut image).unwrap();
+        card.add_save(&save("A", &[("a", 1)])).unwrap();
+        card.add_save(&save("B", &[("b", 1), ("c", 2)])).unwrap();
+        let root = card.read_root();
+        assert_eq!(root.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), [".", "..", "A", "B"]);
+        let b = &root[3];
+        assert_eq!(b.length, 4, "the folder's entry counts its entries");
+        let dir = card.read_dir(b.cluster, 2);
+        assert_eq!(
+            (dir[0].name.as_str(), dir[0].cluster, dir[0].parent_entry),
+            (".", card.root, 3)
+        );
+        assert_eq!((dir[0].length, dir[1].name.as_str(), dir[1].cluster), (0, "..", 0));
+        // As MCMAN writes them (a card it formatted and saved to).
+        assert_eq!((dir[0].mode, dir[1].mode), (0x8427, 0x8427));
     }
 
     #[test]
