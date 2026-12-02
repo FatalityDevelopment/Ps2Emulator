@@ -35,7 +35,10 @@ impl System {
             let channel = &bus.iop_dma.channels[CHANNEL];
             let (madr, chcr) = (channel.madr, channel.chcr);
             let bytes = 4 * (channel.bcr >> 16) as usize * (channel.bcr & 0xffff) as usize;
-            let complete = match chcr {
+            // Only the start, direction and busy bits count (PCSX2's
+            // `psxDma8` masks the same way): dev9.irx starts its transfers
+            // with bit 30 set too (0x4100_0200 | direction).
+            let complete = match chcr & CHCR_WRITE {
                 CHCR_WRITE => {
                     // A hard disk transfer under way already holds its bytes.
                     let data: Vec<u8> = if bus.dev9.dma_wants_data() {

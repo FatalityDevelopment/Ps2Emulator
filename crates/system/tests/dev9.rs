@@ -79,7 +79,8 @@ fn a_frame_sent_by_dma_reaches_the_backend_and_interrupts() {
     ps2_iop::Bus::write32(&mut bus, DPCR2, 1 << 7); // channel 8 on
     ps2_iop::Bus::write32(&mut bus, DMA8, 0x6000);
     ps2_iop::Bus::write32(&mut bus, DMA8 + 4, (1 << 16) | 16); // one block of 16 words
-    ps2_iop::Bus::write32(&mut bus, DMA8 + 8, 0x0100_0201);
+    // As dev9.irx starts it: bit 30 set beside start, busy and direction.
+    ps2_iop::Bus::write32(&mut bus, DMA8 + 8, 0x4100_0201);
     system.run(2_000).unwrap();
     assert_eq!(ps2_iop::Bus::read32(&mut iop(&mut system), DMA8 + 8) & START, 0, "complete");
 
