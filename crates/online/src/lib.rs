@@ -93,6 +93,15 @@ impl Online {
             store,
             worlds: medius::world::Worlds::default(),
         });
+        {
+            let data = shared.store.lock();
+            let (accounts, clans) = (data.accounts.len(), data.clans().count());
+            drop(data);
+            shared.log.info(
+                "Online",
+                format!("{accounts} accounts and {clans} clans in {}", shared.data_dir.display()),
+            );
+        }
         let mut online = Self { runtime, shared, probes: Vec::new(), mode };
         let shared = Arc::clone(&online.shared);
         online.start_dns();

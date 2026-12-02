@@ -18,7 +18,7 @@ use num_bigint::BigUint;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::crypto::{des_decrypt, des_encrypt, fill_random, random, same};
+use crate::crypto::{base64, des_decrypt, des_encrypt, fill_random, random, same};
 
 /// `TLS_RSA_WITH_3DES_EDE_CBC_SHA`.
 pub(crate) const SUITE_3DES_SHA: u16 = 0x000A;
@@ -137,29 +137,6 @@ fn pem(text: &str, label: &str) -> Option<Vec<u8>> {
     let start = text.find(&begin)? + begin.len();
     let stop = start + text[start..].find(&end)?;
     base64(&text[start..stop])
-}
-
-fn base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in text.bytes().filter(|c| !c.is_ascii_whitespace()) {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        acc = acc << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// A DER element: its tag, and its contents and what follows.
