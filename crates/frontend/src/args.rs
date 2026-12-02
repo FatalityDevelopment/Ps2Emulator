@@ -79,7 +79,8 @@ options:
                      and other games use) inside the emulator and lead the console to them
                      through the network adapter's gateway; implies --network
   --online-settings <path>  the online servers' settings (JSON, camelCase fields; anything
-                     missing keeps its default)
+                     missing keeps its default). debugApiPort 10090 starts the debug
+                     API on 127.0.0.1 that Code Designer's bot and lobby scripts call
   --hdd <path>       put a hard disk on the network adapter: a raw image (as PCSX2's
                      DEV9hdd.raw), read and written in place";
 

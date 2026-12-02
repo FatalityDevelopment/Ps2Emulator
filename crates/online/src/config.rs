@@ -127,6 +127,10 @@ pub struct Config {
     pub injections: Vec<Injection>,
     /// A captured SERVER_MEMORY_POKE stream replayed at the lobby.
     pub lobby_poke_stream_file: String,
+
+    /// The debug API's port on 127.0.0.1 (Code Designer's bot and lobby
+    /// scripts use 10090); 0 leaves it off.
+    pub debug_api_port: u16,
 }
 
 /// A name DNS answers.
@@ -326,6 +330,7 @@ impl Default for Config {
             dme_player_notifications: false,
             injections: Vec::new(),
             lobby_poke_stream_file: String::new(),
+            debug_api_port: 0,
         }
     }
 }
@@ -402,6 +407,7 @@ mod tests {
     fn missing_fields_keep_their_defaults() {
         let config = Config::from_json(r#"{"masPort": 10073, "briefingRooms": []}"#).unwrap();
         assert_eq!(config.mas_port, 10073);
+        assert_eq!(config.debug_api_port, 0, "the debug API is off");
         assert_eq!(config.muis_port, 10071);
         assert!(config.briefing_rooms.is_empty());
         assert_eq!(config.default_games.len(), 27);

@@ -7,6 +7,7 @@
 //! per briefing room (its world ID is the room's); replies that only the
 //! room connection gets are marked so.
 
+mod debug;
 mod social;
 
 use std::{
@@ -39,6 +40,7 @@ const PAD3_BODY: usize = width::MESSAGE_ID + 3;
 /// A connection, as chat and presence see it.
 struct Lobbyist {
     peer: Arc<Peer>,
+    app_id: i32,
     account_id: Option<i32>,
     world_id: Option<i32>,
     /// Whether this connection counts in the account's presence.
@@ -86,6 +88,8 @@ pub(crate) struct Mls {
     reports: Mutex<HashMap<i32, WorldReport>>,
     /// Game ID → account → until when it is banned from that game.
     game_bans: Mutex<HashMap<i32, HashMap<i32, Instant>>>,
+    /// The debug API's memory reads waiting for their answer.
+    peeks: debug::Peeks,
 }
 
 /// A little-endian `i32` at `at` (0 past the end).
@@ -116,6 +120,7 @@ impl Mls {
             default_worlds: Mutex::new(HashMap::new()),
             reports: Mutex::new(HashMap::new()),
             game_bans: Mutex::new(HashMap::new()),
+            peeks: debug::Peeks::default(),
         }
     }
 
@@ -300,6 +305,7 @@ impl Handler for Mls {
             conn.peer.id,
             Lobbyist {
                 peer: Arc::clone(&conn.peer),
+                app_id: conn.state.app_id,
                 account_id: None,
                 world_id: conn.state.world_id,
                 present: false,
@@ -313,6 +319,10 @@ impl Handler for Mls {
             self.replay_pokes(conn);
         }
         self.inject(conn);
+    }
+
+    fn on_cheat_response(&self, conn: &mut Conn, payload: &[u8]) {
+        self.peek_answered(conn.peer.id, payload);
     }
 
     fn on_disconnect(&self, conn: &mut Conn) {

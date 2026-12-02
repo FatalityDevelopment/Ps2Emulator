@@ -14,7 +14,7 @@ use super::{
     base::{Conn, Handler, Options},
     scert::{Packet, context},
     types::{class, dme_app, rt},
-    world::{Data, Slot, recv},
+    world::{Data, recv},
 };
 use crate::{Shared, crypto::hex};
 
@@ -27,31 +27,23 @@ pub(crate) struct Dme {
     pub(crate) shared: Arc<Shared>,
 }
 
-/// SERVER_CONNECT_NOTIFY: `[index:2][ip:16][public key:64]`.
-fn connect_notify(slot: &Slot) -> Vec<u8> {
-    let mut payload = disconnect_notify(slot);
-    let mut key = slot.public_key.clone();
+/// SERVER_CONNECT_NOTIFY (v108): `[index:2][ip:16][public key:64]`.
+pub(crate) fn connect_notify(index: u16, ip: &str, public_key: &[u8]) -> Vec<u8> {
+    let mut payload = disconnect_notify(index, ip);
+    let mut key = public_key[..public_key.len().min(64)].to_vec();
     key.resize(64, 0);
     payload.extend(key);
     payload
 }
 
-/// SERVER_DISCONNECT_NOTIFY: `[index:2][ip:16]`.
-fn disconnect_notify(slot: &Slot) -> Vec<u8> {
-    let mut payload = slot.index.to_le_bytes().to_vec();
-    let mut ip = slot.ip.as_bytes()[..slot.ip.len().min(15)].to_vec();
+/// SERVER_DISCONNECT_NOTIFY (v108): `[index:2][ip:16]`, the address as
+/// text.
+pub(crate) fn disconnect_notify(index: u16, ip: &str) -> Vec<u8> {
+    let mut payload = index.to_le_bytes().to_vec();
+    let mut ip = ip.as_bytes()[..ip.len().min(15)].to_vec();
     ip.resize(16, 0);
     payload.extend(ip);
     payload
-}
-
-/// Relays `data` from slot `source` to `target` as CLIENT_APP_SINGLE
-/// (`[source:2][data]`, the index in the clear).
-fn forward(target: &Slot, source: u16, data: &[u8]) {
-    let Some(peer) = &target.peer else { return };
-    let mut payload = source.to_le_bytes().to_vec();
-    payload.extend_from_slice(data);
-    peer.send(Packet::new(rt::CLIENT_APP_SINGLE, payload), context::SERVER_SESSION);
 }
 
 impl Dme {
@@ -64,9 +56,9 @@ impl Dme {
         let Some(world) = data.worlds.get(&world) else { return };
         let Some(subject) = world.slots.get(&index) else { return };
         let (kind, payload) = if joined {
-            (rt::SERVER_CONNECT_NOTIFY, connect_notify(subject))
+            (rt::SERVER_CONNECT_NOTIFY, connect_notify(index, &subject.ip, &subject.public_key))
         } else {
-            (rt::SERVER_DISCONNECT_NOTIFY, disconnect_notify(subject))
+            (rt::SERVER_DISCONNECT_NOTIFY, disconnect_notify(index, &subject.ip))
         };
         for slot in world.slots.values() {
             if slot.index != index
@@ -194,20 +186,25 @@ impl Handler for Dme {
         let Some(world) = worlds.worlds.get_mut(&world_id) else { return };
         match kind {
             rt::CLIENT_APP_BROADCAST => {
+                if !world.fakes.is_empty() {
+                    world.record_for_fakes(source, None, payload);
+                }
                 for slot in world
                     .slots
                     .values()
                     .filter(|s| s.index != source && s.joined && s.receives(recv::BROADCAST))
                 {
-                    forward(slot, source, payload);
+                    slot.forward(source, payload);
                 }
             }
             rt::CLIENT_APP_SINGLE if payload.len() >= 2 => {
                 let target = u16::from_le_bytes([payload[0], payload[1]]);
-                if let Some(slot) =
+                if world.fakes.contains(&target) {
+                    world.record_for_fakes(source, Some(target), &payload[2..]);
+                } else if let Some(slot) =
                     world.slots.get(&target).filter(|s| s.joined && s.receives(recv::SINGLE))
                 {
-                    forward(slot, source, &payload[2..]);
+                    slot.forward(source, &payload[2..]);
                 }
             }
             rt::CLIENT_APP_LIST if !payload.is_empty() => {
@@ -220,10 +217,12 @@ impl Handler for Dme {
                 for target in
                     payload[1..start].chunks_exact(2).map(|t| u16::from_le_bytes([t[0], t[1]]))
                 {
-                    if let Some(slot) =
+                    if world.fakes.contains(&target) {
+                        world.record_for_fakes(source, Some(target), &payload[start..]);
+                    } else if let Some(slot) =
                         world.slots.get(&target).filter(|s| s.joined && s.receives(recv::LIST))
                     {
-                        forward(slot, source, &payload[start..]);
+                        slot.forward(source, &payload[start..]);
                     }
                 }
             }

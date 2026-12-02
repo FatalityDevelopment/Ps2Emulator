@@ -63,9 +63,12 @@ impl Console {
     }
 
     /// Sends encrypted as client traffic.
-    fn send(&mut self, kind: u8, payload: Vec<u8>) {
-        let (cipher, hash) = rc4::encrypt(&self.key, context::CLIENT_SESSION, &payload);
-        self.write(&Packet { kind, payload: cipher, hash: Some(hash) });
+    fn send(&mut self, kind: u8, mut payload: Vec<u8>) {
+        let clear = scert::clear_prefix(kind, payload.len());
+        let (cipher, hash) = rc4::encrypt(&self.key, context::CLIENT_SESSION, &payload[clear..]);
+        payload.truncate(clear);
+        payload.extend(cipher);
+        self.write(&Packet { kind, payload, hash: Some(hash) });
     }
 
     fn medius(&mut self, message_class: u8, kind: u8, body: &[u8]) {
@@ -305,6 +308,140 @@ fn nat_patch_and_the_gateway_rules() {
     assert_eq!(services.udp.get(&10069), Some(&address("NAT")));
     assert!(!services.tcp.contains_key(&443), "DNAS is off in this test");
 
+    drop(online);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `GET path` on the debug API: the status code and the body.
+fn debug_get(port: u16, path: &str) -> (u16, String) {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(socket, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    let code = response[9..12].parse().unwrap();
+    let body = response.split_once("\r\n\r\n").unwrap().1.to_owned();
+    (code, body)
+}
+
+#[test]
+fn the_debug_api_drives_the_lobby_and_a_game() {
+    let dir = std::env::temp_dir().join(format!("ps2-online-debug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = Config {
+        data_directory: dir.display().to_string(),
+        dnas_enabled: false,
+        debug_api_port: port,
+        ..Config::default()
+    };
+    let online = Online::start(config, Mode::Emulator).unwrap();
+    let address = |name: &str| {
+        online.status().into_iter().find(|s| s.name == name).and_then(|s| s.address).unwrap()
+    };
+    assert!(!online.services(crate::EMULATOR_GATEWAY).tcp.contains_key(&port), "not for consoles");
+    let get = |path: &str| debug_get(port, path);
+
+    let (host_session, guest_session) =
+        (login(address("MAS"), "Host"), login(address("MAS"), "Guest"));
+    let mut host_mls = Console::connect_world(address("MLS"), 0x44, &host_session);
+    let mut guest_mls = Console::connect_world(address("MLS"), 0x44, &guest_session);
+    let clients = get("/clients").1;
+    assert_eq!(clients.lines().count(), 2, "{clients}");
+    assert!(clients.contains(" Host 127.0.0.1:"), "{clients}");
+    assert_eq!(get("/peek?addr=0x100000").0, 400, "two players: which one?");
+
+    // Virtual players show in the room.
+    let (code, joined) = get("/lobby/join?name=BOT1&room=US+EAST");
+    assert_eq!(code, 200, "{joined}");
+    assert!(joined.ends_with("is now in room 0x44 US EAST"), "{joined}");
+    let rooms = get("/rooms").1;
+    assert!(rooms.contains("room 0x44 US EAST: 3/256 players"), "{rooms}");
+    let bot = rooms.lines().find(|l| l.contains("BOT1")).unwrap();
+    assert!(bot.ends_with(") MediusPlayerInChatWorld [virtual]"), "{rooms}");
+    assert_eq!(get("/lobby/join?name=Host").0, 400, "a real player");
+    assert_eq!(get("/lobby/join?name=X&room=0x99").0, 400);
+    assert_eq!(get("/lobby/leave?name=BOT1").1, "'BOT1' left");
+    assert_eq!(get("/lobby/leave?name=BOT1").0, 400);
+
+    // Chat as anyone, to the room.
+    let (code, chat) = get("/chat?client=Host&name=BOT1&text=hello%20there");
+    assert_eq!((code, chat.as_str()), (200, "lobby chat from 'BOT1' sent to 2 player(s)"));
+    for console in [&mut host_mls, &mut guest_mls] {
+        let forwarded = console.reply(lobby::CHAT_FWD_MESSAGE);
+        let mut r = Reader::new(&forwarded[width::MESSAGE_ID + 3 + 4..]);
+        assert_eq!(r.string(width::ACCOUNT_NAME), "BOT1");
+        assert_eq!(r.i32(), 0, "a broadcast");
+        assert_eq!(r.string(width::CHAT_MESSAGE), "hello there");
+    }
+
+    // Peek: the console answers the RAW_MEMORY query.
+    let peek = std::thread::spawn(move || debug_get(port, "/peek?client=Host&addr=0x44DFA0&len=3"));
+    let query = host_mls.expect(rt::SERVER_CHEAT_QUERY);
+    assert_eq!(query.payload[0], 0, "RAW_MEMORY");
+    assert_eq!(&query.payload[5..13], &[0xA0, 0xDF, 0x44, 0, 3, 0, 0, 0]);
+    let mut answer = query.payload.clone();
+    answer.extend([0xAB, 0xCD, 0xEF]);
+    host_mls.send(rt::SERVER_CHEAT_QUERY, answer);
+    assert_eq!(peek.join().unwrap(), (200, "ABCDEF".to_owned()));
+    assert_eq!(get("/poke?client=Host&addr=0x100&hex=0102").1, "poked 2 byte(s) at 0x00000100");
+    let poke = host_mls.expect(rt::SERVER_MEMORY_POKE);
+    assert_eq!(poke.payload, [0, 1, 0, 0, 2, 0, 0, 0, 1, 2]);
+
+    // A game with a fake client in it.
+    let mut create = Writer::new();
+    create.pad(width::MESSAGE_ID).string(&host_session, width::SESSION_KEY).pad(2);
+    create.i32(10683).i32(2).i32(8).i32(0x33).string("Bots", 64).pad(64).i32(0).i32(1).pad(16);
+    host_mls.medius(class::MESSAGE_CLASS_LOBBY, lobby::CREATE_GAME_REQUEST0, &create.finish());
+    let game = Reader::new(&host_mls.reply(lobby::CREATE_GAME_RESPONSE)[28..]).i32();
+    let (world, host_key) = join(&mut host_mls, &host_session, game);
+    let (_, guest_key) = join(&mut guest_mls, &guest_session, game);
+    let mut host = Console::connect_world(address("DME"), world, &host_key);
+    host.reply(0x00);
+    let mut guest = Console::connect_world(address("DME"), world, &guest_key);
+    guest.reply(0x00);
+
+    let (code, fake) = get("/fake/join?index=5");
+    assert_eq!(code, 200, "{fake}");
+    assert!(fake.starts_with(&format!("fake client 5 joined DmeWorld(id={world}, game=0x")));
+    assert!(fake.ends_with("clients=2/8), notified 2"), "{fake}");
+    for console in [&mut host, &mut guest] {
+        let notify = console.expect(rt::SERVER_CONNECT_NOTIFY);
+        assert_eq!(notify.payload.len(), 2 + 16 + 64);
+        assert_eq!(&notify.payload[..11], b"\x05\x00127.0.0.1");
+    }
+    assert_eq!(get("/fake/join?index=5").1, "slot 5 not free");
+    let worlds = get("/worlds").1;
+    assert!(worlds.contains("real=[0:acct"), "{worlds}");
+    assert!(worlds.ends_with("] fake=[5:fake]"), "{worlds}");
+
+    // What players send the fake client is kept; what it "sends" is relayed.
+    guest.send(rt::CLIENT_APP_SINGLE, vec![5, 0, 0xAA, 0xBB]);
+    host.send(rt::CLIENT_APP_BROADCAST, vec![0x01]);
+    guest.expect(rt::CLIENT_APP_SINGLE);
+    let inbox = get(&format!("/fake/inbox?world={world}&clear=1")).1;
+    let lines: Vec<&str> = inbox.lines().collect();
+    assert_eq!(lines.len(), 2, "{inbox}");
+    assert!(lines[0].ends_with(" 1->5 [2] AABB"), "{inbox}");
+    assert!(lines[1].ends_with(" 0->-1 [1] 01"), "{inbox}");
+    assert_eq!(get("/fake/inbox").1, "(empty)");
+    assert!(get("/app?from=5&hex=00160564").1.starts_with("app payload from 5 relayed to 2"));
+    for console in [&mut host, &mut guest] {
+        assert_eq!(console.expect(rt::CLIENT_APP_SINGLE).payload, [5, 0, 0x00, 0x16, 0x05, 0x64]);
+    }
+    assert!(get("/raw?type=0x09&hex=0500").1.starts_with("RT 0x09 sent to 2 client(s)"));
+    host.expect(rt::SERVER_DISCONNECT_NOTIFY);
+    let (code, left) = get("/fake/leave?index=5");
+    assert_eq!(code, 200, "{left}");
+    assert_eq!(host.expect(rt::SERVER_DISCONNECT_NOTIFY).payload.len(), 18);
+
+    let (code, unknown) = get("/nothing");
+    assert_eq!(code, 400);
+    assert!(unknown.starts_with("unknown path; try /clients"));
+    assert_eq!(get("/raw?type=0x100").1, "type must be 0..255");
+    assert_eq!(get("/app?from=5&hex=XYZ").1, "not hex: XYZ");
+    assert_eq!(get("/fake/join?layout=9").1, "layout must be v108, 4 or 8");
+
+    drop((host, guest, host_mls, guest_mls));
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
 }
