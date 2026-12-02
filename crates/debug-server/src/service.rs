@@ -33,6 +33,7 @@ use crate::{
         media_server::{Media, MediaServer},
         memory_server::{Memory, MemoryServer},
         network_server::NetworkServer,
+        online_server::OnlineServer,
         os_server::OsServer,
         pads_server::PadsServer,
         patches_server::PatchesServer,
@@ -86,6 +87,7 @@ impl Service {
             .add_service(limited!(PatchesServer, self.clone()))
             .add_service(limited!(PadsServer, self.clone()))
             .add_service(limited!(NetworkServer, self.clone()))
+            .add_service(limited!(OnlineServer, self.clone()))
             .add_service(limited!(MediaServer, self.clone()));
         crate::cdp::Cdp(self).add_routes(&mut builder);
         builder.routes()
@@ -93,7 +95,7 @@ impl Service {
 }
 
 /// Fully qualified names of the services, for `Hello`.
-pub(crate) const SERVICES: [&str; 16] = [
+pub(crate) const SERVICES: [&str; 17] = [
     "ps2debug.v1.Session",
     "ps2debug.v1.Execution",
     "ps2debug.v1.Breakpoints",
@@ -110,6 +112,7 @@ pub(crate) const SERVICES: [&str; 16] = [
     "ps2debug.v1.Patches",
     "ps2debug.v1.Pads",
     "ps2debug.v1.Network",
+    "ps2debug.v1.Online",
 ];
 
 fn space_name(space: AddressSpace) -> &'static str {

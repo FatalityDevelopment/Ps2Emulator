@@ -1,4 +1,5 @@
-//! The DNS server: answers `A` queries with the host's resolver.
+//! The DNS server: answers `A` queries with the host's resolver, or with
+//! the address a [`Services`] rule gives the name.
 //!
 //! Resolving can block, so it runs on a thread per query; the NAT sends
 //! the reply when [`Resolver::finished`] returns it.
@@ -8,6 +9,8 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread,
 };
+
+use crate::Services;
 
 const TYPE_A: u16 = 1;
 const CLASS_IN: u16 = 1;
@@ -99,12 +102,20 @@ pub(crate) struct Answer {
 }
 
 /// Queries being resolved.
+#[derive(Default)]
 pub(crate) struct Resolver {
+    channel: Channel,
+    /// Names answered without asking the host.
+    services: Services,
+}
+
+/// The finished queries.
+struct Channel {
     done: Receiver<Answer>,
     sender: Sender<Answer>,
 }
 
-impl Default for Resolver {
+impl Default for Channel {
     fn default() -> Self {
         let (sender, done) = mpsc::channel();
         Self { done, sender }
@@ -112,6 +123,11 @@ impl Default for Resolver {
 }
 
 impl Resolver {
+    /// A resolver that answers the names `services` covers itself.
+    pub(crate) fn new(services: Services) -> Self {
+        Self { channel: Channel::default(), services }
+    }
+
     /// Starts answering `query` from `client`. A query that is not one
     /// question is answered at once with a format error.
     pub(crate) fn query(&self, query: &[u8], client: (Ipv4Addr, u16)) {
@@ -121,12 +137,18 @@ impl Resolver {
                 reply[2] = 0x80 | (query[2] & 1);
                 reply[3] = FORMAT_ERROR as u8;
                 reply[4..12].fill(0);
-                let _ = self.sender.send(Answer { client, reply });
+                let _ = self.channel.sender.send(Answer { client, reply });
             }
             return;
         };
+        if let Some(address) = self.services.resolve(&question.name) {
+            let addresses = if question.kind == TYPE_A { vec![address] } else { Vec::new() };
+            let reply = response(query, &question, Some(&addresses));
+            let _ = self.channel.sender.send(Answer { client, reply });
+            return;
+        }
         let query = query.to_vec();
-        let sender = self.sender.clone();
+        let sender = self.channel.sender.clone();
         let lookup = move || {
             let addresses = if question.kind == TYPE_A && question.class == CLASS_IN {
                 resolve(&question.name)
@@ -143,7 +165,7 @@ impl Resolver {
 
     /// A finished query, if any.
     pub(crate) fn finished(&self) -> Option<Answer> {
-        self.done.try_recv().ok()
+        self.channel.done.try_recv().ok()
     }
 }
 
@@ -176,6 +198,18 @@ pub(crate) mod tests {
         assert_eq!(&reply[reply.len() - 4..], &[1, 2, 3, 4]);
         let missing = response(&q, &parsed, None);
         assert_eq!(missing[3] & 0x0f, NO_SUCH_NAME as u8);
+    }
+
+    #[test]
+    fn service_names_are_answered_without_the_host() {
+        let services = Services {
+            names: vec![("dnas.playstation.org".into(), Ipv4Addr::new(192, 0, 2, 1))],
+            ..Services::default()
+        };
+        let resolver = Resolver::new(services);
+        resolver.query(&query("gate1.us.dnas.playstation.org", TYPE_A), (Ipv4Addr::LOCALHOST, 9));
+        let answer = resolver.finished().expect("answered at once");
+        assert_eq!(&answer.reply[answer.reply.len() - 4..], &[192, 0, 2, 1]);
     }
 
     #[test]

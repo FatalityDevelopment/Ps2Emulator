@@ -121,6 +121,11 @@ impl Server {
         })
     }
 
+    /// Serves the online servers' status and log (the `Online` service).
+    pub fn set_online(&self, online: std::sync::Arc<ps2_online::Online>) {
+        *self.shared.online.lock().unwrap_or_else(PoisonError::into_inner) = Some(online);
+    }
+
     /// Where the server listens.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
