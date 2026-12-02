@@ -2,14 +2,14 @@
 
 use ps2_debug::{
     AccessKind, Action, AddressSpace, BreakpointSpec, ClientId, EeRegisters, IopRegisters,
-    MemoryError, PointId, WatchSpec, registers, space,
+    MemoryError, PointId, Processor, WatchSpec, registers, space,
 };
 use ps2_ee::Instruction;
 use tonic::{Request, Response, Status};
 
 use ps2_analysis::hints::HintLevel;
 
-use super::{Cdp, Reply, describe, ee_only};
+use super::{Cdp, Reply, describe};
 use crate::{
     MAX_MESSAGE_BYTES,
     cdp_proto::{
@@ -39,10 +39,36 @@ fn address32(address: u64) -> Result<u32, Status> {
 }
 
 /// Watchpoints are on the EE's virtual addresses, main RAM or the boot ROM.
-fn watch_space(id: &str) -> Result<AddressSpace, Status> {
-    match space_of(id)? {
-        space @ (AddressSpace::EeVirtual | AddressSpace::EeRam | AddressSpace::Bios) => Ok(space),
-        _ => Err(Status::unimplemented("watchpoints work on the ee, ee-ram and bios spaces")),
+fn watch_space(cpu: Processor, id: &str) -> Result<AddressSpace, Status> {
+    match (cpu, space_of(id)?) {
+        (
+            Processor::Ee,
+            space @ (AddressSpace::EeVirtual | AddressSpace::EeRam | AddressSpace::Bios),
+        )
+        | (Processor::Iop, space @ (AddressSpace::IopRam | AddressSpace::IopBus)) => Ok(space),
+        (Processor::Ee, _) => Err(Status::unimplemented(
+            "EE watchpoints work on the ee, ee-ram and bios spaces (the scratchpad is not on the bus)",
+        )),
+        (Processor::Iop, _) => {
+            Err(Status::unimplemented("IOP watchpoints work on the iop-ram and iop spaces"))
+        }
+    }
+}
+
+/// The processor a breakpoint names (the EE when it names none).
+fn processor(cpu: &str) -> Result<Processor, Status> {
+    match cpu {
+        "" | EE => Ok(Processor::Ee),
+        IOP => Ok(Processor::Iop),
+        other => Err(Status::not_found(format!("no CPU {other:?}"))),
+    }
+}
+
+/// The CPU id a processor is described by.
+pub(super) fn cpu_id(cpu: Processor) -> &'static str {
+    match cpu {
+        Processor::Ee => EE,
+        Processor::Iop => IOP,
     }
 }
 
@@ -85,15 +111,20 @@ impl Breakpoints for Cdp {
         let action = action_from_wire(breakpoint.action);
         let hit_count = u32::try_from(breakpoint.hit_target).unwrap_or(u32::MAX);
         let kind = BreakpointKind::try_from(breakpoint.kind).unwrap_or(BreakpointKind::Unspecified);
+        let cpu = processor(&breakpoint.cpu)?;
         let id = match kind {
             BreakpointKind::Execute | BreakpointKind::Unspecified => {
-                ee_only(&breakpoint.cpu, "breakpoints")?;
-                if !matches!(at.space.as_str(), "" | "ee") {
+                let code = match cpu {
+                    Processor::Ee => matches!(at.space.as_str(), "" | "ee"),
+                    Processor::Iop => matches!(at.space.as_str(), "" | "iop-ram" | "iop"),
+                };
+                if !code {
                     return Err(Status::unimplemented(
-                        "execution breakpoints are on EE virtual addresses (space \"ee\")",
+                        "execution breakpoints are on code addresses: space \"ee\" for the EE, \"iop-ram\" or \"iop\" for the IOP",
                     ));
                 }
                 let spec = BreakpointSpec {
+                    cpu,
                     address: address32(at.address)?,
                     condition: None,
                     hit_count,
@@ -107,8 +138,9 @@ impl Breakpoints for Cdp {
                     .await?
             }
             BreakpointKind::Read | BreakpointKind::Write | BreakpointKind::Access => {
-                ee_only(&breakpoint.cpu, "watchpoints")?;
-                let space = watch_space(if at.space.is_empty() { "ee" } else { &at.space })?;
+                let default = if cpu == Processor::Iop { "iop-ram" } else { "ee" };
+                let space =
+                    watch_space(cpu, if at.space.is_empty() { default } else { &at.space })?;
                 let spec = WatchSpec {
                     space,
                     offset: at.address,
@@ -139,9 +171,7 @@ impl Breakpoints for Cdp {
         }
         breakpoint.id = u64::from(id.0);
         breakpoint.hits = 0;
-        if breakpoint.cpu.is_empty() {
-            breakpoint.cpu = EE.into();
-        }
+        breakpoint.cpu = cpu_id(cpu).into();
         Ok(Response::new(cdp::SetBreakpointReply { breakpoint: Some(breakpoint) }))
     }
 
@@ -183,9 +213,9 @@ impl Breakpoints for Cdp {
                 let execute = debugger.breakpoints().map(|b| cdp::Breakpoint {
                     id: u64::from(b.id.0),
                     kind: BreakpointKind::Execute.into(),
-                    cpu: EE.into(),
+                    cpu: cpu_id(b.spec.cpu).into(),
                     address: Some(cdp::Address {
-                        space: "ee".into(),
+                        space: if b.spec.cpu == Processor::Iop { "iop-ram" } else { "ee" }.into(),
                         address: u64::from(b.spec.address),
                     }),
                     length: 4,
@@ -205,7 +235,7 @@ impl Breakpoints for Cdp {
                         AccessKind::ReadWrite => BreakpointKind::Access,
                     }
                     .into(),
-                    cpu: EE.into(),
+                    cpu: cpu_id(w.cpu).into(),
                     address: Some(cdp::Address {
                         space: describe::space_id(w.spec.space).into(),
                         address: w.spec.offset,

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use ps2_ee::EeError;
 
-use crate::{ClientId, PointId, WatchHit};
+use crate::{ClientId, PointId, Processor, WatchHit};
 
 /// Why execution paused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +33,11 @@ pub enum Event {
     Paused {
         /// Why.
         reason: StopReason,
-        /// EE program counter.
+        /// The program counter of `cpu`.
         pc: u32,
+        /// The processor that stopped (the IOP for its breakpoints and
+        /// watches; the EE otherwise).
+        cpu: Processor,
     },
     /// Execution resumed.
     Resumed,
@@ -42,8 +45,10 @@ pub enum Event {
     BreakpointLogged {
         /// The breakpoint.
         id: PointId,
-        /// EE program counter.
+        /// The program counter of `cpu`.
         pc: u32,
+        /// The processor.
+        cpu: Processor,
     },
     /// A watchpoint with [`crate::Action::Log`] matched.
     WatchLogged(WatchHit),

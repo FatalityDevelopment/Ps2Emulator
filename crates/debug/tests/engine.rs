@@ -139,7 +139,7 @@ fn log_breakpoints_record_and_continue() {
     debugger.run(&mut system, 1000).unwrap();
     assert!(!debugger.paused());
     let logged: Vec<_> = debugger.events().drain().map(|e| e.event).collect();
-    assert_eq!(logged, [Event::BreakpointLogged { id, pc: FUNC }]);
+    assert_eq!(logged, [Event::BreakpointLogged { id, pc: FUNC, cpu: ps2_debug::Processor::Ee }]);
 }
 
 #[test]
@@ -446,4 +446,72 @@ fn traces_record_iop_device_accesses_at_full_speed() {
     );
     debugger.run(&mut system, 100).unwrap();
     assert!(system.bus.iop_access_log.is_none(), "disarmed with the last trace");
+}
+
+/// An IOP program at IOP 0x1000: stores `t0` (5) at 0x2000, then spins.
+fn iop_system() -> System {
+    let mut system = system();
+    let iop_program = [addiu(T0, 0, 5), addiu(A0, 0, 0x2000), sw(T0, A0), SPIN, NOP];
+    for (k, word) in iop_program.iter().enumerate() {
+        system.bus.iop_ram.write(0x1000 + 4 * k as u32, word.to_le_bytes());
+    }
+    system.iop.set_pc(0x8000_1000);
+    system
+}
+
+fn paused_cpu(debugger: &mut Debugger) -> Option<(StopReason, u32, ps2_debug::Processor)> {
+    debugger
+        .events()
+        .drain()
+        .filter_map(|e| match e.event {
+            Event::Paused { reason, pc, cpu } => Some((reason, pc, cpu)),
+            _ => None,
+        })
+        .last()
+}
+
+#[test]
+fn iop_breakpoints_stop_the_iop_before_its_instruction_and_pause() {
+    let mut system = iop_system();
+    let mut debugger = Debugger::new();
+    // Through RAM's KSEG1 alias: the store's address.
+    let id = debugger.set_breakpoint(&system, CLIENT, BreakpointSpec::iop_at(0xa000_1008));
+    assert!(debugger.armed());
+    debugger.run(&mut system, 100_000).unwrap();
+    assert!(debugger.paused());
+    let (reason, pc, cpu) = paused_cpu(&mut debugger).expect("paused");
+    assert_eq!(
+        (reason, pc, cpu),
+        (StopReason::Breakpoint(id), 0x8000_1008, ps2_debug::Processor::Iop)
+    );
+    assert_eq!(system.iop.pc(), 0x8000_1008);
+    assert_eq!(system.bus.iop_ram.read::<4>(0x2000), [0; 4], "the store has not run");
+
+    debugger.remove(&system, id).unwrap();
+    debugger.resume(&system);
+    debugger.run(&mut system, 100_000).unwrap();
+    assert!(!debugger.paused());
+    assert_eq!(system.bus.iop_ram.read::<4>(0x2000), [5, 0, 0, 0], "the IOP went on");
+}
+
+#[test]
+fn iop_ram_watches_stop_after_the_store_with_what_it_wrote() {
+    let mut system = iop_system();
+    let mut debugger = Debugger::new();
+    let spec = WatchSpec {
+        space: AddressSpace::IopRam,
+        offset: 0x2000,
+        len: 4,
+        kind: AccessKind::Write,
+        value: None,
+        action: Action::Break,
+    };
+    let id = debugger.set_watchpoint(&system, CLIENT, spec).unwrap();
+    debugger.run(&mut system, 100_000).unwrap();
+    let (reason, pc, cpu) = paused_cpu(&mut debugger).expect("paused");
+    assert_eq!((pc, cpu), (0x8000_1008, ps2_debug::Processor::Iop));
+    let StopReason::Watchpoint(hit) = reason else { panic!("a watch stopped it: {reason:?}") };
+    assert_eq!((hit.id, hit.address, hit.size, hit.write, hit.value), (id, 0x2000, 4, true, 5));
+    assert_eq!(system.bus.iop_ram.read::<4>(0x2000), [5, 0, 0, 0], "the store ran");
+    assert!(debugger.watchpoints().any(|w| w.id == id && w.hits == 1));
 }
