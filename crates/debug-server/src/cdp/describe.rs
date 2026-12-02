@@ -148,8 +148,16 @@ const EE_CAPABILITIES: [&str; 12] = [
     "threads",
     "call-stack",
 ];
-const IOP_CAPABILITIES: [&str; 5] =
-    ["code.disassemble", "code.assemble", "code.search", "threads", "call-stack"];
+const IOP_CAPABILITIES: [&str; 8] = [
+    "breakpoints.exec",
+    "breakpoints.memory",
+    "breakpoints.log",
+    "code.disassemble",
+    "code.assemble",
+    "code.search",
+    "threads",
+    "call-stack",
+];
 
 /// The game a disc with this serial holds. The title is not on the disc and
 /// the image is not hashed (gigabytes, read again on every Describe), so

@@ -4,8 +4,8 @@
 //!
 //! - [`Debugger`] runs the system on a client's behalf: pause, resume,
 //!   step into/over/out, run to, frame advance, breakpoints with
-//!   conditions, hit counts and log actions, and watchpoints on EE loads
-//!   and stores. With nothing armed it runs at full speed
+//!   conditions, hit counts and log actions, and watchpoints on loads
+//!   and stores, for the EE and the IOP. With nothing armed it runs at full speed
 //!   ([`ps2_system::System::run`]); only armed points make it interpret.
 //! - [`space`] reads and writes memory by [`AddressSpace`], explicitly,
 //!   without side effects on reads.
@@ -31,7 +31,9 @@ pub mod syscalls;
 pub mod trace;
 mod watch;
 
-pub use breakpoint::{Action, Breakpoint, BreakpointSpec, Compare, Condition, Operand, PointId};
+pub use breakpoint::{
+    Action, Breakpoint, BreakpointSpec, Compare, Condition, Operand, PointId, Processor,
+};
 pub use debugger::{DebugError, Debugger};
 pub use event::{Event, EventQueue, Numbered, StopReason};
 pub use registers::{EeRegisters, IopRegisters, NoSuchRegister, Register};

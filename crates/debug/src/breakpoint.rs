@@ -9,6 +9,16 @@ use crate::{AddressSpace, ClientId, space};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PointId(pub u32);
 
+/// The processor a breakpoint or watchpoint is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Processor {
+    /// The Emotion Engine.
+    #[default]
+    Ee,
+    /// The I/O processor (see [`ps2_system::iop_debug`]).
+    Iop,
+}
+
 /// What happens when a breakpoint or watchpoint is hit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Action {
@@ -106,10 +116,13 @@ fn value(system: &mut System, operand: Operand) -> Option<u64> {
 /// How a breakpoint is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BreakpointSpec {
-    /// EE virtual address of the instruction. Aliases (KSEG0, KSEG1,
-    /// KUSEG) of the same physical instruction all hit.
+    /// Address of the instruction: EE virtual for the EE, IOP for the IOP.
+    /// Aliases (KSEG0, KSEG1, KUSEG, RAM mirrors) of the same physical
+    /// instruction all hit.
     pub address: u32,
-    /// Only hit while this holds.
+    /// The processor whose instruction it is.
+    pub cpu: Processor,
+    /// Only hit while this holds (EE breakpoints only).
     pub condition: Option<Condition>,
     /// Hit only from the `n`th time the condition holds (0 and 1: every
     /// time).
@@ -121,7 +134,12 @@ pub struct BreakpointSpec {
 impl BreakpointSpec {
     /// An unconditional breakpoint that pauses at `address`.
     pub fn at(address: u32) -> Self {
-        Self { address, condition: None, hit_count: 0, action: Action::Break }
+        Self { address, cpu: Processor::Ee, condition: None, hit_count: 0, action: Action::Break }
+    }
+
+    /// An unconditional breakpoint that pauses at IOP `address`.
+    pub fn iop_at(address: u32) -> Self {
+        Self { cpu: Processor::Iop, ..Self::at(address) }
     }
 }
 

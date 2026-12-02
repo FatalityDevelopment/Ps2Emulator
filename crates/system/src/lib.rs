@@ -17,6 +17,7 @@ pub mod intc;
 pub mod iop_access;
 pub mod iop_bus;
 pub mod iop_console;
+pub mod iop_debug;
 pub mod iop_dma;
 pub mod iop_intc;
 pub mod iop_timers;

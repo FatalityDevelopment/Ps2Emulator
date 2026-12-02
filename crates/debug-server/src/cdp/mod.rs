@@ -293,14 +293,14 @@ fn event_from_ps2(event: proto::Event) -> Option<event::Kind> {
         Kind::Resumed(_) => event::Kind::Resumed(cdp::Resumed {}),
         Kind::BreakpointLogged(logged) => event::Kind::BreakpointLogged(cdp::BreakpointLogged {
             breakpoint_id: u64::from(logged.id),
-            cpu: EE.into(),
+            cpu: if logged.iop { IOP } else { EE }.into(),
             pc: u64::from(logged.pc),
             message: String::new(),
             access: None,
         }),
         Kind::WatchLogged(hit) => event::Kind::BreakpointLogged(cdp::BreakpointLogged {
             breakpoint_id: u64::from(hit.id),
-            cpu: EE.into(),
+            cpu: if hit.iop { IOP } else { EE }.into(),
             pc: u64::from(hit.pc),
             message: String::new(),
             access: Some(access_from_ps2(&hit)),
@@ -311,11 +311,15 @@ fn event_from_ps2(event: proto::Event) -> Option<event::Kind> {
 fn access_from_ps2(hit: &proto::WatchHit) -> cdp::MemoryAccess {
     let value = hit.value.map_or(0, crate::convert::u128_from_wire);
     cdp::MemoryAccess {
-        address: Some(physical_address(hit.address)),
+        address: Some(if hit.iop {
+            iop_address(hit.address)
+        } else {
+            physical_address(hit.address)
+        }),
         length: hit.size,
         write: hit.write,
         value: Some(describe::value(value, hit.size * 8)),
-        cpu: EE.into(),
+        cpu: if hit.iop { IOP } else { EE }.into(),
         pc: u64::from(hit.pc),
     }
 }
@@ -335,6 +339,15 @@ fn physical_address(address: u32) -> cdp::Address {
     cdp::Address { space: space.into(), address: u64::from(address) }
 }
 
+/// An IOP physical address as a place: IOP RAM by offset, the rest on the IOP bus.
+fn iop_address(address: u32) -> cdp::Address {
+    if address < 0x20_0000 {
+        cdp::Address { space: "iop-ram".into(), address: u64::from(address) }
+    } else {
+        cdp::Address { space: "iop".into(), address: u64::from(address) }
+    }
+}
+
 fn paused_from_ps2(paused: &proto::Paused) -> cdp::PauseInfo {
     use proto::paused::Reason;
     let reason = match Reason::try_from(paused.reason).unwrap_or(Reason::Unspecified) {
@@ -347,10 +360,11 @@ fn paused_from_ps2(paused: &proto::Paused) -> cdp::PauseInfo {
         Reason::Error => cdp::PauseReason::Exception,
         Reason::Unspecified => cdp::PauseReason::Unspecified,
     };
+    let cpu = if paused.iop { IOP } else { EE };
     cdp::PauseInfo {
         reason: reason.into(),
-        cpu: EE.into(),
-        pcs: [(EE.into(), u64::from(paused.pc))].into(),
+        cpu: cpu.into(),
+        pcs: [(cpu.into(), u64::from(paused.pc))].into(),
         breakpoint_id: (reason == cdp::PauseReason::Breakpoint)
             .then_some(u64::from(paused.breakpoint)),
         access: paused.watch.as_ref().map(access_from_ps2),

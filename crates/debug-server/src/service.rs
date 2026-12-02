@@ -228,6 +228,7 @@ impl Breakpoints for Service {
     ) -> Reply<proto::PointReply> {
         let request = request.into_inner();
         let spec = BreakpointSpec {
+            cpu: ps2_debug::Processor::Ee,
             address: request.address,
             condition: request.condition.map(convert::condition_from_wire).transpose()?,
             hit_count: request.hit_count,

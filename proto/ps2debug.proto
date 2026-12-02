@@ -105,6 +105,8 @@ message WatchHit {
   bool write = 5;
   U128 value = 6;
   Action action = 7;
+  // The IOP made the access: `pc` is the IOP's, `address` IOP physical.
+  bool iop = 8;
 }
 
 message Paused {
@@ -128,11 +130,15 @@ message Paused {
   WatchHit watch = 5;
   // ERROR: what went wrong.
   string error = 6;
+  // The IOP stopped (its breakpoint or watch): `pc` is the IOP's.
+  bool iop = 7;
 }
 
 message BreakpointLogged {
   uint32 id = 1;
   uint32 pc = 2;
+  // An IOP breakpoint: `pc` is the IOP's.
+  bool iop = 3;
 }
 
 message Event {

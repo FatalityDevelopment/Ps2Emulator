@@ -57,6 +57,9 @@ pub struct System {
     int0: bool,
     /// EE code compiled to native code, used by [`System::run`].
     pub(crate) recompiler: Recompiler,
+    /// IOP breakpoints and watches; while set the IOP runs checked
+    /// ([`crate::iop_debug`]).
+    pub(crate) iop_debug: Option<Box<crate::iop_debug::IopDebug>>,
 }
 
 impl System {
@@ -88,6 +91,7 @@ impl System {
             timing,
             int0: false,
             recompiler: Recompiler::new(),
+            iop_debug: None,
         }
     }
 
@@ -317,6 +321,9 @@ impl System {
     /// Runs the IOP until it has caught up with EE cycle `now`.
     fn run_iop(&mut self, now: u64) {
         let target = now / EE_CYCLES_PER_IOP_CYCLE;
+        if self.iop_debug.is_some() {
+            return self.run_iop_debug(target);
+        }
         // In the kernel's idle loop the IOP spins until an interrupt; its
         // line only changes through its own bus accesses (none there) or
         // events between these batches, so the batch can be skipped.
