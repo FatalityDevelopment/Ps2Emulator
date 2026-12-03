@@ -41,8 +41,11 @@ impl Ssbus {
         }
     }
 
-    pub(crate) fn read(&mut self, addr: u32) -> Option<u32> {
-        self.register(addr).map(|value| *value)
+    pub(crate) fn read(&self, addr: u32) -> Option<u32> {
+        // `register` hands out `&mut`; the registers are plain values, so a
+        // copy reads the same.
+        let mut copy = *self;
+        copy.register(addr).map(|value| *value)
     }
 
     pub(crate) fn write(&mut self, addr: u32, value: u32) -> bool {

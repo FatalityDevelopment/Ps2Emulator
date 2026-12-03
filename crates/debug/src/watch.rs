@@ -1,15 +1,17 @@
-//! Watchpoints: EE loads and stores to a range of memory.
+//! Watchpoints: loads and stores to a range of memory, by the EE or the
+//! IOP.
 //!
 //! A watched range is turned into physical bus addresses when it is set,
 //! so every alias of it is watched. Only accesses the EE core makes on the
 //! bus are seen (see [`ps2_system::observe`]): not the scratchpad, and not
-//! DMA.
+//! DMA. IOP RAM is watched by the IOP's checked loop
+//! ([`ps2_system::iop_debug`]): its loads and stores.
 
 use std::ops::Range;
 
 use ps2_system::AccessObserver;
 
-use crate::{Action, AddressSpace, ClientId, PointId};
+use crate::{Action, AddressSpace, ClientId, PointId, Processor};
 
 /// Which accesses a watchpoint sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +38,8 @@ impl AccessKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchSpec {
     /// Space of the watched range: [`AddressSpace::EeVirtual`],
-    /// [`AddressSpace::EeRam`] or [`AddressSpace::Bios`].
+    /// [`AddressSpace::EeRam`] or [`AddressSpace::Bios`] for the EE,
+    /// [`AddressSpace::IopRam`] or [`AddressSpace::IopBus`] for the IOP.
     pub space: AddressSpace,
     /// Start of the range in `space`.
     pub offset: u64,
@@ -59,8 +62,10 @@ pub struct Watchpoint {
     pub owner: ClientId,
     /// How it was set.
     pub spec: WatchSpec,
-    /// The physical bus range watched.
+    /// The physical bus range watched (IOP physical for the IOP).
     pub bus_range: Range<u32>,
+    /// Whose accesses it watches.
+    pub cpu: Processor,
     /// Accesses that matched.
     pub hits: u32,
     /// Disabled watchpoints are kept but never hit.
@@ -72,10 +77,13 @@ pub struct Watchpoint {
 pub struct WatchHit {
     /// The watchpoint.
     pub id: PointId,
-    /// EE virtual address of the instruction that accessed memory.
+    /// Address of the instruction that accessed memory (EE virtual, or
+    /// IOP).
     pub pc: u32,
-    /// Physical bus address accessed.
+    /// Physical bus address accessed (IOP physical for the IOP).
     pub address: u32,
+    /// Whose access it was.
+    pub cpu: Processor,
     /// Bytes accessed.
     pub size: u8,
     /// Whether it was a store.
@@ -110,6 +118,7 @@ impl WatchObserver<'_> {
                 id: watch.id,
                 pc: self.pc,
                 address,
+                cpu: Processor::Ee,
                 size,
                 write,
                 value,

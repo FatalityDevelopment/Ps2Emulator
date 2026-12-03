@@ -7,16 +7,25 @@
 //! breakpoints before each, watching its bus accesses while watchpoints
 //! exist and recording it for traces, and goes back to full speed when
 //! the last is gone.
+//!
+//! IOP breakpoints and watches go to the system's checked IOP loop
+//! ([`ps2_system::iop_debug`]); after each EE instruction the debugger
+//! looks whether the IOP stopped there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ps2_ee::EeError;
-use ps2_system::System;
+use ps2_system::{
+    System,
+    iop_access::{IopAccessLog, IopAccessRange},
+    iop_debug::{IopStop, IopWatch, iop_physical},
+};
 
 use crate::{
-    Breakpoint, BreakpointSpec, ClientId, Event, EventQueue, PointId, StopReason, WatchHit,
-    WatchSpec, Watchpoint,
+    AccessKind, AddressSpace, Breakpoint, BreakpointSpec, ClientId, Event, EventQueue, PointId,
+    Processor, StopReason, WatchHit, WatchSpec, Watchpoint,
     breakpoint::{Action, is_call},
+    iop_owner::IopOwners,
     space,
     trace::{Trace, TraceId, TraceObserver, TraceSpec},
     watch::WatchObserver,
@@ -55,6 +64,10 @@ pub struct Debugger {
     breakpoints: BTreeMap<PointId, Breakpoint>,
     /// Breakpoints by the physical address of their instruction.
     by_address: BTreeMap<u32, Vec<PointId>>,
+    /// IOP breakpoints by the physical address of their instruction.
+    iop_by_address: BTreeMap<u32, Vec<PointId>>,
+    /// IOP watchpoints.
+    iop_watches: Vec<Watchpoint>,
     /// One-shot stops (step over/out, run to), by physical address.
     run_to: BTreeSet<u32>,
     watches: Vec<Watchpoint>,
@@ -67,8 +80,16 @@ pub struct Debugger {
     events: EventQueue,
     /// Reused buffer for one instruction's watch hits.
     hits: Vec<WatchHit>,
+    /// The IOP's breakpoints or watches changed since they were last given
+    /// to the system.
+    iop_dirty: bool,
+    /// The IOP stopped at a breakpoint or watch this pause reported: any
+    /// resume lets it go on.
+    iop_stopped: bool,
     /// Armed traces and the clients that own them.
     traces: BTreeMap<TraceId, (ClientId, Trace)>,
+    /// Which module IOP trace records ran in, while IOP accesses are traced.
+    iop_owners: IopOwners,
 }
 
 impl Default for Debugger {
@@ -91,6 +112,10 @@ impl Debugger {
             paused: false,
             breakpoints: BTreeMap::new(),
             by_address: BTreeMap::new(),
+            iop_by_address: BTreeMap::new(),
+            iop_watches: Vec::new(),
+            iop_dirty: false,
+            iop_stopped: false,
             run_to: BTreeSet::new(),
             watches: Vec::new(),
             skip: None,
@@ -99,6 +124,7 @@ impl Debugger {
             events: EventQueue::default(),
             hits: Vec::new(),
             traces: BTreeMap::new(),
+            iop_owners: IopOwners::default(),
         }
     }
 
@@ -110,9 +136,11 @@ impl Debugger {
     /// Whether anything forces instruction-at-a-time execution.
     pub fn armed(&self) -> bool {
         !self.by_address.is_empty()
+            || !self.iop_by_address.is_empty()
+            || !self.iop_watches.is_empty()
             || !self.run_to.is_empty()
             || !self.watches.is_empty()
-            || !self.traces.is_empty()
+            || self.traces.values().any(|(_, t)| t.needs_ee_steps())
     }
 
     /// Arms a trace owned by `owner`.
@@ -128,9 +156,14 @@ impl Debugger {
         self.traces.get(&id).map(|(_, t)| t)
     }
 
-    /// Disarms a trace and hands over what it recorded.
-    pub fn stop_trace(&mut self, id: TraceId) -> Option<Trace> {
-        self.traces.remove(&id).map(|(_, t)| t)
+    /// Disarms a trace and hands over what it recorded, with the IOP
+    /// accesses the bus logged since the last run.
+    pub fn stop_trace(&mut self, system: &mut System, id: TraceId) -> Option<Trace> {
+        self.take_iop_log(system);
+        let (_, mut trace) = self.traces.remove(&id)?;
+        let owners = &self.iop_owners;
+        trace.confirm_modules(|m, pc, code| owners.confirms(&m.name, m.text, pc, code));
+        Some(trace)
     }
 
     /// Armed traces' ids.
@@ -163,12 +196,163 @@ impl Debugger {
     fn stop(&mut self, system: &System, reason: StopReason) {
         self.paused = true;
         self.advance = None;
-        self.events.push(Event::Paused { reason, pc: system.ee.pc() });
+        self.events.push(Event::Paused { reason, pc: system.ee.pc(), cpu: Processor::Ee });
+    }
+
+    /// Pauses for the IOP, stopped at `pc`.
+    fn stop_iop(&mut self, reason: StopReason, pc: u32) {
+        self.iop_stopped = true;
+        self.paused = true;
+        self.advance = None;
+        self.events.push(Event::Paused { reason, pc, cpu: Processor::Iop });
+    }
+
+    /// Hands the IOP's breakpoints and watches to the system.
+    fn sync_iop(&self, system: &mut System) {
+        let breakpoints = self
+            .iop_by_address
+            .iter()
+            .filter(|(_, ids)| {
+                ids.iter().any(|id| self.breakpoints.get(id).is_some_and(|b| b.enabled))
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        let watches = self
+            .iop_watches
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| IopWatch {
+                range: w.bus_range.clone(),
+                reads: w.spec.kind != AccessKind::Write,
+                writes: w.spec.kind != AccessKind::Read,
+            })
+            .collect();
+        system.set_iop_debug(breakpoints, watches);
+    }
+
+    /// Whether the IOP stopped at one of its breakpoints or watches, as a
+    /// reason to pause (log actions are recorded and the IOP let go).
+    fn check_iop(&mut self, system: &mut System) -> Option<(StopReason, u32)> {
+        let stop = system.iop_stop()?;
+        let reason = match stop {
+            IopStop::Breakpoint { pc } => {
+                let mut reason = None;
+                for id in self.iop_by_address.get(&iop_physical(pc)).cloned().unwrap_or_default() {
+                    let Some(breakpoint) = self.breakpoints.get_mut(&id) else { continue };
+                    if !breakpoint.enabled {
+                        continue;
+                    }
+                    breakpoint.hits = breakpoint.hits.saturating_add(1);
+                    if breakpoint.hits < breakpoint.spec.hit_count {
+                        continue;
+                    }
+                    match breakpoint.spec.action {
+                        Action::Break => reason = reason.or(Some(StopReason::Breakpoint(id))),
+                        Action::Log => self.events.push(Event::BreakpointLogged {
+                            id,
+                            pc,
+                            cpu: Processor::Iop,
+                        }),
+                    }
+                }
+                reason.map(|r| (r, pc))
+            }
+            IopStop::Watch { pc, address, size, write, value } => {
+                let mut reason = None;
+                let end = address.saturating_add(u32::from(size));
+                for watch in self.iop_watches.iter_mut().filter(|w| w.enabled) {
+                    let overlaps = address < watch.bus_range.end && watch.bus_range.start < end;
+                    let covers = match watch.spec.kind {
+                        AccessKind::Read => !write,
+                        AccessKind::Write => write,
+                        AccessKind::ReadWrite => true,
+                    };
+                    if !overlaps
+                        || !covers
+                        || watch.spec.value.is_some_and(|v| v != u128::from(value))
+                    {
+                        continue;
+                    }
+                    watch.hits = watch.hits.saturating_add(1);
+                    let hit = WatchHit {
+                        id: watch.id,
+                        pc,
+                        address,
+                        cpu: Processor::Iop,
+                        size,
+                        write,
+                        value: u128::from(value),
+                        action: watch.spec.action,
+                    };
+                    match watch.spec.action {
+                        Action::Break => reason = reason.or(Some(StopReason::Watchpoint(hit))),
+                        Action::Log => self.events.push(Event::WatchLogged(hit)),
+                    }
+                }
+                reason.map(|r| (r, pc))
+            }
+        };
+        if reason.is_none() {
+            // Only logs (or a hit count not reached): the IOP goes on.
+            system.resume_iop();
+        }
+        reason
     }
 
     /// Runs up to `cycles` EE cycles unless paused, stopping (and pausing)
     /// where clients asked. An emulation error pauses too, and is returned.
     pub fn run(&mut self, system: &mut System, cycles: u64) -> Result<(), EeError> {
+        if std::mem::take(&mut self.iop_dirty) {
+            self.sync_iop(system);
+        }
+        if !self.paused && std::mem::take(&mut self.iop_stopped) {
+            system.resume_iop();
+        }
+        self.arm_iop_log(system);
+        let result = self.run_armed(system, cycles);
+        self.take_iop_log(system);
+        result
+    }
+
+    /// Has the bus log the IOP accesses the traces ask for (and nothing
+    /// when none do).
+    fn arm_iop_log(&mut self, system: &mut System) {
+        let ranges: Vec<IopAccessRange> = self
+            .traces
+            .values()
+            .flat_map(|(_, t)| &t.spec().iop_accesses)
+            .map(|a| IopAccessRange { range: a.range.clone(), reads: a.reads, writes: a.writes })
+            .collect();
+        let current = system.bus.iop_access_log.as_deref().map(IopAccessLog::ranges);
+        if current.unwrap_or_default() == ranges.as_slice() {
+            return;
+        }
+        // Ranges changed: what the old log holds goes to the traces first.
+        self.take_iop_log(system);
+        if ranges.is_empty() {
+            self.iop_owners = IopOwners::default();
+        }
+        system.bus.iop_access_log =
+            (!ranges.is_empty()).then(|| Box::new(IopAccessLog::new(ranges)));
+    }
+
+    /// Gives the traces what the bus logged since last time.
+    fn take_iop_log(&mut self, system: &mut System) {
+        let Some(log) = system.bus.iop_access_log.as_deref_mut() else { return };
+        let (accesses, lost) = log.take();
+        self.iop_owners.tick(system);
+        if accesses.is_empty() && lost == 0 {
+            return;
+        }
+        let owners = self.iop_owners.owners(system, accesses.iter().map(|a| a.pc));
+        let list = self.iop_owners.list();
+        let owners: Vec<_> = owners.iter().map(|o| o.map(|i| &list[i])).collect();
+        for (_, trace) in self.traces.values_mut() {
+            trace.iop_accesses(&accesses, lost, &owners);
+        }
+    }
+
+    fn run_armed(&mut self, system: &mut System, cycles: u64) -> Result<(), EeError> {
         if self.paused {
             return Ok(());
         }
@@ -188,7 +372,12 @@ impl Debugger {
                 return Ok(());
             }
             match self.step_one(system) {
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some((reason, pc)) = self.check_iop(system) {
+                        self.stop_iop(reason, pc);
+                        return Ok(());
+                    }
+                }
                 Ok(Some(reason)) => {
                     self.stop(system, reason);
                     return Ok(());
@@ -219,7 +408,11 @@ impl Debugger {
             match breakpoint.spec.action {
                 Action::Break => stop = stop.or(Some(StopReason::Breakpoint(*id))),
                 Action::Log => {
-                    self.events.push(Event::BreakpointLogged { id: *id, pc: system.ee.pc() });
+                    self.events.push(Event::BreakpointLogged {
+                        id: *id,
+                        pc: system.ee.pc(),
+                        cpu: Processor::Ee,
+                    });
                 }
             }
         }
@@ -230,7 +423,7 @@ impl Debugger {
     /// exist. Logged hits become events; the first breaking hit is
     /// returned.
     fn step_one(&mut self, system: &mut System) -> Result<Option<StopReason>, EeError> {
-        if !self.traces.is_empty() {
+        if self.traces.values().any(|(_, t)| t.needs_ee_steps()) {
             return self.step_traced(system);
         }
         if self.watches.is_empty() {
@@ -378,8 +571,16 @@ impl Debugger {
         spec: BreakpointSpec,
     ) -> PointId {
         let id = self.next_id();
-        self.by_address.entry(code_key(system, spec.address)).or_default().push(id);
+        match spec.cpu {
+            Processor::Ee => {
+                self.by_address.entry(code_key(system, spec.address)).or_default().push(id);
+            }
+            Processor::Iop => {
+                self.iop_by_address.entry(iop_physical(spec.address)).or_default().push(id);
+            }
+        }
         self.breakpoints.insert(id, Breakpoint { id, owner, spec, hits: 0, enabled: true });
+        self.iop_dirty |= spec.cpu == Processor::Iop;
         id
     }
 
@@ -390,30 +591,62 @@ impl Debugger {
         owner: ClientId,
         spec: WatchSpec,
     ) -> Result<PointId, DebugError> {
+        if matches!(spec.space, AddressSpace::IopRam | AddressSpace::IopBus) {
+            let range =
+                iop_range(spec.space, spec.offset, spec.len).ok_or(DebugError::NotWatchable)?;
+            let id = self.next_id();
+            self.iop_watches.push(Watchpoint {
+                id,
+                owner,
+                spec,
+                bus_range: range,
+                cpu: Processor::Iop,
+                hits: 0,
+                enabled: true,
+            });
+            self.iop_dirty = true;
+            return Ok(id);
+        }
         let bus_range = space::bus_range(system, spec.space, spec.offset, spec.len)
             .ok_or(DebugError::NotWatchable)?;
         let id = self.next_id();
-        self.watches.push(Watchpoint { id, owner, spec, bus_range, hits: 0, enabled: true });
+        self.watches.push(Watchpoint {
+            id,
+            owner,
+            spec,
+            bus_range,
+            cpu: Processor::Ee,
+            hits: 0,
+            enabled: true,
+        });
         Ok(id)
     }
 
     /// Removes a breakpoint or watchpoint.
     pub fn remove(&mut self, system: &System, id: PointId) -> Result<(), DebugError> {
         if let Some(breakpoint) = self.breakpoints.remove(&id) {
-            let key = code_key(system, breakpoint.spec.address);
-            if let Some(ids) = self.by_address.get_mut(&key) {
+            let (index, key) = match breakpoint.spec.cpu {
+                Processor::Ee => (&mut self.by_address, code_key(system, breakpoint.spec.address)),
+                Processor::Iop => {
+                    self.iop_dirty = true;
+                    (&mut self.iop_by_address, iop_physical(breakpoint.spec.address))
+                }
+            };
+            if let Some(ids) = index.get_mut(&key) {
                 ids.retain(|&other| other != id);
                 if ids.is_empty() {
-                    self.by_address.remove(&key);
+                    index.remove(&key);
                 }
             }
             return Ok(());
         }
-        let before = self.watches.len();
+        let before = self.watches.len() + self.iop_watches.len();
         self.watches.retain(|w| w.id != id);
-        if self.watches.len() == before {
+        self.iop_watches.retain(|w| w.id != id);
+        if self.watches.len() + self.iop_watches.len() == before {
             return Err(DebugError::NoSuchPoint(id));
         }
+        self.iop_dirty = true;
         Ok(())
     }
 
@@ -422,6 +655,10 @@ impl Debugger {
     pub fn set_enabled(&mut self, id: PointId, enabled: bool) -> Result<(), DebugError> {
         if let Some(breakpoint) = self.breakpoints.get_mut(&id) {
             breakpoint.enabled = enabled;
+            self.iop_dirty |= breakpoint.spec.cpu == Processor::Iop;
+        } else if let Some(watch) = self.iop_watches.iter_mut().find(|w| w.id == id) {
+            watch.enabled = enabled;
+            self.iop_dirty = true;
         } else if let Some(watch) = self.watches.iter_mut().find(|w| w.id == id) {
             watch.enabled = enabled;
         } else {
@@ -437,7 +674,7 @@ impl Debugger {
             .breakpoints
             .values()
             .map(|b| (b.id, b.owner))
-            .chain(self.watches.iter().map(|w| (w.id, w.owner)))
+            .chain(self.watches.iter().chain(&self.iop_watches).map(|w| (w.id, w.owner)))
             .filter(|&(_, o)| o == owner)
             .map(|(id, _)| id)
             .collect();
@@ -452,8 +689,24 @@ impl Debugger {
         self.breakpoints.values()
     }
 
-    /// Every watchpoint, in the order they were set.
+    /// Every watchpoint: the EE's, then the IOP's, each in the order they
+    /// were set.
     pub fn watchpoints(&self) -> impl Iterator<Item = &Watchpoint> {
-        self.watches.iter()
+        self.watches.iter().chain(&self.iop_watches)
+    }
+}
+
+/// An IOP range of `space` as IOP physical addresses.
+fn iop_range(space: AddressSpace, offset: u64, len: u64) -> Option<std::ops::Range<u32>> {
+    const IOP_RAM: u64 = 2 << 20;
+    let end = offset.checked_add(len)?;
+    match space {
+        AddressSpace::IopRam if len > 0 && end <= IOP_RAM => Some(offset as u32..end as u32),
+        AddressSpace::IopBus if len > 0 && end <= 1 << 32 => {
+            let start = iop_physical(offset as u32);
+            let last = iop_physical((end - 1) as u32);
+            (u64::from(last) + 1 - u64::from(start) == len).then_some(start..last + 1)
+        }
+        _ => None,
     }
 }

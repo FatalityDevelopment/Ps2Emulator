@@ -100,7 +100,11 @@ fn identifies_as_an_expansion_bay_network_adapter() {
     let (mut dev9, _) = dev9();
     assert_eq!(dev9.read(DEV9_R_REV, 2), 0x32);
     assert_eq!(dev9.read(DEV9_BASE + 0x02, 2), 0x11);
-    assert_eq!(dev9.read(DEV9_BASE + 0x04, 2), 1, "SMAP, no hard disk");
+    assert_eq!(
+        dev9.read(DEV9_BASE + 0x04, 2),
+        0b11,
+        "SMAP, and the ATA interface the bay always has"
+    );
     assert_eq!(dev9.api(), 4);
 }
 

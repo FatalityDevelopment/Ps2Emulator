@@ -33,6 +33,10 @@ enum AddressSpace {
   VU1_CODE = 8;
   VU1_DATA = 9;
   GS_LOCAL = 10;   // GS local memory (4 MiB), read-only
+  // The IOP's physical addresses: IOP RAM (mirrored over 8 MiB), the boot
+  // ROM and the IOP scratchpad. Device registers read as they are, without
+  // side effects, through Memory reads; only RAM can be written.
+  IOP_BUS = 11;
 }
 
 // --------------------------------------------------------------- session
@@ -101,6 +105,8 @@ message WatchHit {
   bool write = 5;
   U128 value = 6;
   Action action = 7;
+  // The IOP made the access: `pc` is the IOP's, `address` IOP physical.
+  bool iop = 8;
 }
 
 message Paused {
@@ -124,11 +130,15 @@ message Paused {
   WatchHit watch = 5;
   // ERROR: what went wrong.
   string error = 6;
+  // The IOP stopped (its breakpoint or watch): `pc` is the IOP's.
+  bool iop = 7;
 }
 
 message BreakpointLogged {
   uint32 id = 1;
   uint32 pc = 2;
+  // An IOP breakpoint: `pc` is the IOP's.
+  bool iop = 3;
 }
 
 message Event {
@@ -1087,6 +1097,10 @@ message StartTraceRequest {
   uint32 limit = 7;
   // Stop by itself after this many fields (0: when asked).
   uint32 fields = 8;
+  // The IOP's loads and stores to device registers to log (IOP addresses,
+  // any KSEG alias; RAM, the boot ROM and the scratchpad are never logged).
+  // Unlike the rest, these do not slow the EE down.
+  repeated AccessFilter iop_accesses = 9;
 }
 
 message TraceRef {
@@ -1140,6 +1154,14 @@ message AccessRecord {
   uint32 size = 3;
   bool write = 4;
   U128 value = 5;
+  // Made by the IOP (an `iop_accesses` record): `pc` and `address` are IOP
+  // addresses.
+  bool iop = 6;
+  // IOP records: the module whose code `pc` was in when it ran (it may have
+  // been unloaded since), and `pc`'s offset into its text. Empty outside
+  // every module.
+  string module = 7;
+  uint32 module_offset = 8;
 }
 
 message TraceRecord {
@@ -1501,4 +1523,68 @@ message InjectRequest {
 message InjectReply {
   // False when the adapter is absent or its queue is full.
   bool accepted = 1;
+}
+
+// The private online servers (DNS, DNAS, patch, MUIS, MAS, MLS, NAT, DME)
+// the emulator runs with --online. Code Designer Studio shows their log as
+// the "PS2 Online" output channel and their state on its status screen.
+service Online {
+  // The servers' state; running is false without --online.
+  rpc Status(Empty) returns (OnlineStatus);
+  // The servers' log: with backlog, the lines kept so far, then each new
+  // line as it is written.
+  rpc Log(OnlineLogRequest) returns (stream OnlineLogLine);
+}
+
+message OnlineServer {
+  // DNS, DNAS, Patch, MUIS, MAS, MLS, NAT, DME.
+  string name = 1;
+  string description = 2;
+  // TCP or UDP.
+  string protocol = 3;
+  // The port consoles use (inside the emulator, the gateway's port).
+  uint32 port = 4;
+  // online, starting, disabled, external or failed.
+  string state = 5;
+  // Why it failed, or where DNAS goes instead.
+  string detail = 6;
+  // Where it listens (host address:port), once it does.
+  string address = 7;
+  uint32 connections = 8;
+  uint64 total_connections = 9;
+  uint64 requests = 10;
+  uint64 errors = 11;
+  uint64 bytes_in = 12;
+  uint64 bytes_out = 13;
+  // The last time a client did something, ms since the Unix epoch (0: never).
+  uint64 last_activity_ms = 14;
+}
+
+message OnlineActivity {
+  uint32 accounts = 1;
+  uint32 players_online = 2;
+  uint32 games = 3;
+  uint32 players_in_games = 4;
+  uint32 dnas_logins = 5;
+}
+
+message OnlineStatus {
+  bool running = 1;
+  // The address consoles are told to use.
+  string server_ip = 2;
+  repeated OnlineServer servers = 3;
+  OnlineActivity activity = 4;
+}
+
+message OnlineLogRequest {
+  // Start with the lines kept so far.
+  bool backlog = 1;
+}
+
+message OnlineLogLine {
+  uint64 time_ms = 1;
+  // debug, info, warning or error.
+  string level = 2;
+  string server = 3;
+  string text = 4;
 }

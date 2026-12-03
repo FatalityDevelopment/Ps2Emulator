@@ -56,7 +56,8 @@ const MAX_LINES: u32 = 512;
 /// How long tools that run the emulator wait for it to stop by default.
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Tools left out with `readonly`.
-const WRITE_TOOLS: [&str; 6] = [
+const WRITE_TOOLS: [&str; 7] = [
+    "ps2_cds_apply",
     "ps2_write_memory",
     "ps2_set_register",
     "ps2_set_patch",
@@ -152,6 +153,7 @@ macro_rules! tri {
     };
 }
 
+mod cds;
 mod devices;
 mod media;
 mod search;
@@ -190,7 +192,8 @@ impl Ps2Tools {
             + Self::search_router()
             + Self::trace_router()
             + Self::devices_router()
-            + Self::media_router();
+            + Self::media_router()
+            + Self::cds_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);

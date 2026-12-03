@@ -78,6 +78,11 @@ const ACROSS_JUMP: u32 = GP | 1;
 /// off (`ERL`), bootstrap vectors.
 const STATUS: u32 = (1 << 28) | (1 << 29) | (1 << 30) | (1 << 22) | (1 << 2);
 
+/// The name of EE kernel syscall `number` (0 to 127), as PCSX2 names it.
+pub fn syscall_name(number: u32) -> Option<&'static str> {
+    names::syscall(number)
+}
+
 /// Hints for `rows` (address, instruction word; consecutive rows 4 bytes
 /// apart run as a sequence, delay slots included), one per row, empty
 /// where there is nothing to say.

@@ -15,7 +15,7 @@
 use crate::{
     System,
     dmac::Ring,
-    ee_dma::{chcr, ee_write, is_chain},
+    ee_dma::{chain_ends_after_block, chcr, ee_write, is_chain},
     mfifo::ChainState,
 };
 
@@ -47,9 +47,10 @@ impl System {
             // while the MFIFO is enabled (PCSX2's `dmaVIF1` sets `done`):
             // SOCOM II sends VIF1 packets this way between MFIFO frames.
             // With no count the MFIFO drain starts from the ring's tags.
-            let last_block = !is_chain(&channel) && (ring.is_none() || channel.qwc > 0);
+            let plain = !is_chain(&channel) && (ring.is_none() || channel.qwc > 0);
+            let last_block = plain || chain_ends_after_block(&channel);
             self.bus.vif_dma[unit] = ChainState::start(last_block, start);
-            self.bus.vif_dma[unit].plain = last_block;
+            self.bus.vif_dma[unit].plain = plain;
         }
         if self.bus.vif_dma[unit].plain {
             ring = None;

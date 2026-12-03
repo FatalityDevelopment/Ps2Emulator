@@ -1,17 +1,24 @@
-//! Traces: what the EE does while it runs, recorded inside the run loop.
+//! Traces: what the EE does while it runs, recorded inside the run loop,
+//! and the IOP's device register accesses.
 //!
 //! A [`Trace`] keeps, as asked: which instructions ran (coverage), calls
 //! with their arguments, returns, taken branches and jumps, every
-//! instruction, and loads and stores to chosen ranges ("who writes this").
-//! Records are bounded; coverage is not (a bit per RAM word). While a
-//! trace is armed the debugger runs the interpreter one instruction at a
-//! time, as it does for breakpoints, so traces cost nothing otherwise.
+//! instruction, loads and stores to chosen ranges ("who writes this"), and
+//! the IOP's loads and stores to device registers in chosen ranges ("every
+//! instruction touching the CDVD S-command registers"). Records are
+//! bounded; coverage is not (a bit per RAM word). While a trace records
+//! anything of the EE's the debugger runs the interpreter one instruction
+//! at a time, as it does for breakpoints, so traces cost nothing otherwise;
+//! IOP accesses are recorded by the bus at full speed (see
+//! [`ps2_system::iop_access`]).
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use ps2_analysis::usage::{Flow, usage};
-use ps2_system::{AccessObserver, bus::RAM_SIZE};
+use ps2_system::{AccessObserver, bus::RAM_SIZE, iop_access::IopAccess};
+
+use crate::os::Module;
 
 /// Identifies a trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,6 +28,19 @@ pub struct TraceId(pub u32);
 pub const DEFAULT_RECORDS: usize = 1 << 16;
 /// Records a trace keeps at most.
 pub const MAX_RECORDS: usize = 1 << 22;
+/// IOP RAM's 2 MiB: IOP code addresses are compared within it.
+const IOP_RAM_MASK: u32 = 0x001f_ffff;
+
+/// An IOP module a trace's records were made in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TracedModule {
+    /// Its name, as it registered.
+    pub name: String,
+    /// Where its code started, as the module list gives it.
+    pub text: u32,
+    /// Its code's size.
+    pub text_size: u32,
+}
 
 /// Loads or stores a trace logs: physical bus addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +66,9 @@ pub struct TraceSpec {
     pub instructions: bool,
     /// Loads and stores to these ranges.
     pub accesses: Vec<AccessRange>,
+    /// The IOP's loads and stores to device registers in these ranges (IOP
+    /// physical addresses).
+    pub iop_accesses: Vec<AccessRange>,
     /// Records to keep, at most (0: [`DEFAULT_RECORDS`]); later ones are
     /// counted, not kept.
     pub limit: usize,
@@ -87,6 +110,24 @@ pub enum Record {
     Instruction {
         /// Its address.
         pc: u32,
+    },
+    /// A load or store by the IOP to a device register.
+    IopAccess {
+        /// The IOP instruction that made it.
+        pc: u32,
+        /// IOP physical address.
+        address: u32,
+        /// Bytes.
+        size: u8,
+        /// A store.
+        write: bool,
+        /// What was read or written.
+        value: u32,
+        /// The instruction at `pc` when it ran.
+        code: u32,
+        /// The module whose code it was, an index into [`Trace::modules`]:
+        /// `None` outside every module, and where that is not certain.
+        module: Option<u16>,
     },
     /// A load or store.
     Access {
@@ -187,6 +228,8 @@ enum Kind {
 pub struct Trace {
     spec: TraceSpec,
     records: Vec<Record>,
+    /// The IOP modules records were made in, each once.
+    modules: Vec<TracedModule>,
     /// Records past the limit, not kept.
     dropped: u64,
     coverage: Coverage,
@@ -204,6 +247,7 @@ impl Trace {
         Self {
             spec,
             records: Vec::new(),
+            modules: Vec::new(),
             dropped: 0,
             coverage: Coverage::default(),
             instructions: 0,
@@ -219,6 +263,20 @@ impl Trace {
     /// What it recorded, in order.
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    /// The IOP modules [`Record::IopAccess`] records name: the code that was
+    /// loaded when they ran, which may since have been unloaded.
+    pub fn modules(&self) -> &[TracedModule] {
+        &self.modules
+    }
+
+    /// The module an IOP access record ran in, and its `pc`'s offset into
+    /// the module's text.
+    pub fn module_of(&self, record: &Record) -> Option<(&TracedModule, u32)> {
+        let Record::IopAccess { pc, module: Some(i), .. } = *record else { return None };
+        let m = self.modules.get(usize::from(i))?;
+        Some((m, (pc & IOP_RAM_MASK).wrapping_sub(m.text & IOP_RAM_MASK)))
     }
 
     /// Records past the limit.
@@ -239,6 +297,82 @@ impl Trace {
     /// Whether it needs to see bus accesses.
     pub(crate) fn watches_accesses(&self) -> bool {
         !self.spec.accesses.is_empty()
+    }
+
+    /// Whether it records anything of the EE's, which needs the EE run an
+    /// instruction at a time.
+    pub(crate) fn needs_ee_steps(&self) -> bool {
+        let s = &self.spec;
+        s.coverage || s.calls || s.branches || s.instructions || !s.accesses.is_empty()
+    }
+
+    /// IOP accesses the bus logged (for every trace's ranges), and how many
+    /// it could not keep: this trace keeps those in its own ranges.
+    /// Takes the accesses the IOP bus logged that are in this trace's
+    /// ranges. `owners` holds, for each access, the module the kernel's list
+    /// placed its instruction in (to be confirmed by
+    /// [`Trace::confirm_modules`]).
+    pub(crate) fn iop_accesses(
+        &mut self,
+        accesses: &[IopAccess],
+        lost: u64,
+        owners: &[Option<&Module>],
+    ) {
+        if self.spec.iop_accesses.is_empty() {
+            return;
+        }
+        self.dropped += lost;
+        for (k, a) in accesses.iter().enumerate() {
+            let end = a.address.saturating_add(u32::from(a.size));
+            let wanted = self.spec.iop_accesses.iter().any(|r| {
+                a.address < r.range.end
+                    && r.range.start < end
+                    && if a.write { r.writes } else { r.reads }
+            });
+            if wanted {
+                let module = owners.get(k).copied().flatten().and_then(|m| self.module_index(m));
+                self.push(Record::IopAccess {
+                    pc: a.pc,
+                    address: a.address,
+                    size: a.size,
+                    write: a.write,
+                    value: a.value,
+                    code: a.code,
+                    module,
+                });
+            }
+        }
+    }
+
+    /// Keeps each IOP record's module only where `confirms(module, pc,
+    /// code)` says the instruction was that module's.
+    pub(crate) fn confirm_modules(&mut self, confirms: impl Fn(&TracedModule, u32, u32) -> bool) {
+        for record in &mut self.records {
+            if let Record::IopAccess { pc, code, module: module @ Some(_), .. } = record {
+                let m = module.and_then(|i| self.modules.get(usize::from(i)));
+                if !m.is_some_and(|m| confirms(m, *pc, *code)) {
+                    *module = None;
+                }
+            }
+        }
+    }
+
+    /// A module's index in [`Trace::modules`], added the first time.
+    fn module_index(&mut self, m: &Module) -> Option<u16> {
+        let known = self.modules.iter().position(|t| t.text == m.text && t.name == m.name);
+        let index = match known {
+            Some(i) => i,
+            None if self.modules.len() < usize::from(u16::MAX) => {
+                self.modules.push(TracedModule {
+                    name: m.name.clone(),
+                    text: m.text,
+                    text_size: m.text_size,
+                });
+                self.modules.len() - 1
+            }
+            None => return None,
+        };
+        u16::try_from(index).ok()
     }
 
     fn push(&mut self, record: Record) {
@@ -356,6 +490,68 @@ impl<O: AccessObserver> AccessObserver for TraceObserver<'_, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iop_records_keep_the_module_they_ran_in() {
+        let module = |name: &str, text: u32| Module {
+            name: name.into(),
+            version: 0x101,
+            entry: text,
+            gp: 0,
+            text,
+            text_size: 0x1000,
+            data_size: 0,
+            bss_size: 0,
+        };
+        let access = |pc: u32| IopAccess {
+            pc,
+            address: 0x1f40_2016,
+            size: 1,
+            write: true,
+            value: 1,
+            code: pc,
+        };
+        let mut trace = Trace::new(TraceSpec {
+            iop_accesses: vec![AccessRange {
+                range: 0x1f40_2000..0x1f40_2040,
+                reads: true,
+                writes: true,
+            }],
+            ..TraceSpec::default()
+        });
+        // Before the IOP reboots: cdvdman at 0x20000, and code outside it.
+        let boot = module("cdvdman", 0x2_0000);
+        trace.iop_accesses(&[access(0x8002_0010), access(0x9_0000)], 0, &[Some(&boot), None]);
+        // After: another module at the same address, and cdvdman elsewhere.
+        let (fsv, man) = (module("cdvdfsv", 0x2_0000), module("cdvdman", 0x3_0000));
+        trace.iop_accesses(
+            &[access(0x2_0020), access(0x3_0040), access(0x2_0030)],
+            0,
+            &[Some(&fsv), Some(&man), Some(&fsv)],
+        );
+
+        let named: Vec<_> = trace
+            .records()
+            .iter()
+            .map(|r| trace.module_of(r).map(|(m, offset)| (m.name.as_str(), m.text, offset)))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                Some(("cdvdman", 0x2_0000, 0x10)),
+                None,
+                Some(("cdvdfsv", 0x2_0000, 0x20)),
+                Some(("cdvdman", 0x3_0000, 0x40)),
+                Some(("cdvdfsv", 0x2_0000, 0x30)),
+            ]
+        );
+        assert_eq!(trace.modules().len(), 3, "each module once");
+
+        // When it stops: cdvdfsv's code at 0x20030 was not what ran there.
+        trace.confirm_modules(|m, pc, code| !(m.name == "cdvdfsv" && code == pc && pc == 0x2_0030));
+        let kept: Vec<_> = trace.records().iter().map(|r| trace.module_of(r).is_some()).collect();
+        assert_eq!(kept, [true, false, true, true, false]);
+    }
 
     #[test]
     fn coverage_merges_runs_and_diffs() {

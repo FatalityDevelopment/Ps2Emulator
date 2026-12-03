@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
 use std::time::Duration;
 
-use ps2_analysis::{address, stack};
+use ps2_analysis::{Cpu, address, stack};
 use ps2_debug::{
     AccessRange, AddressSpace, ClientId, Record, Trace, TraceId, TraceSpec,
     os::{self, ThreadStatus},
     space,
 };
+use ps2_system::System;
 use tonic::{Request, Response, Status};
 
 use crate::{
+    analysis::Built,
     host::Shared,
     proto::{self, Empty, os_server::Os, trace_server::Trace as TraceService},
     service::Service,
@@ -41,6 +43,13 @@ pub(crate) struct TraceState {
     kept: Mutex<BTreeMap<u32, Kept>>,
 }
 
+impl TraceState {
+    /// Notes a trace armed in the debugger in field `field`.
+    pub(crate) fn started(&self, id: u32, field: u64) {
+        lock(&self.running).insert(id, field);
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -64,7 +73,7 @@ fn info(
     }
 }
 
-fn kept(shared: &Shared, id: u32) -> Result<Arc<Trace>, Status> {
+pub(crate) fn kept(shared: &Shared, id: u32) -> Result<Arc<Trace>, Status> {
     let kept = lock(&shared.traces.kept);
     match kept.get(&id) {
         Some(k) => Ok(Arc::clone(&k.trace)),
@@ -75,7 +84,7 @@ fn kept(shared: &Shared, id: u32) -> Result<Arc<Trace>, Status> {
     }
 }
 
-fn record_to_wire(record: &Record) -> proto::TraceRecord {
+fn record_to_wire(trace: &Trace, record: &Record) -> proto::TraceRecord {
     use proto::trace_record::Kind;
     let kind = match *record {
         Record::Call { from, to, sp, args, indirect } => {
@@ -92,14 +101,32 @@ fn record_to_wire(record: &Record) -> proto::TraceRecord {
             size: u32::from(size),
             write,
             value: Some(proto::U128 { lo: value as u64, hi: (value >> 64) as u64 }),
+            iop: false,
+            module: String::new(),
+            module_offset: 0,
         }),
+        Record::IopAccess { pc, address, size, write, value, .. } => {
+            let (module, module_offset) = trace
+                .module_of(record)
+                .map_or((String::new(), 0), |(m, offset)| (m.name.clone(), offset));
+            Kind::Access(proto::AccessRecord {
+                pc,
+                address,
+                size: u32::from(size),
+                write,
+                value: Some(proto::U128 { lo: u64::from(value), hi: 0 }),
+                iop: true,
+                module,
+                module_offset,
+            })
+        }
     };
     proto::TraceRecord { kind: Some(kind) }
 }
 
 /// Stops a running trace and keeps it; its indirect calls and jumps go
 /// into the index's references.
-async fn stop(service: &Service, id: u32) -> Result<proto::TraceInfo, Status> {
+pub(crate) async fn stop(service: &Service, id: u32) -> Result<proto::TraceInfo, Status> {
     let Some(start_field) = lock(&service.shared.traces.running).get(&id).copied() else {
         let kept = lock(&service.shared.traces.kept);
         return match kept.get(&id) {
@@ -109,7 +136,7 @@ async fn stop(service: &Service, id: u32) -> Result<proto::TraceInfo, Status> {
     };
     let trace = service
         .host
-        .call(move |_, debugger| debugger.stop_trace(TraceId(id)))
+        .call(move |system, debugger| debugger.stop_trace(system, TraceId(id)))
         .await?
         .ok_or_else(|| Status::not_found(format!("trace {id} has gone (its client left)")))?;
     let end_field = service.shared.fields.load(Ordering::Relaxed).max(start_field + 1);
@@ -146,6 +173,17 @@ fn physical(
     })
 }
 
+/// `[address, address + length)` (IOP, any KSEG alias) as IOP physical
+/// addresses.
+pub(crate) fn iop_physical(filter: &proto::AccessFilter) -> AccessRange {
+    let start = filter.address & 0x1fff_ffff;
+    AccessRange {
+        range: start..start.saturating_add(filter.length.max(1)),
+        reads: filter.reads,
+        writes: filter.writes || !filter.reads,
+    }
+}
+
 #[tonic::async_trait]
 impl TraceService for Service {
     async fn start(&self, request: Request<proto::StartTraceRequest>) -> Reply<proto::TraceInfo> {
@@ -159,12 +197,14 @@ impl TraceService for Service {
                     .iter()
                     .map(|f| physical(system, f))
                     .collect::<Result<Vec<_>, _>>()?;
+                let iop_accesses = r.iop_accesses.iter().map(iop_physical).collect();
                 let spec = TraceSpec {
                     coverage: r.coverage,
                     calls: r.calls,
                     branches: r.branches,
                     instructions: r.instructions,
                     accesses,
+                    iop_accesses,
                     limit: r.limit as usize,
                 };
                 Ok::<_, Status>(debugger.start_trace(spec, ClientId(r.client)).0)
@@ -247,7 +287,7 @@ impl TraceService for Service {
             .iter()
             .skip(r.from as usize)
             .take(limit as usize)
-            .map(record_to_wire)
+            .map(|record| record_to_wire(&trace, record))
             .collect();
         Ok(Response::new(proto::TraceRecordsPage { records, total: trace.records().len() as u64 }))
     }
@@ -329,6 +369,44 @@ impl TraceService for Service {
     }
 }
 
+/// The calls a thread is in, innermost first: `thread` is an id from the
+/// CPU's thread list, or none for the CPU as it is now. Function starts
+/// come from the CPU's code index, when one is built.
+pub(crate) fn walk_stack(
+    system: &mut System,
+    cpu: Cpu,
+    thread: Option<u32>,
+    index: Option<&Built>,
+) -> Result<Vec<stack::Frame>, Status> {
+    let iop = cpu == Cpu::Iop;
+    let (pc, ra, sp, entry) = match thread {
+        None if iop => (system.iop.pc(), system.iop.gpr(31), system.iop.gpr(29), None),
+        None => (system.ee.pc(), system.ee.gpr(31) as u32, system.ee.gpr(29) as u32, None),
+        Some(id) => {
+            let threads = if iop { os::iop_threads(system) } else { os::ee_threads(system) };
+            let t = threads.iter().find(|t| t.id == id).ok_or_else(|| {
+                Status::not_found(format!("no {} thread {id}", if iop { "IOP" } else { "EE" }))
+            })?;
+            (t.pc, t.ra, t.sp, Some(t.entry))
+        }
+    };
+    // Function starts in the same segment as the address asked about.
+    let function_start = |a: u32| {
+        let at = address::normalize(a, iop);
+        let f = index?.index.function_at(at)?;
+        Some(a.wrapping_sub(at - f.start))
+    };
+    // IOP code addresses its 2 MiB of RAM through kseg0 and kseg1 too.
+    let (space, mask) =
+        if iop { (AddressSpace::IopRam, 0x001f_ffff) } else { (AddressSpace::EeVirtual, u32::MAX) };
+    let mut read = |a: u32| {
+        let mut word = [0; 4];
+        space::read(system, space, u64::from(a & mask), &mut word).ok()?;
+        Some(u32::from_le_bytes(word))
+    };
+    Ok(stack::walk(pc, ra, sp, entry, &function_start, &mut read))
+}
+
 fn state_to_wire(status: ThreadStatus) -> proto::ThreadState {
     match status {
         ThreadStatus::Running => proto::ThreadState::ThreadRunning,
@@ -399,33 +477,7 @@ impl Os for Service {
         let index = self.shared.analysis.ee_index();
         let frames = self
             .host
-            .call(move |system, _| {
-                let (pc, ra, sp, entry) = match thread {
-                    None => {
-                        (system.ee.pc(), system.ee.gpr(31) as u32, system.ee.gpr(29) as u32, None)
-                    }
-                    Some(id) => {
-                        let threads = os::ee_threads(system);
-                        let t = threads
-                            .iter()
-                            .find(|t| t.id == id)
-                            .ok_or_else(|| Status::not_found(format!("no EE thread {id}")))?;
-                        (t.pc, t.ra, t.sp, Some(t.entry))
-                    }
-                };
-                // Function starts in the same segment as the address asked about.
-                let function_start = |a: u32| {
-                    let at = address::normalize(a, false);
-                    let f = index.as_ref()?.index.function_at(at)?;
-                    Some(a.wrapping_sub(at - f.start))
-                };
-                let mut read = |a: u32| {
-                    let mut word = [0; 4];
-                    space::read(system, AddressSpace::EeVirtual, u64::from(a), &mut word).ok()?;
-                    Some(u32::from_le_bytes(word))
-                };
-                Ok::<_, Status>(stack::walk(pc, ra, sp, entry, &function_start, &mut read))
-            })
+            .call(move |system, _| walk_stack(system, Cpu::Ee, thread, index.as_deref()))
             .await??;
         let symbols = self.shared.analysis.symbols();
         let frames = frames

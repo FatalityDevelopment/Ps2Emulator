@@ -260,6 +260,11 @@ impl Cdvd {
         self.disc.as_ref()
     }
 
+    /// The disc in the drive, to read files from.
+    pub fn disc_mut(&mut self) -> Option<&mut Disc> {
+        self.disc.as_mut()
+    }
+
     /// Whether a read or TOC request is waiting for the DMA pump.
     #[inline]
     pub fn has_job(&self) -> bool {
@@ -339,11 +344,22 @@ impl Cdvd {
     }
 
     /// Reads register `offset`; `None` for registers that are not modelled.
+    /// Reading `ERROR` clears it and `SDATAOUT` pops a result byte.
     pub fn read(&mut self, offset: u8) -> Option<u8> {
+        match offset {
+            reg::ERROR => Some(std::mem::take(&mut self.error)),
+            reg::SDATAOUT => Some(self.pop_result()),
+            _ => self.peek(offset),
+        }
+    }
+
+    /// Register `offset` as a read returns it, without a read's side
+    /// effects.
+    pub fn peek(&self, offset: u8) -> Option<u8> {
         Some(match offset {
             reg::NCMD => self.ncmd,
             reg::NREADY => self.ready,
-            reg::ERROR => std::mem::take(&mut self.error),
+            reg::ERROR => self.error,
             reg::BREAK | reg::RSV => 0,
             reg::INTR_STAT => self.interrupt_status,
             reg::STATUS => self.status,
@@ -352,7 +368,7 @@ impl Cdvd {
             reg::SPEED => self.speed(),
             reg::SCMD => self.scmd,
             reg::SREADY => self.sready(),
-            reg::SDATAOUT => self.pop_result(),
+            reg::SDATAOUT => self.results.get(self.result_pos).copied().unwrap_or(0),
             reg::KEY_0..=0x24 => self.key[usize::from(offset - reg::KEY_0)],
             reg::KEY_5..=0x2c => self.key[usize::from(offset - reg::KEY_5) + 5],
             reg::KEY_10..=0x34 => self.key[usize::from(offset - reg::KEY_10) + 10],

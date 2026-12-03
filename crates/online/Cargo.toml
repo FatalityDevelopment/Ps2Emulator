@@ -1,0 +1,22 @@
+[package]
+name = "ps2-online"
+description = "Private online servers for PS2 games: DNS, DNAS, patch HTTP and the Medius servers (MUIS, MAS, MLS, NAT, DME)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ps2-net = { path = "../net" }
+des = "0.9"
+getrandom = "0.4"
+md-5 = "0.11"
+num-bigint = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true

@@ -183,3 +183,26 @@ fn multiply_and_divide_pipelines() {
     assert_eq!(gpr(&ee, A2 as usize) as i64, -24);
     assert_eq!((ee.lo() >> 64) as i64, -24, "LO1");
 }
+
+#[test]
+fn a_trapped_syscall_stops_before_running_and_others_still_trap_to_the_kernel() {
+    const SYSCALL: u32 = 0x0000_000c;
+    // li v1, 7; syscall (ExecPS2) — stopped for the host.
+    let (mut ee, mut bus) = setup(&[addiu(3, 0, 7), SYSCALL]);
+    ee.trap_syscall(Some(7));
+    ee.step(&mut bus).unwrap();
+    let pc = ee.pc();
+    assert_eq!(ee.step(&mut bus), Err(EeError::SyscallTrap { pc, number: 7 }));
+    assert_eq!(ee.pc(), pc, "the syscall has not run");
+    assert_eq!(exc_code(&ee), 0, "no exception was taken");
+    // Cleared, the same syscall runs as usual.
+    ee.trap_syscall(None);
+    ee.step(&mut bus).unwrap();
+    assert_eq!((ee.pc(), exc_code(&ee)), (VECTOR_COMMON, 8));
+
+    // Another syscall number is not stopped.
+    let (mut ee, mut bus) = setup(&[addiu(3, 0, 0x4a), SYSCALL]);
+    ee.trap_syscall(Some(7));
+    ee.run(&mut bus, 2).unwrap();
+    assert_eq!(ee.pc(), VECTOR_COMMON);
+}

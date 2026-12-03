@@ -23,13 +23,20 @@ pub(crate) struct TraceStartArgs {
     pub(crate) branches: Option<bool>,
     /// Record every instruction's address (fills the record limit fast).
     pub(crate) instructions: Option<bool>,
-    /// Keep which instructions ran (default true).
+    /// Keep which instructions ran (default true, false when only IOP
+    /// ranges are given).
     pub(crate) coverage: Option<bool>,
     /// Log stores to these: `address` or `address:length` (EE, any alias;
     /// length default 4). "Who writes this".
     pub(crate) writes: Option<Vec<String>>,
     /// Log loads from these, the same way.
     pub(crate) reads: Option<Vec<String>>,
+    /// Log the IOP's stores to device registers here: `address` or
+    /// `address:length` (IOP, e.g. "0x1f402016:3" for the CDVD S-command
+    /// registers). These do not slow the game down.
+    pub(crate) iop_writes: Option<Vec<String>>,
+    /// Log the IOP's loads from device registers here, the same way.
+    pub(crate) iop_reads: Option<Vec<String>>,
     /// Stop by itself after this many fields (60 a second); default when
     /// ps2_trace_stop is called.
     pub(crate) fields: Option<u32>,
@@ -127,8 +134,15 @@ fn record_text(r: &proto::TraceRecord) -> String {
         Some(Kind::Instruction(pc)) => format!("pc     {pc:08x}"),
         Some(Kind::Access(a)) => {
             let value = a.value.as_ref().map_or(0, |v| v.lo);
+            // The module the code ran in, which may have been unloaded since.
+            let module = if a.module.is_empty() {
+                String::new()
+            } else {
+                format!(" ({}+{:#x})", a.module, a.module_offset)
+            };
             format!(
-                "{} {:08x} by {:08x}: {} bytes = {:#x}",
+                "{}{} {:08x} by {:08x}{module}: {} bytes = {:#x}",
+                if a.iop { "IOP " } else { "" },
                 if a.write { "write " } else { "read  " },
                 a.address,
                 a.pc,
@@ -157,8 +171,10 @@ fn state_name(state: i32) -> &'static str {
 impl Ps2Tools {
     #[tool(description = "Start recording what the game does: which code runs (coverage), calls \
         with their arguments and returns, branches, and loads or stores to chosen addresses \
-        (\"who writes the health value\": writes [\"0x...\"]). The EE is interpreted while a \
-        trace runs, so the game slows down; stop with ps2_trace_stop or give `fields`.")]
+        (\"who writes the health value\": writes [\"0x...\"]), and the IOP's loads or stores to \
+        device registers (iop_writes [\"0x1f402016:3\"]: who sends CDVD S-commands). The EE is \
+        interpreted while a trace records anything of the EE's, so the game slows down; IOP \
+        ranges alone do not. Stop with ps2_trace_stop or give `fields`.")]
     async fn ps2_trace_start(&self, Parameters(args): Parameters<TraceStartArgs>) -> ToolResult {
         let mut accesses = Vec::new();
         for (list, write) in [(&args.writes, true), (&args.reads, false)] {
@@ -166,15 +182,27 @@ impl Ps2Tools {
                 accesses.push(tri!(self, filter(t, write)));
             }
         }
+        let mut iop_accesses = Vec::new();
+        for (list, write) in [(&args.iop_writes, true), (&args.iop_reads, false)] {
+            for t in list.iter().flatten() {
+                iop_accesses.push(tri!(self, filter(t, write)));
+            }
+        }
+        let only_iop = !iop_accesses.is_empty()
+            && accesses.is_empty()
+            && !args.calls.unwrap_or(false)
+            && !args.branches.unwrap_or(false)
+            && !args.instructions.unwrap_or(false);
         let request = proto::StartTraceRequest {
             client: tri!(self, self.client_id().await),
-            coverage: args.coverage.unwrap_or(true),
+            coverage: args.coverage.unwrap_or(!only_iop),
             calls: args.calls.unwrap_or(false),
             branches: args.branches.unwrap_or(false),
             instructions: args.instructions.unwrap_or(false),
             accesses,
             limit: args.limit.unwrap_or(0),
             fields: args.fields.unwrap_or(0),
+            iop_accesses,
         };
         let info =
             tri!(self, TraceClient::new(self.channel.clone()).start(request).await).into_inner();

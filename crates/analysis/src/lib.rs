@@ -13,6 +13,7 @@
 //!   cheat search does), [`pointers`] finds pointer chains to it, and
 //!   [`scan::diff`] compares two copies of memory (stage 5).
 //! - [`stack`] walks a thread's stack from its registers (stage 6).
+//! - [`hardware`] maps the EE's device registers and their bitfields.
 //!
 //! The index works on plain byte slices (a snapshot of memory), so it
 //! runs on any thread while the game keeps running; hints read memory
@@ -20,6 +21,7 @@
 //! knows anything about the emulator's devices or any protocol.
 
 pub mod address;
+pub mod hardware;
 pub mod hints;
 mod index;
 pub mod pointers;

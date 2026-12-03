@@ -3,7 +3,7 @@
 //!
 //! Traffic to the gateway's own address (other than DHCP and DNS) goes to
 //! the host's loopback interface, so the PS2 can reach servers running on
-//! the host.
+//! the host; a [`Services`] port leads to the address it names instead.
 
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::{
-    Config, dhcp,
+    Config, Services, dhcp,
     dns::Resolver,
     packet::{
         Arp, ETHERTYPE_ARP, ETHERTYPE_IPV4, Ipv4, PROTO_ICMP, PROTO_TCP, PROTO_UDP, TCP_ACK,
@@ -62,18 +62,20 @@ pub(crate) struct Nat {
     tcp: HashMap<TcpKey, Session>,
     connects: (Sender<Connected>, Receiver<Connected>),
     resolver: Resolver,
+    services: Services,
 }
 
 impl Nat {
-    pub(crate) fn new(config: Config, to_ps2: Sender<Vec<u8>>) -> Self {
+    pub(crate) fn new(config: Config, services: Services, to_ps2: Sender<Vec<u8>>) -> Self {
         Self {
+            resolver: Resolver::new(services.clone()),
+            services,
             config,
             ps2_mac: BROADCAST_MAC,
             to_ps2,
             udp: HashMap::new(),
             tcp: HashMap::new(),
             connects: mpsc::channel(),
-            resolver: Resolver::default(),
         }
     }
 
@@ -99,6 +101,32 @@ impl Nat {
     /// The address the PS2 sees for host `address`.
     fn guest_address(&self, address: Ipv4Addr) -> Ipv4Addr {
         if address.is_loopback() { self.config.gateway } else { address }
+    }
+
+    /// The host address a PS2 datagram or connection to `(address, port)`
+    /// goes to: a service's, or the host's own.
+    fn host_endpoint(
+        &self,
+        redirects: &HashMap<u16, SocketAddr>,
+        address: Ipv4Addr,
+        port: u16,
+    ) -> SocketAddr {
+        if address == self.config.gateway
+            && let Some(target) = redirects.get(&port)
+        {
+            return *target;
+        }
+        SocketAddr::V4(SocketAddrV4::new(self.host_address(address), port))
+    }
+
+    /// Where the PS2 sees a datagram from host `from` come from: the
+    /// gateway port of the service at `from`, if one is.
+    fn guest_endpoint(&self, from: SocketAddrV4) -> (Ipv4Addr, u16) {
+        let service = self.services.udp.iter().find(|(_, target)| **target == SocketAddr::V4(from));
+        match service {
+            Some((port, _)) => (self.config.gateway, *port),
+            None => (self.guest_address(*from.ip()), from.port()),
+        }
     }
 
     /// Handles a frame from the PS2.
@@ -188,7 +216,8 @@ impl Nat {
         if packet.destination.is_broadcast() || packet.destination.is_multicast() {
             return;
         }
-        let destination = self.host_address(packet.destination);
+        let destination =
+            self.host_endpoint(&self.services.udp, packet.destination, datagram.destination_port);
         let association = match self.udp.entry(datagram.source_port) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -201,7 +230,7 @@ impl Nat {
         };
         association.ps2 = ps2;
         association.last_used = Instant::now();
-        let _ = association.socket.send_to(datagram.data, (destination, datagram.destination_port));
+        let _ = association.socket.send_to(datagram.data, destination);
     }
 
     fn tcp(&mut self, packet: &Ipv4<'_>, segment: &Tcp<'_>) {
@@ -226,7 +255,7 @@ impl Nat {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos() ^ since.as_secs() as u32);
         self.tcp.insert(key, Session::new(ps2, remote, segment, isn));
-        let address = SocketAddr::V4(SocketAddrV4::new(self.host_address(remote.0), remote.1));
+        let address = self.host_endpoint(&self.services.tcp, remote.0, remote.1);
         let done = self.connects.0.clone();
         let connect = move || {
             let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT);
@@ -258,16 +287,12 @@ impl Nat {
             while let Ok((length, SocketAddr::V4(from))) = association.socket.recv_from(&mut buffer)
             {
                 association.last_used = Instant::now();
-                datagrams.push((
-                    association.ps2,
-                    (*from.ip(), from.port()),
-                    buffer[..length].to_vec(),
-                ));
+                datagrams.push((association.ps2, from, buffer[..length].to_vec()));
             }
             association.last_used.elapsed() < UDP_IDLE
         });
-        for (ps2, (address, port), data) in datagrams {
-            let source = (self.guest_address(address), port);
+        for (ps2, from, data) in datagrams {
+            let source = self.guest_endpoint(from);
             self.send_ip(source.0, ps2.0, PROTO_UDP, &udp(source, ps2, &data));
         }
         let mut segments = Vec::new();

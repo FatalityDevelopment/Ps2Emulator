@@ -20,7 +20,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 use tonic::Status;
 
 use crate::{
-    analysis::AnalysisState, devices::DeviceState, proto, search::SearchState, trace::TraceState,
+    analysis::AnalysisState, cdp::modules::ModuleWatch, cdp_proto, devices::DeviceState, proto,
+    search::SearchState, trace::TraceState,
 };
 
 /// Work for the emulation thread.
@@ -30,6 +31,10 @@ pub(crate) type Job = Box<dyn FnOnce(&mut System, &mut Debugger) + Send>;
 pub(crate) struct Shared {
     pub(crate) events: broadcast::Sender<proto::Event>,
     pub(crate) console: broadcast::Sender<proto::ConsoleText>,
+    /// IOP modules loaded and unloaded, for CDP's `Events`.
+    pub(crate) modules: broadcast::Sender<cdp_proto::ModuleEvent>,
+    /// The module list last seen, to tell what changed.
+    pub(crate) module_watch: Mutex<ModuleWatch>,
     /// Recent console text, for `Console` with a backlog. Held while text
     /// is sent, so a new subscriber sees each text once.
     pub(crate) console_history: Mutex<ConsoleHistory>,
@@ -46,6 +51,13 @@ pub(crate) struct Shared {
     pub(crate) traces: TraceState,
     /// Patches and held pad input.
     pub(crate) devices: DeviceState,
+    /// The online servers, when the emulator runs them.
+    pub(crate) online: Mutex<Option<Arc<ps2_online::Online>>>,
+    /// The files of the cards in the memory card slots.
+    pub(crate) memcards: crate::cdp::storage::MemcardPaths,
+    /// A hard disk bay was fitted through `Expansions.Set` (it shows the
+    /// hard disk slot before an image is in it).
+    pub(crate) hdd_fitted: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -53,6 +65,8 @@ impl Shared {
         Self {
             events: broadcast::channel(4096).0,
             console: broadcast::channel(1024).0,
+            modules: broadcast::channel(256).0,
+            module_watch: Mutex::default(),
             console_history: Mutex::default(),
             frames: watch::channel(None).0,
             frame_subscribers: AtomicUsize::new(0),
@@ -62,6 +76,9 @@ impl Shared {
             search: SearchState::default(),
             traces: TraceState::default(),
             devices: DeviceState::default(),
+            online: Mutex::new(None),
+            memcards: crate::cdp::storage::MemcardPaths::default(),
+            hdd_fitted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }

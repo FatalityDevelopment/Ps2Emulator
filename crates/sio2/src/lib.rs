@@ -11,6 +11,8 @@
 //! reported missing or disconnected. Behaviour follows PCSX2's SIO2 model. DMA (IOP
 //! channels 11/12) is not implemented.
 
+pub mod folder;
+pub mod mcfs;
 mod memcard;
 mod pad;
 
@@ -138,6 +140,12 @@ impl Sio2 {
         self.memcards[port].as_ref()
     }
 
+    /// The memory card in `port`, to change (saving a folder card records
+    /// which saves the folder now holds).
+    pub fn memcard_mut(&mut self, port: usize) -> Option<&mut MemoryCard> {
+        self.memcards[port].as_mut()
+    }
+
     /// Plugs a DualShock 2 into `port` (0 or 1).
     pub fn connect_pad(&mut self, port: usize) {
         self.pads[port] = Some(DualShock2::default());
@@ -156,10 +164,20 @@ impl Sio2 {
     /// Reads the register at `offset` from [`SIO2_BASE`]. `FIFO` reads pop
     /// one response byte (`0xff` when empty).
     pub fn read(&mut self, offset: u32) -> Option<u32> {
+        let value = self.peek(offset);
+        if offset == reg::FIFO {
+            self.fifo_out.pop_front();
+        }
+        value
+    }
+
+    /// The register at `offset` as a read returns it, without popping the
+    /// `FIFO`.
+    pub fn peek(&self, offset: u32) -> Option<u32> {
         Some(match offset {
             o if o < reg::SEND12 => self.send3[((o - reg::SEND3) / 4) as usize],
             o if o < reg::DATAIN => self.send12(o),
-            reg::FIFO => u32::from(self.fifo_out.pop_front().unwrap_or(0xff)),
+            reg::FIFO => u32::from(self.fifo_out.front().copied().unwrap_or(0xff)),
             reg::CTRL => self.ctrl,
             reg::CMD_STAT => self.cmd_stat,
             reg::PORT_STAT => self.port_stat,

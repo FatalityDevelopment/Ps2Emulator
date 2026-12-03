@@ -57,6 +57,9 @@ pub struct Ee {
     pub(crate) scratchpad: Box<[u8; SCRATCHPAD_SIZE]>,
     /// CPCOND0 input line, tested by `BC0T`/`BC0F` (driven by the DMAC).
     pub(crate) cpcond0: bool,
+    /// A syscall number (`$v1`, either sign) whose `SYSCALL` stops with
+    /// [`EeError::SyscallTrap`] instead of running.
+    pub(crate) syscall_trap: Option<i32>,
 }
 
 impl Default for Ee {
@@ -81,6 +84,7 @@ impl Ee {
             cop0: Cop0::default(),
             scratchpad: Box::new([0; SCRATCHPAD_SIZE]),
             cpcond0: false,
+            syscall_trap: None,
         }
     }
 
@@ -140,6 +144,17 @@ impl Ee {
     /// Address of the next instruction to execute.
     pub fn pc(&self) -> u32 {
         self.pc
+    }
+
+    /// Stops the next `SYSCALL` of `number` (`$v1`, either sign) before it
+    /// runs, with [`EeError::SyscallTrap`]; `None` lets every syscall run.
+    pub fn trap_syscall(&mut self, number: Option<i32>) {
+        self.syscall_trap = number;
+    }
+
+    /// The syscall [`Ee::trap_syscall`] stops at, if any.
+    pub fn syscall_trap(&self) -> Option<i32> {
+        self.syscall_trap
     }
 
     /// Jumps to `addr` immediately, discarding any pending branch (e.g. to

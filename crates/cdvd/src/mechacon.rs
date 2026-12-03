@@ -61,7 +61,7 @@ impl Cdvd {
             }
             // CdPowerOff.
             0x0f => vec![0],
-            0x12 => self.read_id(self.nvram.layout().ilink_id),
+            0x12 => self.read_ilink_id(),
             0x13 | 0x18 => vec![0],
             0x14 | 0x16 | 0x1b | 0x1c | 0x24 => vec![0],
             // ForbidDVDP.
@@ -157,6 +157,18 @@ impl Cdvd {
         let zone = MECHA_VERSION.to_le_bytes()[0];
         out[1] = 1u8.checked_shl(u32::from(zone)).unwrap_or(0);
         self.nvram.read(self.nvram.layout().region_params, &mut out[3..11]);
+        out
+    }
+
+    /// `0x12` CdReadILinkId. An NVRAM without one (its bytes 2 and 3 zero)
+    /// answers with the ID a new NVRAM gets, as PCSX2 does: games that key
+    /// data to the console (SOCOM II reads it for its saves) then see the
+    /// same ID as on PCSX2 (SOCOM II reads it several times as it loads).
+    fn read_ilink_id(&self) -> Vec<u8> {
+        let mut out = self.read_id(self.nvram.layout().ilink_id);
+        if out[3] == 0 && out[4] == 0 {
+            out[1..].copy_from_slice(&crate::nvram::DEFAULT_ILINK_ID);
+        }
         out
     }
 
@@ -301,6 +313,16 @@ mod tests {
         assert_eq!((nonce.len(), nonce[0], nonce[1]), (13, 0, 0x21));
         let response = s_command(&mut cdvd, 0x85, &[], 0);
         assert_eq!((response.len(), response[0], response[12]), (13, 0, 0xa3));
+    }
+
+    #[test]
+    fn the_ilink_id_comes_from_nvram_or_the_default_when_blank() {
+        let mut cdvd = cdvd();
+        let default = [0, 0x00, 0xac, 0xff, 0xff, 0xff, 0xff, 0xb9, 0x86];
+        assert_eq!(s_command(&mut cdvd, 0x12, &[], 0), default);
+        let id = [0x08, 0x00, 0x46, 0x02, 0x11, 0x22, 0x33, 0x44];
+        cdvd.nvram.write(NvmLayout::V1.ilink_id, &id);
+        assert_eq!(s_command(&mut cdvd, 0x12, &[], 0)[1..], id);
     }
 
     #[test]

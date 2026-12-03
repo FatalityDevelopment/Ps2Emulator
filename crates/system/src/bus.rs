@@ -61,6 +61,8 @@ const VIF_END: u32 = 0x1000_4000;
 /// VIF0/VIF1 FIFOs (quadword stores).
 const VIF0_FIFO: u32 = 0x1000_4000;
 const VIF1_FIFO: u32 = 0x1000_5000;
+/// End of the FIFO windows (VIF0, VIF1, GIF, IPU).
+const FIFOS_END: u32 = 0x1000_8000;
 /// VU memories: VU0 micro, VU0 data (4 KiB each, mirrored over 16 KiB),
 /// VU1 micro, VU1 data (16 KiB each).
 const VU_BASE: u32 = 0x1100_0000;
@@ -149,6 +151,9 @@ pub struct SystemBus {
     /// IOP cache control register (`0xfffe_0130`).
     pub(crate) iop_cache_control: u32,
     pub(crate) iop_unhandled: UnhandledLog,
+    /// The IOP's device register accesses, recorded while a debugger trace
+    /// asks for them (see [`crate::iop_access`]).
+    pub iop_access_log: Option<Box<crate::iop_access::IopAccessLog>>,
     /// Text printed by IOP modules (`Kprintf`, stdout writes).
     pub iop_console: crate::iop_console::IopConsole,
     /// DEV9: the expansion-bay network adapter (absent until a network
@@ -207,6 +212,7 @@ impl SystemBus {
             iop_scratchpad: Memory::new(),
             iop_cache_control: 0,
             iop_unhandled: UnhandledLog::default(),
+            iop_access_log: None,
             iop_console: crate::iop_console::IopConsole::default(),
             dev9: Dev9::new(),
         }
@@ -492,6 +498,19 @@ impl SystemBus {
                 self.note_intc_poll();
                 self.intc.read(addr)
             }
+            crate::mch::MCH_DRD => self.mch.read(addr),
+            _ => self.io_peek32(addr),
+        };
+        value.unwrap_or_else(|| {
+            self.unhandled.record(addr, None);
+            0
+        })
+    }
+
+    /// A 32-bit device register as a read returns it, without the read's
+    /// side effects (`None`: unhandled, or a register a read changes).
+    fn io_peek32(&self, addr: u32) -> Option<u32> {
+        match addr {
             TIMERS_BASE..TIMERS_END => Some(self.timers.read(addr, self.now)),
             IPU_BASE..IPU_END => {
                 let value = self.ipu.read(addr & 0xf0);
@@ -513,18 +532,37 @@ impl SystemBus {
                 }
                 Some(value)
             }
+            crate::mch::MCH_DRD => None,
             _ => self
                 .intc
                 .read(addr)
                 .or_else(|| self.dmac.read(addr))
                 .or_else(|| self.sif.read(addr))
-                .or_else(|| self.mch.read(addr))
+                .or_else(|| self.mch.peek(addr))
                 .or_else(|| self.sio.read(addr)),
-        };
-        value.unwrap_or_else(|| {
-            self.unhandled.record(addr, None);
-            0
-        })
+        }
+    }
+
+    /// The EE device register at physical `addr` as a debugger sees it:
+    /// its value, read without side effects. 64 bits for the GS's
+    /// privileged registers and the IPU's `CMD` and `TOP`, else 32.
+    /// `None` for memory, FIFOs, and registers a read changes.
+    pub fn peek_io(&self, addr: u32) -> Option<u64> {
+        match addr {
+            GS_BASE..GS_END => Some(self.gs.read64(addr - GS_BASE)),
+            IPU_BASE..IPU_END if addr & 0xf == 0 => Some(self.ipu.read(addr & 0xf0)),
+            VIF0_FIFO..FIFOS_END => None,
+            IO_BASE..IO_END => self.io_peek32(addr).map(u64::from),
+            _ => None,
+        }
+    }
+
+    /// A byte of the EE device register holding physical `addr`, as
+    /// [`SystemBus::peek_io`] reads it.
+    pub fn peek_io_byte(&self, addr: u32) -> Option<u8> {
+        let width = if (GS_BASE..GS_END).contains(&addr) { 8 } else { 4 };
+        let base = addr & !(width - 1);
+        Some((self.peek_io(base)? >> (8 * (addr - base))) as u8)
     }
 
     fn io_write32(&mut self, addr: u32, value: u32) {
@@ -745,5 +783,23 @@ mod tests {
         bus.write32(0x1000_4800, 7);
         let access = bus.unhandled().entries()[&0x1000_4800];
         assert_eq!((access.reads, access.writes, access.last_write), (1, 1, 7));
+    }
+
+    #[test]
+    fn peeks_registers_without_side_effects() {
+        let mut bus = bus();
+        bus.write32(0x1000_e000, 1); // D_CTRL.DMAE
+        bus.write32(0x1000_a010, 0x0012_3450); // D2_MADR
+        bus.write64(GS_BASE + 0x00e0, 0x00_40_80_c0); // GS_BGCOLOR
+        assert_eq!(bus.peek_io(0x1000_e000), Some(1));
+        assert_eq!(bus.peek_io(0x1000_a010), Some(0x0012_3450));
+        assert_eq!(bus.peek_io(GS_BASE + 0x00e0), Some(0x00_40_80_c0));
+        assert_eq!(bus.peek_io(0x1000_6000), None, "FIFOs are not peeked");
+        assert_eq!(bus.peek_io(crate::mch::MCH_DRD), None, "reading DRD changes it");
+        assert_eq!(bus.peek_io(0x1000_4800), None);
+        assert!(bus.unhandled().entries().is_empty(), "peeks are not recorded");
+        for addr in [0x1000_e000, 0x1000_a010, crate::intc::I_STAT, 0x1000_3020] {
+            assert_eq!(bus.peek_io(addr), Some(u64::from(bus.read32(addr))), "{addr:#x}");
+        }
     }
 }
