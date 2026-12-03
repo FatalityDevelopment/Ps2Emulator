@@ -133,7 +133,7 @@ impl Gpu {
         let mut vulkan = Vulkan::new()?;
         let bytes = (WORDS * 4) as u64;
         let memory = vulkan.buffer(bytes, Memory::Device)?;
-        let mut staging = vulkan.buffer(bytes, Memory::Host)?;
+        let mut staging = vulkan.buffer(bytes, Memory::Readback)?;
         let scratch = vulkan.buffer(bytes, Memory::Device)?;
         let uploads: Vec<vk::Buffer> = (0..UPLOAD_BUFFERS)
             .map(|_| vulkan.buffer(bytes, Memory::Host))
@@ -211,6 +211,12 @@ impl Gpu {
     /// The device's name.
     pub fn device(&self) -> &str {
         self.vulkan.name()
+    }
+
+    /// The other Vulkan devices found, best first (`PS2_GPU_DEVICE` picks
+    /// one by name); an unusable one says why.
+    pub fn other_devices(&self) -> &[String] {
+        self.vulkan.others()
     }
 
     /// Replaces all of local memory with `words`.
