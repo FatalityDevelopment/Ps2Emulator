@@ -153,10 +153,39 @@ crates/frontend  `--renderer cpu|gpu` (GPU by default for `bios`/`elf`);
   1.3.215; subgroup size 32; 8/16-bit storage, int16/int64, fragment
   shader interlock; 32 KiB shared memory). Enough to develop and verify
   on, not fast.
-- **NVIDIA GeForce GTX 1050 Ti** is not visible to Vulkan: its driver
-  (25.21.14.2546, a 2019 release) predates or lacks the Vulkan
-  registration. Updating the NVIDIA driver should expose it and gives
-  roughly 5× the Intel GPU's compute throughput.
+- **NVIDIA GeForce GTX 1050 Ti** (driver 582.78, Vulkan 1.4) is visible
+  too since its driver was updated; `PS2_GPU_DEVICE=NVIDIA` picks it. The
+  GPU tests, the trace and the boot run on both and must match the CPU
+  renderer on both.
+
+## Portability: what must hold on every GPU
+
+The renderer is checked on two GPUs from different vendors; what one
+driver tolerates another may not. The rules it follows:
+
+- **Order between workgroups is undefined.** Pixels keep their order
+  only because one invocation owns a pixel and walks the batch's
+  primitives in order. That holds only while every frame and depth word
+  is reached through one buffer layout (base, width, format) per batch:
+  `GpuRenderer::queue` draws the batch first when a primitive touches
+  frame or depth pages through another layout, and sends a primitive
+  whose own frame and depth buffers share pages to the CPU. Without
+  this the result depends on the GPU's scheduling (the test
+  `layouts_sharing_pages_match_the_cpu` then differs from the CPU on
+  3593 words on the UHD 630 and on 3231 on the GTX 1050 Ti). Depth a
+  test only reads (`ZMSK`) counts too: uploads and copies onto it wait
+  for the pending draws, and a primitive drawn by the CPU renderer reads
+  it back first.
+- **Memory types by property, not position.** Buffers the CPU reads back
+  use host-cached memory where the device has it (`Memory::Readback`):
+  a discrete GPU lists uncached, write-combined host memory first, and
+  CPU reads of it are slow.
+- **No reliance on unspecified behaviour:** shaders stay in bounds
+  (`robustBufferAccess` only keeps a stray access inside its buffer), use
+  no subgroup operations, and the f32 shortcuts in `floor_div` and
+  `texel_quotient` stay exact with the 2.5 ULP division Vulkan allows.
+- **Checking with validation:** install the Vulkan SDK (or the Khronos
+  validation layer) and run with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`.
 
 ## Risks
 

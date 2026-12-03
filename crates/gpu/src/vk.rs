@@ -19,8 +19,11 @@
 //!   before they are destroyed.
 //! - Copies and dispatches are checked against the buffers' sizes and the
 //!   pipelines' layouts before they are recorded, and the device runs with
-//!   `robustBufferAccess`, so a shader indexing out of bounds reads zero or
-//!   writes nothing instead of touching other memory.
+//!   `robustBufferAccess`, so a shader indexing out of bounds cannot touch
+//!   memory outside its buffers. (What such an access does inside them is
+//!   up to the device: reads may return zero or any of the buffer's
+//!   values, and writes may land anywhere in the buffer. The shaders stay
+//!   in bounds; this is a safety net, not behaviour they rely on.)
 #![allow(unsafe_code)]
 
 use std::{
@@ -74,8 +77,39 @@ impl Drop for Shared {
 pub(crate) enum Memory {
     /// GPU memory, for shaders.
     Device,
-    /// Host-visible, coherent memory mapped for the CPU: staging.
+    /// Host-visible, coherent memory mapped for the CPU, which mostly
+    /// writes it: staging for uploads.
     Host,
+    /// Host-visible, coherent memory the CPU reads back: cached for the
+    /// CPU where the device has such a type. Discrete GPUs list uncached
+    /// (write-combined) host memory first, and CPU reads of that are many
+    /// times slower than of cached memory.
+    Readback,
+}
+
+impl Memory {
+    /// The memory type for a buffer of this kind: the first of `types`
+    /// (the device's, in its order) allowed by `allowed` (a bit per type)
+    /// with the required properties, preferring cached memory for
+    /// [`Memory::Readback`]. The Vulkan spec orders types so the first
+    /// match is the best one for the properties asked for; it also
+    /// guarantees a host-visible, coherent type for every buffer.
+    pub(crate) fn pick(self, types: &[vk::MemoryPropertyFlags], allowed: u32) -> Option<usize> {
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let (required, preferred) = match self {
+            Memory::Device => {
+                (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())
+            }
+            Memory::Host => (host, vk::MemoryPropertyFlags::empty()),
+            Memory::Readback => (host, vk::MemoryPropertyFlags::HOST_CACHED),
+        };
+        let fits = |wanted: vk::MemoryPropertyFlags| {
+            types.iter().enumerate().position(|(index, flags)| {
+                index < 32 && allowed & (1 << index) != 0 && flags.contains(wanted)
+            })
+        };
+        fits(required | preferred).or_else(|| fits(required))
+    }
 }
 
 /// A storage buffer.
@@ -84,7 +118,7 @@ pub(crate) struct Buffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     size: u64,
-    /// The mapping of a [`Memory::Host`] buffer.
+    /// The mapping of a host-visible buffer.
     mapped: Option<NonNull<u8>>,
     /// How many uses of the buffer by running asynchronous submissions
     /// there are.
@@ -224,6 +258,8 @@ struct Slot {
 pub(crate) struct Vulkan {
     shared: Arc<Shared>,
     name: String,
+    /// The other Vulkan devices found, best first.
+    others: Vec<String>,
     queue: vk::Queue,
     memory_types: vk::PhysicalDeviceMemoryProperties,
     pool: vk::CommandPool,
@@ -291,7 +327,7 @@ impl Vulkan {
                 )
             };
             let family =
-                families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))?;
+                families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE));
             let usable = properties.api_version >= vk::API_VERSION_1_1
                 && features.shader_int64 == vk::TRUE
                 && features.robust_buffer_access == vk::TRUE;
@@ -306,18 +342,31 @@ impl Vulkan {
                 vk::PhysicalDeviceType::DISCRETE_GPU => 2,
                 _ => 3,
             };
-            usable.then_some((rank, physical, family as u32, properties))
+            let name = properties.device_name_as_c_str().map_or_else(
+                |_| "unknown device".into(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let family = family.filter(|_| usable).map(|family| family as u32);
+            (rank, physical, family, properties, name)
         };
-        let Some((_, physical, family, properties)) =
-            physicals.into_iter().filter_map(candidate).min_by_key(|c| c.0)
+        let mut candidates: Vec<_> = physicals.into_iter().map(candidate).collect();
+        // Usable devices first, by rank (stable: the loader's order breaks
+        // ties).
+        candidates.sort_by_key(|c| (c.2.is_none(), c.0));
+        let others = candidates
+            .iter()
+            .skip(1)
+            .map(|(_, _, family, _, name)| match family {
+                Some(_) => name.clone(),
+                None => format!("{name} (unusable: needs compute, int64, robust buffer access)"),
+            })
+            .collect();
+        let Some((_, physical, Some(family), properties, name)) = candidates.into_iter().next()
         else {
             let error =
                 Error("no Vulkan device with compute, int64 and robust buffer access".into());
             return give_up(instance, error);
         };
-        let name = properties
-            .device_name_as_c_str()
-            .map_or_else(|_| "unknown device".into(), |name| name.to_string_lossy().into_owned());
         let priorities = [1.0];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -336,14 +385,14 @@ impl Vulkan {
         let memory_types = unsafe { instance.get_physical_device_memory_properties(physical) };
         let shared = Arc::new(Shared { _entry: entry, instance, device });
         let max_groups = properties.limits.max_compute_work_group_count[0];
-        Ok(Self::finish(shared, name, family, memory_types, max_groups))
+        Ok(Self::finish(shared, (name, others), family, memory_types, max_groups))
     }
 
     /// The queue, command buffers, descriptor pools and fences of a new
     /// device. Their creation only fails when out of memory.
     fn finish(
         shared: Arc<Shared>,
-        name: String,
+        (name, others): (String, Vec<String>),
         family: u32,
         memory_types: vk::PhysicalDeviceMemoryProperties,
         max_groups: u32,
@@ -387,7 +436,7 @@ impl Vulkan {
                 Slot { commands, descriptors, fence, in_flight: false, busy: Vec::new() }
             })
             .collect();
-        Self { shared, name, queue, memory_types, pool, slots, next: 0, max_groups }
+        Self { shared, name, others, queue, memory_types, pool, slots, next: 0, max_groups }
     }
 
     /// Largest workgroup count of a dispatch.
@@ -398,6 +447,12 @@ impl Vulkan {
     /// The device's name.
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The names of the other Vulkan devices found, best first; an
+    /// unusable one says why.
+    pub(crate) fn others(&self) -> &[String] {
+        &self.others
     }
 
     /// A storage buffer of `size` bytes (also usable for copies).
@@ -415,17 +470,12 @@ impl Vulkan {
             unsafe { device.create_buffer(&info, None) }.map_err(failed("vkCreateBuffer"))?;
         // SAFETY: a buffer of this device.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let wanted = match memory {
-            Memory::Device => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            Memory::Host => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
-            }
-        };
-        let types = &self.memory_types.memory_types[..self.memory_types.memory_type_count as usize];
-        let Some(index) = types.iter().enumerate().position(|(index, kind)| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && kind.property_flags.contains(wanted)
-        }) else {
+        let types: Vec<_> = self.memory_types.memory_types
+            [..self.memory_types.memory_type_count as usize]
+            .iter()
+            .map(|kind| kind.property_flags)
+            .collect();
+        let Some(index) = memory.pick(&types, requirements.memory_type_bits) else {
             // SAFETY: created above, unused.
             unsafe { device.destroy_buffer(buffer, None) };
             return Err(Error(format!("no {memory:?} memory for a buffer")));
@@ -447,7 +497,7 @@ impl Vulkan {
                 return Err(failed("vkAllocateMemory")(e));
             }
         };
-        let mapped = if memory == Memory::Host {
+        let mapped = if memory != Memory::Device {
             // SAFETY: host-visible memory of this device, mapped once.
             let pointer = unsafe {
                 device.map_memory(allocation, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
@@ -763,5 +813,46 @@ impl Drop for Vulkan {
             }
             device.destroy_command_pool(self.pool, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    const VISIBLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+    const COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_COHERENT;
+    const CACHED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_CACHED;
+
+    #[test]
+    fn readback_buffers_get_cached_memory_on_a_discrete_gpu() {
+        // A GeForce GTX 1050 Ti's types (vulkaninfo): seven for images,
+        // VRAM, uncached host memory, cached host memory, the BAR window.
+        let mut types = vec![vk::MemoryPropertyFlags::empty(); 7];
+        types.extend([LOCAL, VISIBLE | COHERENT, VISIBLE | COHERENT | CACHED]);
+        types.push(LOCAL | VISIBLE | COHERENT);
+        let buffers = 0b111_1000_0000;
+        assert_eq!(Memory::Device.pick(&types, buffers), Some(7));
+        assert_eq!(Memory::Host.pick(&types, buffers), Some(8));
+        assert_eq!(Memory::Readback.pick(&types, buffers), Some(9));
+    }
+
+    #[test]
+    fn readback_buffers_get_cached_memory_on_an_integrated_gpu() {
+        // An Intel UHD Graphics 630's types.
+        let types = [LOCAL, LOCAL | VISIBLE | COHERENT, LOCAL | VISIBLE | COHERENT | CACHED];
+        assert_eq!(Memory::Device.pick(&types, 0b111), Some(0));
+        assert_eq!(Memory::Host.pick(&types, 0b111), Some(1));
+        assert_eq!(Memory::Readback.pick(&types, 0b111), Some(2));
+    }
+
+    #[test]
+    fn readback_falls_back_to_uncached_memory_and_types_must_be_allowed() {
+        let types = [LOCAL, VISIBLE | COHERENT, VISIBLE | CACHED];
+        // The cached type is not coherent: the coherent one is used.
+        assert_eq!(Memory::Readback.pick(&types, 0b111), Some(1));
+        assert_eq!(Memory::Readback.pick(&types, 0b101), None);
+        assert_eq!(Memory::Device.pick(&types, 0b110), None);
     }
 }

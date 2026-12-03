@@ -115,6 +115,32 @@ impl TransferRegisters {
     }
 }
 
+/// The pages a primitive touches: [`GpuRenderer::footprint`].
+struct Footprint {
+    /// Through the frame buffer (always written, perhaps under a mask).
+    frame: Pages,
+    /// Through the depth buffer, when the depth test reads it or writes it.
+    depth: Pages,
+    /// Whether depth is written.
+    depth_written: bool,
+    /// Through the texture.
+    read: Pages,
+}
+
+impl Footprint {
+    /// The pages written.
+    fn written(&self) -> Pages {
+        let mut written = self.frame;
+        if self.depth_written {
+            add(&mut written, &self.depth);
+        }
+        written
+    }
+}
+
+/// `ZTST` that passes every pixel without reading depth.
+const ZTST_ALWAYS: u8 = 1;
+
 /// A host→local transfer whose data goes to the GPU's upload shader.
 #[derive(Debug)]
 struct Upload {
@@ -154,6 +180,9 @@ pub struct GpuRenderer {
     written: Pages,
     /// And the pages their textures read.
     sampled: Pages,
+    /// The frame and depth buffers the pending primitives use, with the
+    /// pages each touches through that buffer's layout.
+    layouts: Vec<(Buffer, Pages)>,
     /// Primitives drawn on the GPU.
     gpu_draws: u64,
     /// Read backs of GPU pages to the CPU copy (each waits for the GPU).
@@ -179,6 +208,7 @@ impl GpuRenderer {
             palette_generation: None,
             written: NONE,
             sampled: NONE,
+            layouts: Vec::new(),
             gpu_draws: 0,
             read_backs: 0,
         })
@@ -187,6 +217,11 @@ impl GpuRenderer {
     /// The device's name.
     pub fn device(&self) -> &str {
         self.gpu.device()
+    }
+
+    /// The other Vulkan devices found (see [`Gpu::other_devices`]).
+    pub fn other_devices(&self) -> &[String] {
+        self.gpu.other_devices()
     }
 
     /// Primitives drawn on the GPU so far.
@@ -205,19 +240,40 @@ impl GpuRenderer {
     /// of rows that do not ([`GpuRenderer::queue_rows`]). Primitives of a
     /// batch run concurrently too and only keep their order per pixel, so
     /// the batch is drawn first if this one samples pages an earlier one
-    /// writes, or writes pages an earlier one samples.
+    /// writes, or writes pages an earlier one samples, or touches frame or
+    /// depth pages an earlier one touches through another buffer layout.
+    ///
+    /// Order per pixel only holds while every frame and depth word is
+    /// reached from a single pixel position: through one buffer (base,
+    /// width and format). Two layouts on the same pages put a word under
+    /// two pixels, two invocations in different workgroups, and which one
+    /// reaches it first is up to how the GPU schedules workgroups (it
+    /// differs between GPUs). A primitive whose own frame and depth
+    /// buffers share pages goes to the CPU for that reason.
     fn queue(&mut self, primitive: Primitive) -> bool {
-        let (written, read) = Self::primitive_pages(&primitive);
+        let footprint = Self::footprint(&primitive);
+        let (frame, depth) = (primitive.ops.frame, primitive.ops.depth_buffer);
+        if frame != depth && overlap(&footprint.frame, &footprint.depth) {
+            return false;
+        }
+        let (written, read) = (footprint.written(), footprint.read);
         if overlap(&read, &written) {
             return self.queue_rows(primitive);
         }
         // Read after write, and write after read: pixels of one batch run
-        // concurrently, so either order needs the batch drawn first.
-        if overlap(&read, &self.written) || overlap(&written, &self.sampled) {
+        // concurrently, so either order needs the batch drawn first; and
+        // the same pages through two layouts (see above).
+        if overlap(&read, &self.written)
+            || overlap(&written, &self.sampled)
+            || self.other_layout(frame, &footprint.frame)
+            || self.other_layout(depth, &footprint.depth)
+        {
             self.flush_draws();
         }
         add(&mut self.sampled, &read);
         add(&mut self.written, &written);
+        self.add_layout(frame, &footprint.frame);
+        self.add_layout(depth, &footprint.depth);
         let palette = match primitive.palette {
             Some((tex0, texa)) => {
                 let (generation, palette) = self.cpu.palette(tex0, texa);
@@ -251,6 +307,23 @@ impl GpuRenderer {
             debug_assert!(queued, "bands are free of feedback");
         }
         true
+    }
+
+    /// Whether a pending primitive touches any of `set` through a buffer
+    /// other than `buffer`.
+    fn other_layout(&self, buffer: Buffer, set: &Pages) -> bool {
+        self.layouts.iter().any(|(other, pages)| *other != buffer && overlap(pages, set))
+    }
+
+    /// Notes that the pending primitives touch `set` through `buffer`.
+    fn add_layout(&mut self, buffer: Buffer, set: &Pages) {
+        if !any(set) {
+            return;
+        }
+        match self.layouts.iter_mut().find(|(other, _)| *other == buffer) {
+            Some((_, pages)) => add(pages, set),
+            None => self.layouts.push((buffer, *set)),
+        }
     }
 
     /// Appends to `bands` rows `top..=bottom` of `primitive` as bands that
@@ -385,6 +458,12 @@ impl GpuRenderer {
 
     /// The pages a primitive writes, and the pages its texture reads.
     fn primitive_pages(primitive: &Primitive) -> (Pages, Pages) {
+        let footprint = Self::footprint(primitive);
+        (footprint.written(), footprint.read)
+    }
+
+    /// The pages a primitive touches, by buffer.
+    fn footprint(primitive: &Primitive) -> Footprint {
         let [left, top, right, bottom] = primitive.bounds;
         let rect = Rect {
             x: left as u32,
@@ -392,10 +471,14 @@ impl GpuRenderer {
             columns: (right - left + 1) as u32,
             rows: (bottom - top + 1) as u32,
         };
-        let mut written = pages(primitive.ops.frame, rect);
-        if primitive.ops.depth.is_some_and(|(_, _, write)| write) {
-            add(&mut written, &pages(primitive.ops.depth_buffer, rect));
-        }
+        let frame = pages(primitive.ops.frame, rect);
+        // The depth buffer is read unless the test always passes.
+        let (depth, depth_written) = match primitive.ops.depth {
+            Some((_, method, write)) if write || method != ZTST_ALWAYS => {
+                (pages(primitive.ops.depth_buffer, rect), write)
+            }
+            _ => (NONE, false),
+        };
         let mut read = NONE;
         if let Some(texture) = &primitive.texture {
             let [columns, rows] = texture.region;
@@ -406,7 +489,7 @@ impl GpuRenderer {
                 }
             }
         }
-        (written, read)
+        Footprint { frame, depth, depth_written, read }
     }
 
     /// Draws the queued primitives, after sending the pages the CPU wrote.
@@ -423,11 +506,16 @@ impl GpuRenderer {
         add(&mut self.gpu_dirty, &self.written);
         self.written = NONE;
         self.sampled = NONE;
+        self.layouts.clear();
     }
 
-    /// Draws the queued primitives if they write or sample any of `set`.
+    /// Draws the queued primitives if they write or read any of `set`
+    /// (sampled, or the depth a depth test reads).
     fn flush_if_busy(&mut self, set: &Pages) {
-        if overlap(set, &self.written) || overlap(set, &self.sampled) {
+        if overlap(set, &self.written)
+            || overlap(set, &self.sampled)
+            || self.layouts.iter().any(|(_, pages)| overlap(set, pages))
+        {
             self.flush_draws();
         }
     }
@@ -512,10 +600,12 @@ impl Renderer for GpuRenderer {
                 if self.cpu.transfers_quiet() && self.queue(primitive) {
                     return true;
                 }
-                let (written, read) = Self::primitive_pages(&primitive);
-                writes = written;
-                reads = written;
-                add(&mut reads, &read);
+                // Depth the test only reads must be current too.
+                let footprint = Self::footprint(&primitive);
+                writes = footprint.written();
+                reads = writes;
+                add(&mut reads, &footprint.depth);
+                add(&mut reads, &footprint.read);
             }
             Setup::Unsupported => {}
         }
@@ -1124,6 +1214,153 @@ mod tests {
             *page &= !(corner | texture);
         }
         assert!(!overlap(&renderer.gpu_dirty, &rest), "the rest of the frame was read");
+    }
+
+    /// An untextured 8×8 sprite at the origin of `frame`, with `depth`
+    /// as its depth test (largest depth, `ZTST`, writes) on `depth_buffer`.
+    fn sprite(frame: Buffer, depth_buffer: Buffer, depth: Option<(u32, u8, bool)>) -> Primitive {
+        use ps2_gs::draw::{PixelOps, PlaneSetup};
+        let plane = |origin: i64| PlaneSetup { origin, dx: 0, dy: 0 };
+        Primitive {
+            bounds: [0, 0, 7, 7],
+            edges: None,
+            line: None,
+            planes: [
+                plane(10 << 16),
+                plane(20 << 16),
+                plane(30 << 16),
+                plane(40 << 16),
+                plane(5 << 16),
+                plane(0),
+                plane(0),
+                plane(0),
+                plane(0),
+            ],
+            texture: None,
+            palette: None,
+            ops: PixelOps {
+                frame,
+                depth_buffer,
+                frame_mask: 0,
+                alpha_test: None,
+                destination_alpha: None,
+                depth,
+                alpha: 0,
+                fba: false,
+                fogcol: None,
+                blend: false,
+                pabe: false,
+                colclamp: false,
+            },
+        }
+    }
+
+    #[test]
+    fn one_batch_reaches_a_page_through_one_layout_only() {
+        let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
+        let ct32 = Buffer { base: 0, width: 1, psm: psm::CT32 };
+        let ct16 = Buffer { base: 0, width: 1, psm: psm::CT16 };
+        let elsewhere = Buffer { base: 64, width: 1, psm: psm::Z32 };
+        let on_frame = Buffer { base: 0, width: 1, psm: psm::Z32 };
+        let pending = |renderer: &GpuRenderer| renderer.pending.len();
+        // The same layout twice, and a depth buffer on other pages: one
+        // batch.
+        assert!(renderer.queue(sprite(ct32, elsewhere, None)));
+        assert!(renderer.queue(sprite(ct32, elsewhere, Some((u32::MAX, 2, true)))));
+        assert_eq!(pending(&renderer), 2);
+        // The same pages as a 16-bit frame: its pixels are other words, so
+        // the batch is drawn first.
+        assert!(renderer.queue(sprite(ct16, elsewhere, None)));
+        assert_eq!((pending(&renderer), renderer.gpu_draws()), (1, 2));
+        // Depth that always passes and is not written touches nothing.
+        assert!(renderer.queue(sprite(ct16, on_frame, Some((u32::MAX, 1, false)))));
+        assert_eq!(pending(&renderer), 2);
+        // A depth test reading the frame's own pages through another
+        // layout: the primitive's pixels would race each other.
+        assert!(!renderer.queue(sprite(ct16, on_frame, Some((u32::MAX, 2, false)))));
+        assert!(!renderer.queue(sprite(ct32, on_frame, Some((u32::MAX, 1, true)))));
+        assert_eq!(pending(&renderer), 2);
+    }
+
+    /// Sprites in a 256-pixel-wide frame at block 0 that switch between
+    /// 32-, 24- and 16-bit formats, with depth buffers on the frame's own
+    /// pages or apart: the same words under different pixels. Uploads land
+    /// on the depth buffers now and then.
+    fn layout_scene(gs: &mut Gs, seed: u64) {
+        let mut rng = Rng(seed);
+        let words: Vec<u32> = (0..ps2_gs::memory::WORDS).map(|_| rng.next() as u32).collect();
+        gs.memory_mut().load_words(&words);
+        gs.write_register(reg::SCISSOR_1, 255 << 16 | 255 << 48);
+        for _ in 0..48 {
+            if rng.below(4) == 0 {
+                let base = [0, 64 * 32][rng.below(2) as usize];
+                let (w, h) = (1 + rng.below(64), 1 + rng.below(64));
+                begin(gs, base, 4, psm::Z32, (rng.below(150), rng.below(150)), (w, h));
+                send(gs, &pattern((w * h * 4) as usize, rng.next() as u8));
+            }
+            let frame_psm = [psm::CT32, psm::CT24, psm::CT16, psm::CT16S][rng.below(4) as usize];
+            gs.write_register(reg::FRAME_1, (u64::from(frame_psm) << 24) | (4 << 16));
+            let depth_base = [0, 64][rng.below(2) as usize];
+            let depth_psm = [0, 1, 2, 0xa][rng.below(4) as usize];
+            let zmsk = rng.below(2);
+            gs.write_register(reg::ZBUF_1, depth_base | depth_psm << 24 | zmsk << 32);
+            // ZTE with any ZTST, or no depth test.
+            gs.write_register(reg::TEST_1, rng.below(2) << 16 | rng.below(4) << 17);
+            gs.write_register(reg::PRIM, 6);
+            let channel = |rng: &mut Rng| rng.below(256);
+            let rgba = channel(&mut rng)
+                | channel(&mut rng) << 8
+                | channel(&mut rng) << 16
+                | channel(&mut rng) << 24;
+            gs.write_register(reg::RGBAQ, rgba);
+            let (x, y) = (rng.below(200), rng.below(200));
+            let (w, h) = (1 + rng.below(96), 1 + rng.below(96));
+            let z = rng.below(1 << 16);
+            gs.write_register(reg::XYZ2, x << 4 | y << 20 | z << 32);
+            gs.write_register(reg::XYZ2, (x + w) << 4 | (y + h) << 20 | z << 32);
+        }
+    }
+
+    #[test]
+    fn uploads_wait_for_draws_reading_their_depth() {
+        same_memory(|gs| {
+            let sprite = |gs: &mut Gs, rgba: u64, z: u64| {
+                gs.write_register(reg::PRIM, 6);
+                gs.write_register(reg::RGBAQ, rgba);
+                gs.write_register(reg::XYZ2, z << 32);
+                gs.write_register(reg::XYZ2, (32 << 4) | (32 << 20) | z << 32);
+            };
+            gs.write_register(reg::SCISSOR_1, 255 << 16 | 255 << 48);
+            gs.write_register(reg::FRAME_1, 4 << 16);
+            // Depth 100 drawn on the GPU (ZTST always), then drawn: an
+            // upload onto its frame comes next.
+            gs.write_register(reg::ZBUF_1, 64);
+            gs.write_register(reg::TEST_1, 1 << 16 | 1 << 17);
+            sprite(gs, 0xff, 100);
+            begin(gs, 0, 4, psm::CT32, (0, 0), (4, 4));
+            send(gs, &pattern(64, 1));
+            // A sprite whose depth test (GEQUAL, no writes) fails against
+            // that depth, still pending when an upload replaces the depth
+            // with zeros: it must test against 100.
+            gs.write_register(reg::ZBUF_1, 64 | 1 << 32);
+            gs.write_register(reg::TEST_1, 1 << 16 | 2 << 17);
+            sprite(gs, 0xff00, 50);
+            begin(gs, 64 * 32, 4, psm::Z32, (0, 0), (32, 32));
+            send(gs, &[0; 32 * 32 * 4]);
+        });
+    }
+
+    #[test]
+    fn layouts_sharing_pages_match_the_cpu() {
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        for seed in 1..=24u64 {
+            layout_scene(&mut cpu, seed * 0x2545_f491);
+            layout_scene(&mut gpu, seed * 0x2545_f491);
+            let (a, b) = (cpu.memory().words(), gpu.memory().words());
+            let differing = a.iter().zip(b).filter(|(a, b)| a != b).count();
+            assert_eq!(differing, 0, "scene {seed}");
+        }
     }
 
     #[test]
