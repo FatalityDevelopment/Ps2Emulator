@@ -59,11 +59,335 @@ struct Session {
     millis: u32,
 }
 
+/// A copy of a memory space, kept for diffs and an address's history.
 struct Snapshot {
     name: String,
     space: AddressSpace,
     field: u64,
+    /// When it was taken, Unix time in milliseconds.
+    taken_ms: u64,
     data: Arc<Vec<u8>>,
+}
+
+/// What a snapshot is, without its data (both protocols list snapshots).
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotMeta {
+    pub(crate) id: u32,
+    pub(crate) name: String,
+    pub(crate) space: AddressSpace,
+    pub(crate) field: u64,
+    pub(crate) taken_ms: u64,
+    pub(crate) size: u64,
+}
+
+fn meta(id: u32, s: &Snapshot) -> SnapshotMeta {
+    SnapshotMeta {
+        id,
+        name: s.name.clone(),
+        space: s.space,
+        field: s.field,
+        taken_ms: s.taken_ms,
+        size: s.data.len() as u64,
+    }
+}
+
+/// One stretch two snapshots (or a snapshot and memory now) differ in: its
+/// offset, length, and up to SPAN_BYTES of each side.
+pub(crate) struct ChangedSpan {
+    pub(crate) offset: usize,
+    pub(crate) length: usize,
+    pub(crate) before: Vec<u8>,
+    pub(crate) after: Vec<u8>,
+}
+
+/// Bytes an address's history shows, at most.
+pub(crate) const MAX_HISTORY_BYTES: usize = 64;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Service {
+    /// Copies a memory space into a new snapshot.
+    pub(crate) async fn take_snapshot(
+        &self,
+        name: String,
+        space: AddressSpace,
+    ) -> Result<SnapshotMeta, Status> {
+        if lock(&self.shared.search.snapshots).len() >= MAX_SNAPSHOTS {
+            return Err(Status::resource_exhausted(format!(
+                "{MAX_SNAPSHOTS} snapshots are kept: drop one first"
+            )));
+        }
+        let data = self
+            .host
+            .call(move |system, _| {
+                let size = space.size(system) as usize;
+                read_range(system, space, 0, size)
+            })
+            .await??;
+        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
+        let snapshot = Snapshot { name, space, field, taken_ms: now_ms(), data: Arc::new(data) };
+        let id = self.shared.search.id();
+        let info = meta(id, &snapshot);
+        lock(&self.shared.search.snapshots).insert(id, snapshot);
+        Ok(info)
+    }
+
+    /// The snapshots kept, oldest first.
+    pub(crate) fn snapshots(&self) -> Vec<SnapshotMeta> {
+        lock(&self.shared.search.snapshots).iter().map(|(&id, s)| meta(id, s)).collect()
+    }
+
+    pub(crate) fn drop_snapshot(&self, id: u32) -> Result<(), Status> {
+        match lock(&self.shared.search.snapshots).remove(&id) {
+            Some(_) => Ok(()),
+            None => Err(Status::not_found(format!("no snapshot {id}"))),
+        }
+    }
+
+    /// Where two snapshots differ (or a snapshot and memory now, with no
+    /// `after`), in `unit`-byte steps from `from`: at most `limit` spans,
+    /// the space, and the offset the next page starts at when there is more.
+    pub(crate) async fn diff_snapshots(
+        &self,
+        before: u32,
+        after: Option<u32>,
+        unit: usize,
+        from: usize,
+        limit: usize,
+    ) -> Result<(AddressSpace, Vec<ChangedSpan>, Option<u64>), Status> {
+        let (before, space) = {
+            let snapshots = lock(&self.shared.search.snapshots);
+            let s = snapshots
+                .get(&before)
+                .ok_or_else(|| Status::not_found(format!("no snapshot {before}")))?;
+            (Arc::clone(&s.data), s.space)
+        };
+        let after = match after {
+            Some(id) => {
+                let snapshots = lock(&self.shared.search.snapshots);
+                let s = snapshots
+                    .get(&id)
+                    .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))?;
+                if s.space != space {
+                    return Err(Status::invalid_argument("the snapshots are of different spaces"));
+                }
+                Arc::clone(&s.data)
+            }
+            None => {
+                let len = before.len();
+                Arc::new(self.host.call(move |system, _| read_range(system, space, 0, len)).await??)
+            }
+        };
+        let (spans, next) = blocking(move || {
+            // One past the limit says whether there is more.
+            let mut spans = scan::diff(&before, &after, unit, from, limit + 1);
+            let next = (spans.len() > limit).then(|| spans[limit].0 as u64);
+            spans.truncate(limit);
+            let side =
+                |data: &[u8], at: usize, len: usize| data[at..at + len.min(SPAN_BYTES)].to_vec();
+            let spans = spans
+                .into_iter()
+                .map(|(at, len)| ChangedSpan {
+                    offset: at,
+                    length: len,
+                    before: side(&before, at, len),
+                    after: side(&after, at, len),
+                })
+                .collect();
+            (spans, next)
+        })
+        .await?;
+        Ok((space, spans, next))
+    }
+
+    /// The bytes at an offset of a space in each snapshot of it, oldest
+    /// first (at most MAX_HISTORY_BYTES of them).
+    pub(crate) fn snapshot_history(
+        &self,
+        space: AddressSpace,
+        offset: usize,
+        length: usize,
+    ) -> Vec<(SnapshotMeta, Vec<u8>)> {
+        let length = length.clamp(1, MAX_HISTORY_BYTES);
+        lock(&self.shared.search.snapshots)
+            .iter()
+            .filter(|(_, s)| s.space == space)
+            .filter_map(|(&id, s)| {
+                Some((meta(id, s), s.data.get(offset..offset.checked_add(length)?)?.to_vec()))
+            })
+            .collect()
+    }
+}
+
+/// A scan's state as both protocols report it.
+pub(crate) struct ScanStatus {
+    pub(crate) space: AddressSpace,
+    pub(crate) count: u64,
+    pub(crate) scans: u32,
+}
+
+/// One result of a page: its address, its value at the last scan, and now
+/// (when asked for and readable).
+pub(crate) type ScanRow = (u64, Vec<u8>, Option<Vec<u8>>);
+
+impl Service {
+    /// Starts a scan of `space` from `start` to `end` (0: its end), every
+    /// `step` bytes (0: the value's size); returns its id.
+    pub(crate) async fn scan_start(
+        &self,
+        space: AddressSpace,
+        start: u64,
+        end: u64,
+        query: Query,
+        step: usize,
+    ) -> Result<u32, Status> {
+        if lock(&self.shared.search.scans).len() >= MAX_SCANS {
+            return Err(Status::resource_exhausted(format!(
+                "{MAX_SCANS} scans are open: end one first"
+            )));
+        }
+        let started = Instant::now();
+        let region = self
+            .host
+            .call(move |system, _| {
+                let size = space.size(system);
+                let end = if end == 0 { size } else { end.min(size) };
+                if end <= start {
+                    return Err(Status::invalid_argument("the scan's end is not past its start"));
+                }
+                read_range(system, space, start, (end - start) as usize)
+            })
+            .await??;
+        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
+        let set = blocking(move || ScanSet::first(region, start, &query, step))
+            .await?
+            .map_err(scan_error)?;
+        let session =
+            Session { space, set: Arc::new(set), undo: None, field, millis: millis(started) };
+        let id = self.shared.search.id();
+        lock(&self.shared.search.scans).insert(id, Arc::new(tokio::sync::Mutex::new(session)));
+        Ok(id)
+    }
+
+    /// Narrows scan `id` with the query `parse` makes for its value type and
+    /// signedness.
+    pub(crate) async fn scan_next(
+        &self,
+        id: u32,
+        parse: impl FnOnce(ValueType, bool) -> Result<Query, scan::ScanError>,
+    ) -> Result<(), Status> {
+        let session = self.shared.search.session(id)?;
+        let mut session = session.lock().await;
+        let set = Arc::clone(&session.set);
+        let query = parse(set.value_type(), set.signed()).map_err(scan_error)?;
+        let space = session.space;
+        let started = Instant::now();
+        let reading = Arc::clone(&set);
+        let current = self
+            .host
+            .call(move |system, _| match reading.needs() {
+                Needs::Region { len } => {
+                    read_range(system, space, reading.start(), len).map(Current::Region)
+                }
+                Needs::Values { offsets, size } => {
+                    Ok(gather(system, space, reading.start(), offsets, size))
+                }
+            })
+            .await??;
+        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
+        let next = blocking(move || set.next(current, &query)).await?.map_err(scan_error)?;
+        session.undo = Some(std::mem::replace(&mut session.set, Arc::new(next)));
+        session.field = field;
+        session.millis = millis(started);
+        Ok(())
+    }
+
+    /// Goes back to scan `id`'s candidates before its last next scan.
+    pub(crate) async fn scan_undo(&self, id: u32) -> Result<(), Status> {
+        let session = self.shared.search.session(id)?;
+        let mut session = session.lock().await;
+        let Some(before) = session.undo.take() else {
+            return Err(Status::failed_precondition("no next scan to undo"));
+        };
+        session.set = before;
+        Ok(())
+    }
+
+    pub(crate) async fn scan_status(&self, id: u32) -> Result<ScanStatus, Status> {
+        let session = self.shared.search.session(id)?;
+        let session = session.lock().await;
+        Ok(ScanStatus {
+            space: session.space,
+            count: session.set.count() as u64,
+            scans: session.set.scans(),
+        })
+    }
+
+    /// Up to `limit` results of scan `id` from the `from`th, and how many it
+    /// has; with `current`, each value read now too.
+    pub(crate) async fn scan_page(
+        &self,
+        id: u32,
+        from: usize,
+        limit: usize,
+        current: bool,
+    ) -> Result<(Vec<ScanRow>, Arc<ScanSet>), Status> {
+        let session = self.shared.search.session(id)?;
+        let session = session.lock().await;
+        let set = Arc::clone(&session.set);
+        let page: Vec<(u64, Vec<u8>)> =
+            set.page(from, limit).into_iter().map(|(a, b)| (a, b.to_vec())).collect();
+        let now = if current && !page.is_empty() {
+            let (space, size) = (session.space, set.size());
+            let addresses: Vec<u64> = page.iter().map(|p| p.0).collect();
+            self.host
+                .call(move |system, _| {
+                    addresses
+                        .iter()
+                        .map(|&a| {
+                            let mut bytes = vec![0; size];
+                            space::read(system, space, a, &mut bytes).ok().map(|()| bytes)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await?
+        } else {
+            Vec::new()
+        };
+        let rows = page
+            .into_iter()
+            .enumerate()
+            .map(|(i, (address, previous))| (address, previous, now.get(i).cloned().flatten()))
+            .collect();
+        Ok((rows, set))
+    }
+
+    pub(crate) fn scan_end(&self, id: u32) -> Result<(), Status> {
+        match lock(&self.shared.search.scans).remove(&id) {
+            Some(_) => Ok(()),
+            None => Err(Status::not_found(format!("no scan {id}"))),
+        }
+    }
+
+    /// Pointer chains in EE RAM that lead to physical `target`.
+    pub(crate) async fn pointer_chains(
+        &self,
+        target: u32,
+        scan: PointerScan,
+    ) -> Result<Vec<Chain>, Status> {
+        let image = self
+            .host
+            .call(|system, _| {
+                let size = AddressSpace::EeRam.size(system) as usize;
+                read_range(system, AddressSpace::EeRam, 0, size)
+            })
+            .await??;
+        blocking(move || pointers::find(&image, 0, target, &scan)).await
+    }
 }
 
 /// What Search and Snapshots keep.
@@ -72,6 +396,8 @@ pub(crate) struct SearchState {
     next_id: Mutex<u32>,
     scans: Mutex<BTreeMap<u32, Arc<tokio::sync::Mutex<Session>>>>,
     snapshots: Mutex<BTreeMap<u32, Snapshot>>,
+    /// The scan CDP's Search works on (CDP has one search per server).
+    cdp_search: Mutex<Option<u32>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -79,6 +405,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl SearchState {
+    pub(crate) fn cdp_search(&self) -> Option<u32> {
+        *lock(&self.cdp_search)
+    }
+
+    pub(crate) fn set_cdp_search(&self, id: u32) {
+        *lock(&self.cdp_search) = Some(id);
+    }
+
+    pub(crate) fn take_cdp_search(&self) -> Option<u32> {
+        lock(&self.cdp_search).take()
+    }
+
     fn id(&self) -> u32 {
         let mut next = lock(&self.next_id);
         *next += 1;
@@ -229,6 +567,14 @@ fn ram_word(system: &mut System, at: u32) -> Option<u32> {
     Some(u32::from_le_bytes(word))
 }
 
+impl Service {
+    async fn scan_info(&self, id: u32) -> Reply<proto::ScanInfo> {
+        let session = self.shared.search.session(id)?;
+        let reply = info(id, &*session.lock().await);
+        Ok(Response::new(reply))
+    }
+}
+
 #[tonic::async_trait]
 impl Search for Service {
     async fn new_scan(&self, request: Request<proto::NewScanRequest>) -> Reply<proto::ScanInfo> {
@@ -243,82 +589,24 @@ impl Search for Service {
             &r.value2,
         )
         .map_err(scan_error)?;
-        if lock(&self.shared.search.scans).len() >= MAX_SCANS {
-            return Err(Status::resource_exhausted(format!(
-                "{MAX_SCANS} scans are open: end one (EndScan) first"
-            )));
-        }
-        let (start, end) = (r.start, r.end);
-        let started = Instant::now();
-        let region = self
-            .host
-            .call(move |system, _| {
-                let size = space.size(system);
-                let end = if end == 0 { size } else { end.min(size) };
-                if end <= start {
-                    return Err(Status::invalid_argument("the scan's end is not past its start"));
-                }
-                read_range(system, space, start, (end - start) as usize)
-            })
-            .await??;
-        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
-        let step = r.step as usize;
-        let set = blocking(move || ScanSet::first(region, start, &query, step))
-            .await?
-            .map_err(scan_error)?;
-        let session =
-            Session { space, set: Arc::new(set), undo: None, field, millis: millis(started) };
-        let id = self.shared.search.id();
-        let reply = info(id, &session);
-        lock(&self.shared.search.scans).insert(id, Arc::new(tokio::sync::Mutex::new(session)));
-        Ok(Response::new(reply))
+        let id = self.scan_start(space, r.start, r.end, query, r.step as usize).await?;
+        self.scan_info(id).await
     }
 
     async fn next_scan(&self, request: Request<proto::NextScanRequest>) -> Reply<proto::ScanInfo> {
         let r = request.into_inner();
-        let session = self.shared.search.session(r.id)?;
-        let mut session = session.lock().await;
-        let set = Arc::clone(&session.set);
-        let query = Query::parse(
-            set.value_type(),
-            set.signed(),
-            r.hex,
-            compare(r.compare),
-            &r.value,
-            &r.value2,
-        )
-        .map_err(scan_error)?;
-        let space = session.space;
-        let started = Instant::now();
-        let reading = Arc::clone(&set);
-        let current = self
-            .host
-            .call(move |system, _| match reading.needs() {
-                Needs::Region { len } => {
-                    read_range(system, space, reading.start(), len).map(Current::Region)
-                }
-                Needs::Values { offsets, size } => {
-                    Ok(gather(system, space, reading.start(), offsets, size))
-                }
-            })
-            .await??;
-        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
-        let next = blocking(move || set.next(current, &query)).await?.map_err(scan_error)?;
-        session.undo = Some(std::mem::replace(&mut session.set, Arc::new(next)));
-        session.field = field;
-        session.millis = millis(started);
-        Ok(Response::new(info(r.id, &session)))
+        let (hex, how) = (r.hex, compare(r.compare));
+        self.scan_next(r.id, |value_type, signed| {
+            Query::parse(value_type, signed, hex, how, &r.value, &r.value2)
+        })
+        .await?;
+        self.scan_info(r.id).await
     }
 
     async fn undo_scan(&self, request: Request<proto::ScanRef>) -> Reply<proto::ScanInfo> {
         let id = request.into_inner().id;
-        let session = self.shared.search.session(id)?;
-        let mut session = session.lock().await;
-        let Some(before) = session.undo.take() else {
-            return Err(Status::failed_precondition("no next scan to undo"));
-        };
-        session.set = before;
-        Ok(Response::new(info(id, &session)))
+        self.scan_undo(id).await?;
+        self.scan_info(id).await
     }
 
     async fn scan_results(
@@ -326,52 +614,24 @@ impl Search for Service {
         request: Request<proto::ScanResultsRequest>,
     ) -> Reply<proto::ScanResultsPage> {
         let r = request.into_inner();
-        let session = self.shared.search.session(r.id)?;
-        let session = session.lock().await;
-        let set = Arc::clone(&session.set);
         let limit = if r.limit == 0 { DEFAULT_PAGE } else { r.limit.min(MAX_PAGE) } as usize;
-        let page: Vec<(u64, Vec<u8>)> =
-            set.page(r.from as usize, limit).into_iter().map(|(a, b)| (a, b.to_vec())).collect();
-        let current = if r.current && !page.is_empty() {
-            let (space, size) = (session.space, set.size());
-            let addresses: Vec<u64> = page.iter().map(|p| p.0).collect();
-            self.host
-                .call(move |system, _| {
-                    addresses
-                        .iter()
-                        .map(|&a| {
-                            let mut bytes = vec![0; size];
-                            space::read(system, space, a, &mut bytes).ok().map(|()| bytes)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await?
-        } else {
-            Vec::new()
-        };
-        let results = page
+        let (rows, set) = self.scan_page(r.id, r.from as usize, limit, r.current).await?;
+        let results = rows
             .into_iter()
-            .enumerate()
-            .map(|(i, (address, previous))| {
-                let now = current.get(i).cloned().flatten();
-                proto::ScanResult {
-                    address,
-                    previous_text: set.format(&previous),
-                    previous,
-                    current_text: now.as_deref().map(|b| set.format(b)).unwrap_or_default(),
-                    current: now.unwrap_or_default(),
-                }
+            .map(|(address, previous, now)| proto::ScanResult {
+                address,
+                previous_text: set.format(&previous),
+                previous,
+                current_text: now.as_deref().map(|b| set.format(b)).unwrap_or_default(),
+                current: now.unwrap_or_default(),
             })
             .collect();
         Ok(Response::new(proto::ScanResultsPage { results, count: set.count() as u64 }))
     }
 
     async fn end_scan(&self, request: Request<proto::ScanRef>) -> Reply<Empty> {
-        let id = request.into_inner().id;
-        match lock(&self.shared.search.scans).remove(&id) {
-            Some(_) => Ok(Response::new(Empty {})),
-            None => Err(Status::not_found(format!("no scan {id}"))),
-        }
+        self.scan_end(request.into_inner().id)?;
+        Ok(Response::new(Empty {}))
     }
 
     async fn list_scans(&self, _: Request<Empty>) -> Reply<proto::ScanList> {
@@ -403,15 +663,8 @@ impl Search for Service {
             ..PointerScan::default()
         };
         let started = Instant::now();
-        let image = self
-            .host
-            .call(|system, _| {
-                let size = AddressSpace::EeRam.size(system) as usize;
-                read_range(system, AddressSpace::EeRam, 0, size)
-            })
-            .await??;
         let limit = scan.limit;
-        let chains = blocking(move || pointers::find(&image, 0, target, &scan)).await?;
+        let chains = self.pointer_chains(target, scan).await?;
         Ok(Response::new(proto::PointerChains {
             limited: chains.len() >= limit,
             chains: chains.iter().map(|c| chain_to_wire(c, None)).collect(),
@@ -449,13 +702,13 @@ impl Search for Service {
     }
 }
 
-fn snapshot_info(id: u32, s: &Snapshot) -> proto::SnapshotInfo {
+fn snapshot_info(m: &SnapshotMeta) -> proto::SnapshotInfo {
     proto::SnapshotInfo {
-        id,
-        name: s.name.clone(),
-        space: space_to_wire(s.space).into(),
-        size: s.data.len() as u64,
-        field: s.field,
+        id: m.id,
+        name: m.name.clone(),
+        space: space_to_wire(m.space).into(),
+        size: m.size,
+        field: m.field,
     }
 }
 
@@ -467,108 +720,51 @@ impl Snapshots for Service {
     ) -> Reply<proto::SnapshotInfo> {
         let r = request.into_inner();
         let space = memory_space(r.space, AddressSpace::EeRam)?;
-        if lock(&self.shared.search.snapshots).len() >= MAX_SNAPSHOTS {
-            return Err(Status::resource_exhausted(format!(
-                "{MAX_SNAPSHOTS} snapshots are kept: drop one first"
-            )));
-        }
-        let data = self
-            .host
-            .call(move |system, _| {
-                let size = space.size(system) as usize;
-                read_range(system, space, 0, size)
-            })
-            .await??;
-        let field = self.shared.fields.load(std::sync::atomic::Ordering::Relaxed);
-        let snapshot = Snapshot { name: r.name, space, field, data: Arc::new(data) };
-        let id = self.shared.search.id();
-        let reply = snapshot_info(id, &snapshot);
-        lock(&self.shared.search.snapshots).insert(id, snapshot);
+        let reply = snapshot_info(&self.take_snapshot(r.name, space).await?);
         Ok(Response::new(reply))
     }
 
     async fn list(&self, _: Request<Empty>) -> Reply<proto::SnapshotList> {
-        let snapshots = lock(&self.shared.search.snapshots)
-            .iter()
-            .map(|(&id, s)| snapshot_info(id, s))
-            .collect();
+        let snapshots = self.snapshots().iter().map(snapshot_info).collect();
         Ok(Response::new(proto::SnapshotList { snapshots }))
     }
 
     async fn drop(&self, request: Request<proto::SnapshotRef>) -> Reply<Empty> {
-        let id = request.into_inner().id;
-        match lock(&self.shared.search.snapshots).remove(&id) {
-            Some(_) => Ok(Response::new(Empty {})),
-            None => Err(Status::not_found(format!("no snapshot {id}"))),
-        }
+        self.drop_snapshot(request.into_inner().id)?;
+        Ok(Response::new(Empty {}))
     }
 
     async fn diff(&self, request: Request<proto::DiffRequest>) -> Reply<proto::DiffReply> {
         let r = request.into_inner();
-        let (before, space) = {
-            let snapshots = lock(&self.shared.search.snapshots);
-            let s = snapshots
-                .get(&r.before)
-                .ok_or_else(|| Status::not_found(format!("no snapshot {}", r.before)))?;
-            (Arc::clone(&s.data), s.space)
-        };
-        let after = match r.after {
-            Some(id) => {
-                let snapshots = lock(&self.shared.search.snapshots);
-                let s = snapshots
-                    .get(&id)
-                    .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))?;
-                if s.space != space {
-                    return Err(Status::invalid_argument("the snapshots are of different spaces"));
-                }
-                Arc::clone(&s.data)
-            }
-            None => {
-                let len = before.len();
-                Arc::new(self.host.call(move |system, _| read_range(system, space, 0, len)).await??)
-            }
-        };
         let unit = if r.unit == 0 { 4 } else { r.unit as usize };
         let limit = if r.limit == 0 { DEFAULT_SPANS } else { r.limit.min(MAX_SPANS) } as usize;
-        let from = r.from as usize;
-        let reply = blocking(move || {
-            // One past the limit says whether there is more.
-            let mut spans = scan::diff(&before, &after, unit, from, limit + 1);
-            let next = (spans.len() > limit).then(|| spans[limit].0 as u64);
-            spans.truncate(limit);
-            let side =
-                |data: &[u8], at: usize, len: usize| data[at..at + len.min(SPAN_BYTES)].to_vec();
-            proto::DiffReply {
-                spans: spans
-                    .into_iter()
-                    .map(|(at, len)| proto::DiffSpan {
-                        offset: at as u64,
-                        length: len as u32,
-                        before: side(&before, at, len),
-                        after: side(&after, at, len),
-                    })
-                    .collect(),
-                next,
-            }
-        })
-        .await?;
-        Ok(Response::new(reply))
+        let (_, spans, next) =
+            self.diff_snapshots(r.before, r.after, unit, r.from as usize, limit).await?;
+        Ok(Response::new(proto::DiffReply {
+            spans: spans
+                .into_iter()
+                .map(|c| proto::DiffSpan {
+                    offset: c.offset as u64,
+                    length: c.length as u32,
+                    before: c.before,
+                    after: c.after,
+                })
+                .collect(),
+            next,
+        }))
     }
 
     async fn history(&self, request: Request<proto::HistoryRequest>) -> Reply<proto::HistoryReply> {
         let r = request.into_inner();
         let space = memory_space(r.space, AddressSpace::EeRam)?;
-        let (at, len) = (r.offset as usize, r.length.clamp(1, 64) as usize);
-        let values = lock(&self.shared.search.snapshots)
-            .iter()
-            .filter(|(_, s)| s.space == space)
-            .filter_map(|(&id, s)| {
-                Some(proto::HistoryValue {
-                    snapshot: id,
-                    name: s.name.clone(),
-                    field: s.field,
-                    data: s.data.get(at..at + len)?.to_vec(),
-                })
+        let values = self
+            .snapshot_history(space, r.offset as usize, r.length as usize)
+            .into_iter()
+            .map(|(m, data)| proto::HistoryValue {
+                snapshot: m.id,
+                name: m.name,
+                field: m.field,
+                data,
             })
             .collect();
         Ok(Response::new(proto::HistoryReply { values }))

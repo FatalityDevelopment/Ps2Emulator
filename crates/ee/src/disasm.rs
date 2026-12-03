@@ -96,9 +96,9 @@ const FPU_S: [&str; 64] = [
     "", "", "", "", "", "", "", "",
 ];
 
-/// Operand layouts.
-#[derive(Clone, Copy)]
-enum Ops {
+/// Operand layouts (the assembler encodes the same ones).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ops {
     None,
     RdRsRt,
     RdRtRs,
@@ -143,7 +143,8 @@ fn named(table: &'static [&'static str], index: usize, ops: Ops) -> Option<(&'st
     table.get(index).filter(|name| !name.is_empty()).map(|&name| (name, ops))
 }
 
-fn decode(i: Instruction) -> Option<(&'static str, Ops)> {
+/// The mnemonic and operand layout of an instruction, if it is one.
+pub(crate) fn decode(i: Instruction) -> Option<(&'static str, Ops)> {
     let op = i.opcode() as usize;
     let ops = match op {
         0x00 => return special(i),

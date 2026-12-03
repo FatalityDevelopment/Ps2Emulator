@@ -12,6 +12,7 @@
 //! The CPU talks to the rest of the system exclusively through the [`Bus`]
 //! trait, which receives *physical* addresses.
 
+pub mod asm;
 mod bus;
 mod cop0;
 mod cpu;
@@ -25,6 +26,7 @@ mod lanes;
 mod memory;
 mod recompiler;
 
+pub use asm::{AsmError, assemble};
 pub use bus::Bus;
 pub use cop0::{Cop0, TLB_ENTRIES, TlbEntry, reg as cop0_reg};
 pub use cpu::{Ee, SCRATCHPAD_SIZE};

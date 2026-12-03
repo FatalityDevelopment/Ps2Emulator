@@ -35,6 +35,15 @@ impl Emulator {
 
     /// [`Emulator::start`], with `setup` run on the system first.
     pub(crate) fn start_with(bios: bool, setup: impl FnOnce(&mut System)) -> Self {
+        Self::start_full(bios, setup, |_| {})
+    }
+
+    /// [`Emulator::start_with`], with `prepare` run on the session first.
+    pub(crate) fn start_full(
+        bios: bool,
+        setup: impl FnOnce(&mut System),
+        prepare: impl FnOnce(&Session),
+    ) -> Self {
         let image = bios
             .then(|| std::env::var_os("PS2_BIOS"))
             .flatten()
@@ -53,6 +62,7 @@ impl Emulator {
         setup(&mut system);
         let mut session = Session::start("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = session.server.local_addr();
+        prepare(&session);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = Arc::clone(&stop);

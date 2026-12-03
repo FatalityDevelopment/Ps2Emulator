@@ -2,7 +2,7 @@
 
 use ps2_debug::{
     AccessKind, Action, AddressSpace, Breakpoint, Compare, Condition, DebugError, Event, Numbered,
-    Operand, PointId, Register, StopReason, WatchHit, Watchpoint,
+    Operand, PointId, Processor, Register, StopReason, WatchHit, Watchpoint,
 };
 use tonic::Status;
 
@@ -29,6 +29,7 @@ pub(crate) fn space_from_wire(space: i32) -> Result<AddressSpace, Status> {
         W::Vu1Code => AddressSpace::Vu1Code,
         W::Vu1Data => AddressSpace::Vu1Data,
         W::GsLocal => AddressSpace::GsLocal,
+        W::IopBus => AddressSpace::IopBus,
         W::Unspecified => return Err(Status::invalid_argument("unknown address space")),
     })
 }
@@ -46,6 +47,7 @@ pub(crate) fn space_to_wire(space: AddressSpace) -> proto::AddressSpace {
         AddressSpace::Vu1Code => W::Vu1Code,
         AddressSpace::Vu1Data => W::Vu1Data,
         AddressSpace::GsLocal => W::GsLocal,
+        AddressSpace::IopBus => W::IopBus,
     }
 }
 
@@ -190,14 +192,15 @@ fn hit_to_wire(hit: &WatchHit) -> proto::WatchHit {
         write: hit.write,
         value: Some(u128_to_wire(hit.value)),
         action: action_to_wire(hit.action),
+        iop: hit.cpu == Processor::Iop,
     }
 }
 
 pub(crate) fn event_to_wire(numbered: Numbered) -> proto::Event {
     use proto::event::Kind;
     let kind = match numbered.event {
-        Event::Paused { reason, pc } => {
-            let mut paused = proto::Paused { pc, ..Default::default() };
+        Event::Paused { reason, pc, cpu } => {
+            let mut paused = proto::Paused { pc, iop: cpu == Processor::Iop, ..Default::default() };
             let code = match reason {
                 StopReason::Requested(client) => {
                     paused.client = client.0;
@@ -223,8 +226,12 @@ pub(crate) fn event_to_wire(numbered: Numbered) -> proto::Event {
             Kind::Paused(paused)
         }
         Event::Resumed => Kind::Resumed(true),
-        Event::BreakpointLogged { id, pc } => {
-            Kind::BreakpointLogged(proto::BreakpointLogged { id: id.0, pc })
+        Event::BreakpointLogged { id, pc, cpu } => {
+            Kind::BreakpointLogged(proto::BreakpointLogged {
+                id: id.0,
+                pc,
+                iop: cpu == Processor::Iop,
+            })
         }
         Event::WatchLogged(hit) => Kind::WatchLogged(hit_to_wire(&hit)),
     };

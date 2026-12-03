@@ -4,8 +4,8 @@
 //!
 //! - [`Debugger`] runs the system on a client's behalf: pause, resume,
 //!   step into/over/out, run to, frame advance, breakpoints with
-//!   conditions, hit counts and log actions, and watchpoints on EE loads
-//!   and stores. With nothing armed it runs at full speed
+//!   conditions, hit counts and log actions, and watchpoints on loads
+//!   and stores, for the EE and the IOP. With nothing armed it runs at full speed
 //!   ([`ps2_system::System::run`]); only armed points make it interpret.
 //! - [`space`] reads and writes memory by [`AddressSpace`], explicitly,
 //!   without side effects on reads.
@@ -21,21 +21,25 @@
 mod breakpoint;
 mod debugger;
 mod event;
+mod iop_owner;
 pub mod os;
 pub mod patch;
 pub mod registers;
 pub mod space;
 pub mod symbols;
+pub mod syscalls;
 pub mod trace;
 mod watch;
 
-pub use breakpoint::{Action, Breakpoint, BreakpointSpec, Compare, Condition, Operand, PointId};
+pub use breakpoint::{
+    Action, Breakpoint, BreakpointSpec, Compare, Condition, Operand, PointId, Processor,
+};
 pub use debugger::{DebugError, Debugger};
 pub use event::{Event, EventQueue, Numbered, StopReason};
 pub use registers::{EeRegisters, IopRegisters, NoSuchRegister, Register};
 pub use space::{AddressSpace, MemoryError};
 pub use symbols::{Symbol, SymbolKind, SymbolMap};
-pub use trace::{AccessRange, Coverage, Record, Trace, TraceId, TraceSpec};
+pub use trace::{AccessRange, Coverage, Record, Trace, TraceId, TraceSpec, TracedModule};
 pub use watch::{AccessKind, WatchHit, WatchSpec, Watchpoint};
 
 /// Identifies a client of the debugger, so its breakpoints and watchpoints

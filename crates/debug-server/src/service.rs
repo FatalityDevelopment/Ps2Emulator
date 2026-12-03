@@ -33,6 +33,7 @@ use crate::{
         media_server::{Media, MediaServer},
         memory_server::{Memory, MemoryServer},
         network_server::NetworkServer,
+        online_server::OnlineServer,
         os_server::OsServer,
         pads_server::PadsServer,
         patches_server::PatchesServer,
@@ -69,7 +70,8 @@ macro_rules! limited {
 
 impl Service {
     pub(crate) fn routes(self) -> Routes {
-        Routes::builder()
+        let mut builder = Routes::builder();
+        builder
             .add_service(limited!(SessionServer, self.clone()))
             .add_service(limited!(ExecutionServer, self.clone()))
             .add_service(limited!(BreakpointsServer, self.clone()))
@@ -85,14 +87,15 @@ impl Service {
             .add_service(limited!(PatchesServer, self.clone()))
             .add_service(limited!(PadsServer, self.clone()))
             .add_service(limited!(NetworkServer, self.clone()))
-            .add_service(limited!(MediaServer, self))
-            .clone()
-            .routes()
+            .add_service(limited!(OnlineServer, self.clone()))
+            .add_service(limited!(MediaServer, self.clone()));
+        crate::cdp::Cdp(self).add_routes(&mut builder);
+        builder.routes()
     }
 }
 
 /// Fully qualified names of the services, for `Hello`.
-const SERVICES: [&str; 16] = [
+pub(crate) const SERVICES: [&str; 17] = [
     "ps2debug.v1.Session",
     "ps2debug.v1.Execution",
     "ps2debug.v1.Breakpoints",
@@ -109,6 +112,7 @@ const SERVICES: [&str; 16] = [
     "ps2debug.v1.Patches",
     "ps2debug.v1.Pads",
     "ps2debug.v1.Network",
+    "ps2debug.v1.Online",
 ];
 
 fn space_name(space: AddressSpace) -> &'static str {
@@ -123,6 +127,7 @@ fn space_name(space: AddressSpace) -> &'static str {
         AddressSpace::Vu1Code => "VU1 micro memory",
         AddressSpace::Vu1Data => "VU1 data memory",
         AddressSpace::GsLocal => "GS local memory",
+        AddressSpace::IopBus => "IOP physical",
     }
 }
 
@@ -226,6 +231,7 @@ impl Breakpoints for Service {
     ) -> Reply<proto::PointReply> {
         let request = request.into_inner();
         let spec = BreakpointSpec {
+            cpu: ps2_debug::Processor::Ee,
             address: request.address,
             condition: request.condition.map(convert::condition_from_wire).transpose()?,
             hit_count: request.hit_count,

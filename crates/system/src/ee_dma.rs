@@ -55,6 +55,20 @@ pub(crate) fn is_chain(channel: &Channel) -> bool {
     (channel.chcr >> chcr::MODE_SHIFT) & 3 == chcr::MODE_CHAIN
 }
 
+/// Whether a chain-mode start with a count already in `QWC` sends only
+/// that block: the tag `CHCR.TAG` holds (written with `CHCR`, or left by
+/// the last transfer) ends the chain (`REFE`, `END`, or its `IRQ` bit with
+/// `TIE`), as PCSX2 decides for every channel (`dmaGIF`, `dmaVIF1`...).
+/// SOCOM II's network setup utility starts GIF chains this way with a zero
+/// tag; following `TADR` instead sent the GIF whatever low memory held.
+pub(crate) fn chain_ends_after_block(channel: &Channel) -> bool {
+    let id = (channel.chcr >> 28) & 7;
+    let irq = channel.chcr & (1 << 31) != 0;
+    is_chain(channel)
+        && channel.qwc > 0
+        && (id == tag::REFE || id == tag::END || (irq && channel.chcr & chcr::TIE != 0))
+}
+
 /// Mirrors a tag into `CHCR.TAG` and loads its quadword count.
 pub(crate) fn set_tag(channel: &mut Channel, tag: EeTag) {
     channel.chcr = (channel.chcr & 0xffff) | tag.chcr_tag;

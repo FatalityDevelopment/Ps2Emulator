@@ -56,7 +56,10 @@ pub struct System {
     /// INT0 as currently asserted to the EE (lags the INTC; see [`INT0_DELAY`]).
     int0: bool,
     /// EE code compiled to native code, used by [`System::run`].
-    recompiler: Recompiler,
+    pub(crate) recompiler: Recompiler,
+    /// IOP breakpoints and watches; while set the IOP runs checked
+    /// ([`crate::iop_debug`]).
+    pub(crate) iop_debug: Option<Box<crate::iop_debug::IopDebug>>,
 }
 
 impl System {
@@ -88,6 +91,7 @@ impl System {
             timing,
             int0: false,
             recompiler: Recompiler::new(),
+            iop_debug: None,
         }
     }
 
@@ -100,7 +104,10 @@ impl System {
             now = self.run_events(now);
         }
         self.bus.now = now;
-        self.ee.step(&mut self.bus)
+        match self.ee.step(&mut self.bus) {
+            Err(error) => self.on_ee_error(error),
+            ok => ok,
+        }
     }
 
     /// Like [`System::step`], reporting the instruction's bus accesses to
@@ -112,7 +119,10 @@ impl System {
             now = self.run_events(now);
         }
         self.bus.now = now;
-        self.ee.step(&mut Observed { bus: &mut self.bus, observer })
+        match self.ee.step(&mut Observed { bus: &mut self.bus, observer }) {
+            Err(error) => self.on_ee_error(error),
+            ok => ok,
+        }
     }
 
     /// Display timing: field and vertical blank lengths in EE cycles.
@@ -127,10 +137,18 @@ impl System {
     /// where it can (see [`System::set_recompiler`]), with the same result.
     pub fn run(&mut self, count: u64) -> Result<(), EeError> {
         let end = self.ee.cycles().saturating_add(count);
-        if self.recompiler.is_enabled() {
-            self.run_compiled(end)
-        } else {
-            self.run_interpreted(end)
+        loop {
+            let ran = if self.recompiler.is_enabled() {
+                self.run_compiled(end)
+            } else {
+                self.run_interpreted(end)
+            };
+            // A syscall the host asked to see (fast boot) is handled, then
+            // the run goes on.
+            match ran {
+                Err(error) => self.on_ee_error(error)?,
+                Ok(()) => return Ok(()),
+            }
         }
     }
 
@@ -303,6 +321,9 @@ impl System {
     /// Runs the IOP until it has caught up with EE cycle `now`.
     fn run_iop(&mut self, now: u64) {
         let target = now / EE_CYCLES_PER_IOP_CYCLE;
+        if self.iop_debug.is_some() {
+            return self.run_iop_debug(target);
+        }
         // In the kernel's idle loop the IOP spins until an interrupt; its
         // line only changes through its own bus accesses (none there) or
         // events between these batches, so the batch can be skipped.
@@ -313,7 +334,7 @@ impl System {
                 self.bus.iop_lines_dirty = false;
             }
             let now = self.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
-            let mut bus = IopBus { bus: &mut self.bus, now };
+            let mut bus = IopBus { bus: &mut self.bus, now, pc: self.iop.pc() };
             if std::mem::take(&mut idle) {
                 let left = target - self.iop.cycles();
                 if self.iop.skip_idle(&mut bus, left) != 0 {

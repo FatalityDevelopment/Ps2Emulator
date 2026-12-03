@@ -83,7 +83,7 @@ crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/ipu       ps2-ipu — image processing unit (MPEG decoder)
 crates/jit       ps2-jit — native code backend (x86-64); the only crate with unsafe code
-crates/dev9      ps2-dev9 — DEV9 network adapter (SPEED, SMAP, EEPROM, packet capture)
+crates/dev9      ps2-dev9 — DEV9 network adapter (SPEED, SMAP, EEPROM, packet capture) and its ATA hard disk
 crates/net       ps2-net — network backends (user-mode NAT over host sockets)
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)

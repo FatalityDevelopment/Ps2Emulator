@@ -7,7 +7,9 @@ mod bench_vu;
 mod console;
 mod controller;
 mod debugging;
+mod hardware_map;
 mod input;
+mod online;
 mod repl;
 mod window;
 
@@ -41,6 +43,135 @@ fn main() -> ExitCode {
     }
 }
 
+/// `ps2 asm`: assembles lines (standard input when none are given) and
+/// prints each word's address, the word and its disassembly; errors go to
+/// standard error with their line and column.
+fn assemble(lines: &[String], at: u32, iop: bool) -> Result<(), String> {
+    use std::io::Read;
+    let source = if lines.is_empty() {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("reading standard input: {e}"))?;
+        text
+    } else {
+        lines.join("\n")
+    };
+    let cpu = if iop { ps2_ee::asm::Cpu::R3000 } else { ps2_ee::asm::Cpu::R5900 };
+    let mut failed = 0;
+    for line in ps2_ee::asm::assemble_source(&source, at, cpu, &std::collections::HashMap::new()) {
+        match line.word {
+            Ok(word) => {
+                let text = ps2_ee::disassemble(ps2_ee::Instruction(word), line.address);
+                println!("{:08x}  {word:08x}  {text}", line.address);
+            }
+            Err(e) => {
+                eprintln!("line {}, column {}: {}", line.line, e.column, e.message);
+                failed += 1;
+            }
+        }
+    }
+    match failed {
+        0 => Ok(()),
+        n => Err(format!("{n} line{} did not assemble", if n == 1 { "" } else { "s" })),
+    }
+}
+
+/// Bytes `ps2 disasm` reads at most: EE RAM twice over.
+const DISASM_MAX: u64 = 64 << 20;
+
+/// `ps2 disasm`: a memory dump's words as the debugger disassembles them,
+/// one `address word text` line each, or as JSON for Code Designer Studio's
+/// Disassembly of a dump.
+fn disassemble_file(
+    path: &Path,
+    at: Option<u32>,
+    offset: u64,
+    length: Option<u64>,
+    json: bool,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let size = file.metadata().map_err(failed)?.len();
+    let length = length.unwrap_or_else(|| size.saturating_sub(offset)).min(DISASM_MAX);
+    file.seek(SeekFrom::Start(offset)).map_err(failed)?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes).map_err(failed)?;
+    let at = at.unwrap_or(offset as u32);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut write = |text: String| out.write_all(text.as_bytes()).map_err(|e| e.to_string());
+    if json {
+        write("[".into())?;
+    }
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let address = at.wrapping_add(4 * i as u32);
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let text = ps2_ee::disassemble(ps2_ee::Instruction(word), address);
+        if json {
+            let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+            let comma = if i == 0 { "" } else { "," };
+            write(format!("{comma}{{\"address\":{address},\"word\":{word},\"text\":\"{text}\"}}"))?;
+        } else {
+            write(format!("{address:08x}  {word:08x}  {text}\n"))?;
+        }
+    }
+    if json {
+        write("]\n".into())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
+/// `ps2 cds check|compile`: diagnostics as `file:line:column: severity`
+/// lines (and the codes when compiling), or everything as JSON. Fails
+/// when the script has errors.
+fn cds(compile: bool, path: &Path, json: bool, labels: Option<&Path>) -> Result<(), String> {
+    let labels = labels.map(ps2_cds::load_labels).unwrap_or_default();
+    let compiled = if path.as_os_str() == "-" {
+        // An editor's unsaved text: includes are relative to the working folder.
+        use std::io::Read;
+        let mut source = String::new();
+        std::io::stdin()
+            .read_to_string(&mut source)
+            .map_err(|e| format!("reading standard input: {e}"))?;
+        let options = ps2_cds::Options { base_dir: std::env::current_dir().ok(), labels };
+        ps2_cds::compile(&source, &options)
+    } else {
+        ps2_cds::compile_file(path, labels).map_err(|e| format!("{}: {e}", path.display()))?
+    };
+    if json {
+        let mut value = compiled.to_json();
+        if !compile {
+            for key in ["codes", "words", "sidecars"] {
+                value.as_object_mut().expect("an object").remove(key);
+            }
+        }
+        println!("{value}");
+    } else {
+        for d in &compiled.diagnostics {
+            let severity = match d.severity {
+                ps2_cds::Severity::Error => "error",
+                ps2_cds::Severity::Warning => "warning",
+            };
+            let code = d.code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
+            eprintln!(
+                "{}:{}:{}: {severity}{code}: {}",
+                path.display(),
+                d.line,
+                d.column,
+                d.message
+            );
+        }
+        if compile {
+            print!("{}", compiled.code_text());
+        }
+    }
+    if compiled.has_errors() {
+        return Err(format!("{} has errors", path.display()));
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), String> {
     if let Command::BenchGs { trace } = &args.command {
         match trace {
@@ -53,9 +184,33 @@ fn run(args: &Args) -> Result<(), String> {
         bench_vu(args.steps);
         return Ok(());
     }
+    if let Command::HardwareMap { out } = &args.command {
+        let json = hardware_map::json();
+        return match out {
+            Some(path) => {
+                std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            None => {
+                print!("{json}");
+                Ok(())
+            }
+        };
+    }
+    if let Command::Asm { lines, at, iop } = &args.command {
+        return assemble(lines, *at, *iop);
+    }
+    if let Command::Disasm { path, at, offset, length, json } = &args.command {
+        return disassemble_file(path, *at, *offset, *length, *json);
+    }
+    if let Command::Cds { compile, path, json, labels } = &args.command {
+        return cds(*compile, path, *json, labels.as_deref());
+    }
     // Standard output belongs to the MCP protocol: print nothing else.
     if let Command::Mcp { attach, readonly } = &args.command {
         return debugging::run_mcp(attach, *readonly);
+    }
+    if let Command::Online { settings } = &args.command {
+        return online::run_standalone(settings.as_deref());
     }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
@@ -71,7 +226,14 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
-        Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
+        Command::BenchGs { .. }
+        | Command::BenchVu
+        | Command::HardwareMap { .. }
+        | Command::Mcp { .. }
+        | Command::Asm { .. }
+        | Command::Disasm { .. }
+        | Command::Cds { .. }
+        | Command::Online { .. } => {
             unreachable!("handled above")
         }
     };
@@ -113,19 +275,35 @@ fn run(args: &Args) -> Result<(), String> {
             .set_renderer(|cpu| Ok::<_, std::convert::Infallible>(threaded(Box::new(cpu))));
         let Ok(()) = made;
     }
-    if let Some(path) = &args.memcard {
-        system.bus.sio2.insert_memcard(0, load_memcard(path)?);
+    for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
+        if let Some(path) = card {
+            system.bus.sio2.insert_memcard(port, load_memcard(path)?);
+        }
     }
     if let Some(path) = &args.nvram {
         load_nvram(&mut system, path)?;
     }
+    let mut online = None;
     if args.network {
         let config = ps2_net::Config::default();
-        let backend = ps2_net::Sockets::start(config)
+        let services = if args.online {
+            let (servers, services) =
+                online::start_in_emulator(args.online_settings.as_deref(), config.gateway)?;
+            online = Some(servers);
+            services
+        } else {
+            ps2_net::Services::default()
+        };
+        let backend = ps2_net::Sockets::start_with(config, services)
             .map_err(|e| format!("cannot start the network: {e}"))?;
         system.bus.dev9.attach(Box::new(backend));
         let mac = system.bus.dev9.mac().map(|b| format!("{b:02x}")).join(":");
         println!("network: adapter {mac}, NAT gateway {} (PS2 {})", config.gateway, config.ps2);
+    }
+    if let Some(path) = &args.hdd {
+        let ata = ps2_dev9::Ata::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("hard disk {}: {} MiB", path.display(), ata.size() >> 20);
+        system.bus.dev9.insert_hdd(ata);
     }
     if let Some(path) = &args.disc {
         let disc = Disc::open_iso(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -138,17 +316,43 @@ fn run(args: &Args) -> Result<(), String> {
             disc.boot_path().unwrap_or("(no SYSTEM.CNF)")
         );
         system.bus.cdvd.insert_disc(disc);
+        if args.fast_boot {
+            if system.enable_fast_boot() {
+                println!("fast boot: the game starts where the BIOS would start OSDSYS");
+            } else {
+                println!("fast boot: not a PS2 disc; the BIOS boots as usual");
+            }
+        }
     }
     let session = match args.debug_server {
-        Some(addr) => Some(debugging::start(addr, args.mcp_http)?),
+        Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
         None => None,
     };
+    // With a debug server, clients may swap memory cards: each card is saved
+    // to its own file on exit, not the slot-1 card to --memcard's.
+    if let (Some(session), Some(servers)) = (&session, &online) {
+        debugging::set_online(session, std::sync::Arc::clone(servers));
+    }
+    let memcards = session.as_ref().map(debugging::memcard_paths);
+    if let Some(paths) = &memcards {
+        for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
+            if let Some(path) = card {
+                debugging::set_memcard_path(paths, port, path);
+            }
+        }
+    }
     if args.window {
         let name = match &args.command {
             Command::Bios { path } | Command::Elf { path, .. } => path.file_name(),
-            Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. } => {
-                None
-            }
+            Command::Bench
+            | Command::BenchGs { .. }
+            | Command::BenchVu
+            | Command::HardwareMap { .. }
+            | Command::Mcp { .. }
+            | Command::Asm { .. }
+            | Command::Disasm { .. }
+            | Command::Cds { .. }
+            | Command::Online { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let outcome = window::run(system, args.steps, &name, session)?;
@@ -169,8 +373,15 @@ fn run(args: &Args) -> Result<(), String> {
     } else {
         execute(&mut system, args);
     }
-    if let Some(path) = &args.memcard {
-        save_memcard(&system, path)?;
+    match &memcards {
+        Some(paths) => debugging::save_memcards(&mut system, paths)?,
+        None => {
+            for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
+                if let Some(path) = card {
+                    save_memcard(&mut system, port, path)?;
+                }
+            }
+        }
     }
     if let Some(path) = &args.nvram {
         save_if_changed(path, system.bus.cdvd.nvram.data(), "NVRAM")?;
@@ -258,8 +469,17 @@ fn save_screenshot(system: &mut System, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads a memory card image, or starts a blank card if the file is absent.
+/// Loads a memory card image, or builds the card a folder holds (as PCSX2's
+/// folder cards), or starts a blank card if the file is absent.
 fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
+    if path.is_dir() {
+        let loaded =
+            ps2_sio2::folder::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for save in &loaded.skipped {
+            println!("memory card folder {}: {save} does not fit on the card", path.display());
+        }
+        return Ok(loaded.card);
+    }
     match std::fs::read(path) {
         Ok(image) => MemoryCard::from_image(image).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -270,9 +490,16 @@ fn load_memcard(path: &Path) -> Result<MemoryCard, String> {
     }
 }
 
-/// Writes the slot 1 card back if its contents changed.
-fn save_memcard(system: &System, path: &Path) -> Result<(), String> {
-    let Some(card) = system.bus.sio2.memcard(0) else { return Ok(()) };
+/// Writes the card in `port` back if its contents changed (a folder card's
+/// saves into its folder).
+fn save_memcard(system: &mut System, port: usize, path: &Path) -> Result<(), String> {
+    let Some(card) = system.bus.sio2.memcard_mut(port) else { return Ok(()) };
+    if card.folder_saves().is_some() {
+        if ps2_sio2::folder::save(path, card).map_err(|e| format!("{}: {e}", path.display()))? {
+            println!("memory card saved to {}", path.display());
+        }
+        return Ok(());
+    }
     save_if_changed(path, card.image(), "memory card")
 }
 

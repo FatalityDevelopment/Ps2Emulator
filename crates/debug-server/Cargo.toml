@@ -9,12 +9,16 @@ repository.workspace = true
 
 [dependencies]
 ps2-analysis = { path = "../analysis" }
+ps2-cdvd = { path = "../cdvd" }
 ps2-debug = { path = "../debug" }
 ps2-dev9 = { path = "../dev9" }
+ps2-net = { path = "../net" }
+ps2-online = { path = "../online" }
 ps2-ee = { path = "../ee" }
 ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }
 prost = "0.14"
+regex = "1"
 tonic = "0.14"
 tonic-prost = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }

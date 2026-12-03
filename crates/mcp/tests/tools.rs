@@ -341,18 +341,27 @@ async fn capture_shows_frames_and_their_bytes() {
     frame.extend([0x04, 0xd2, 0x00, 0x35, 0x00, 0x08, 0x00, 0x00]);
     let url = format!("http://{}", emulator.addr);
     let sent = frame.clone();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    // Sent again and again until the capture ends: under load the capture may start late, after a single
+    // frame would have gone by. Only the first frame captured is checked.
     let inject = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let mut network =
             ps2_debug_server::proto::network_client::NetworkClient::connect(url).await.unwrap();
-        let request = ps2_debug_server::proto::InjectRequest {
-            direction: ps2_debug_server::proto::NetDirection::NetTx.into(),
-            frame: sent,
-        };
-        assert!(network.inject(request).await.unwrap().into_inner().accepted);
+        loop {
+            let request = ps2_debug_server::proto::InjectRequest {
+                direction: ps2_debug_server::proto::NetDirection::NetTx.into(),
+                frame: sent.clone(),
+            };
+            assert!(network.inject(request).await.unwrap().into_inner().accepted);
+            tokio::select! {
+                _ = &mut stopped => break,
+                () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+        }
     });
     let (text, error) =
         call(&client, "ps2_capture", json!({ "seconds": 1.0, "bytes": true })).await;
+    let _ = stop.send(());
     inject.await.unwrap();
     assert!(!error, "{text}");
     let mut lines = text.lines();
@@ -362,4 +371,46 @@ async fn capture_shows_frames_and_their_bytes() {
     let data = base64::engine::general_purpose::STANDARD.encode(&frame);
     assert_eq!(lines.next().map(str::trim), Some(data.as_str()), "{text}");
     client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assembling_and_scripts() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+    let (text, error) = call(
+        &client,
+        "ps2_asm",
+        json!({ "source": "addiu v0, zero, 5\nj 0x100000", "at": "0x100000" }),
+    )
+    .await;
+    assert!(!error && text.starts_with("00100000  24020005  addiu"), "{text}");
+    assert!(text.contains("00100004  08040000"), "{text}");
+
+    let (text, error) =
+        call(&client, "ps2_cds_compile", json!({ "source": "address $00100000\nli q9, 1" })).await;
+    assert!(error && text.contains("2:4: error CDS0013: unrecognized GPR register 'q9'"), "{text}");
+
+    let failing = "assert mem[$00100000] == $DEADBEEF\naddress $00100000\nnop\n";
+    let (text, error) = call(&client, "ps2_cds_apply", json!({ "source": failing })).await;
+    assert!(error && text.contains("failed (it holds"), "{text}");
+
+    let script = "address $00100000\nli v0, 5\nfreeze $00100010 = $7\nlog \"on\"\n";
+    let (text, error) =
+        call(&client, "ps2_cds_apply", json!({ "source": script, "name": "t", "mode": "write" }))
+            .await;
+    assert!(!error, "{text}");
+    assert!(text.contains("wrote 4 bytes at 00100000"), "{text}");
+    assert!(text.contains("patch \"t\": on, 1 rows") && text.contains("line 4: on"), "{text}");
+    let (text, _) =
+        call(&client, "ps2_read_memory", json!({ "address": "0x100000", "length": 4 })).await;
+    assert!(text.contains("05 00 02 24"), "{text}");
+    call(&client, "ps2_remove_patch", json!({ "name": "t" })).await;
+    client.cancel().await.unwrap();
+
+    let readonly = self::client(&emulator.addr, true).await;
+    let names: Vec<String> =
+        readonly.list_all_tools().await.unwrap().into_iter().map(|t| t.name.into_owned()).collect();
+    assert!(names.iter().any(|n| n == "ps2_cds_compile") && names.iter().any(|n| n == "ps2_asm"));
+    assert!(!names.iter().any(|n| n == "ps2_cds_apply"));
+    readonly.cancel().await.unwrap();
 }

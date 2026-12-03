@@ -4,9 +4,10 @@
 //! `CHCR` `0x0100_0201` moves IOP RAM to the device, `0x0100_0200` the
 //! other way, `BCR` blocks × words (32-bit). A channel serving the SMAP
 //! completes at once (its FIFOs take a whole block); one routed to the
-//! hard disk, which is not modelled, never does. Received frames move from the
-//! network backend into the adapter at the same point, and a raised DEV9
-//! cause interrupts the IOP.
+//! hard disk completes once its bytes have all passed through the SPEED's
+//! FIFO, which may take until the drive has the data (with no drive, never).
+//! Received frames move from the network backend into the adapter at the
+//! same point, and a raised DEV9 cause interrupts the IOP.
 
 use crate::{System, iop_intc::IopInterrupt};
 
@@ -34,11 +35,19 @@ impl System {
             let channel = &bus.iop_dma.channels[CHANNEL];
             let (madr, chcr) = (channel.madr, channel.chcr);
             let bytes = 4 * (channel.bcr >> 16) as usize * (channel.bcr & 0xffff) as usize;
-            let complete = match chcr {
+            // Only the start, direction and busy bits count (PCSX2's
+            // `psxDma8` masks the same way): dev9.irx starts its transfers
+            // with bit 30 set too (0x4100_0200 | direction).
+            let complete = match chcr & CHCR_WRITE {
                 CHCR_WRITE => {
-                    let data: Vec<u8> = (0..bytes as u32)
-                        .map(|k| bus.iop_ram.read::<1>(madr.wrapping_add(k))[0])
-                        .collect();
+                    // A hard disk transfer under way already holds its bytes.
+                    let data: Vec<u8> = if bus.dev9.dma_wants_data() {
+                        (0..bytes as u32)
+                            .map(|k| bus.iop_ram.read::<1>(madr.wrapping_add(k))[0])
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     bus.dev9.dma_write(&data)
                 }
                 CHCR_READ => {

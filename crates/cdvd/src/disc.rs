@@ -140,6 +140,19 @@ impl Disc {
         self.boot_path.as_deref()
     }
 
+    /// The disc's serial ("SCUS-97275"), from the executable's name
+    /// (`SCUS_972.75`), when it is named that way.
+    pub fn serial(&self) -> Option<String> {
+        self.boot_path.as_deref().and_then(serial_of)
+    }
+
+    /// A file in the disc's root directory (case-insensitive, `;1` ignored),
+    /// or `None` when it is not there or the disc is not ISO 9660.
+    /// Files up to 32 MiB (main RAM) are read.
+    pub fn read_root_file(&mut self, name: &str) -> Option<Vec<u8>> {
+        crate::iso9660::read_file_up_to(self.source.as_mut(), name, 32 << 20)
+    }
+
     /// First sector of layer 1 on a dual-layer DVD (`None`: single layer).
     pub fn layer1_start(&self) -> Option<u32> {
         self.layer1_start
@@ -154,6 +167,20 @@ impl Disc {
     pub fn read_sector(&mut self, lsn: u32, out: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
         self.source.read_sector(lsn, out)
     }
+}
+
+/// The serial an executable's path names: `cdrom0:\\SCUS_972.75;1` is
+/// SCUS-97275 (four letters, then the digits without the dot).
+fn serial_of(path: &str) -> Option<String> {
+    let name = path.rsplit(['\\', '/', ':']).next()?;
+    let name = name.split(';').next()?;
+    let (prefix, number) = name.split_once(['_', '-'])?;
+    let digits: String = number.chars().filter(|&c| c != '.').collect();
+    let valid = prefix.len() == 4
+        && prefix.chars().all(|c| c.is_ascii_alphabetic())
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit());
+    valid.then(|| format!("{}-{digits}", prefix.to_ascii_uppercase()))
 }
 
 /// Finds `KEY = value` in a `SYSTEM.CNF`.
@@ -210,6 +237,7 @@ pub(crate) mod tests {
         let cd = Disc::new(Box::new(MemoryImage(iso_with(&[("SYSTEM.CNF", cnf)], 64))));
         assert_eq!(cd.kind(), DiscType::Ps2Cd);
         assert_eq!(cd.boot_path(), Some("cdrom0:\\SLUS_123.45;1"));
+        assert_eq!(cd.serial().as_deref(), Some("SLUS-12345"));
 
         let ps1 = Disc::new(Box::new(MemoryImage(iso_with(
             &[("SYSTEM.CNF", b"BOOT = cdrom:\\SCUS_944.55;1\r\n")],
@@ -219,6 +247,15 @@ pub(crate) mod tests {
 
         let blank = Disc::new(Box::new(MemoryImage(vec![0; 64 * SECTOR_SIZE])));
         assert_eq!(blank.kind(), DiscType::Unknown);
+        assert_eq!(blank.serial(), None);
+    }
+
+    #[test]
+    fn serials_come_from_the_executable_name() {
+        assert_eq!(serial_of("cdrom0:\\SCUS_972.75;1").as_deref(), Some("SCUS-97275"));
+        assert_eq!(serial_of("cdrom:\\SLES_503.30;1").as_deref(), Some("SLES-50330"));
+        assert_eq!(serial_of("cdrom0:\\GAME.ELF;1"), None);
+        assert_eq!(serial_of("cdrom0:\\DATA\\MAIN_01.ELF;1"), None, "MAIN is a name, not a prefix");
     }
 
     /// A source that reports a DVD-sized disc but serves a small image.

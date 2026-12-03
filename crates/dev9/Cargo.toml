@@ -1,6 +1,6 @@
 [package]
 name = "ps2-dev9"
-description = "DEV9 expansion device (SPEED) and network adapter (SMAP) for the PS2 emulator"
+description = "DEV9 expansion device (SPEED), network adapter (SMAP) and ATA hard disk for the PS2 emulator"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

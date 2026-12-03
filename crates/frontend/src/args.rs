@@ -7,15 +7,29 @@ use crate::input::Press;
 pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
+            [--memcard2 <card.ps2>] [--network] [--online [--online-settings <file.json>]]
+            [--hdd <image.raw>] [--fast-boot]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
-            [--debug-server <port | address:port> [--mcp [--readonly]]]
+            [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
             [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 mcp   [--attach <address:port>] [--readonly]
+  ps2 online [<settings.json>]   run the private online servers (DNS, DNAS, patch, MUIS, MAS,
+            MLS, NAT, DME) for real consoles on the network, until stopped
   ps2 bench [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
   ps2 bench-vu [--steps N]
+  ps2 hardware-map [<out.json>]   the device register map, for console packs
+  ps2 asm   [<line>...] [--at <address>] [--iop]   assemble lines (or standard input), with
+            Code Designer's syntax and labels; prints address, word and disassembly
+  ps2 disasm <file> [--at <address>] [--offset <hex>] [--length <hex>] [--json]   disassemble a
+            memory dump's words (EE and IOP code) as if they were at <address> (default:
+            the offset); --json prints [{\"address\", \"word\", \"text\"}] for Code Designer Studio
+  ps2 cds   check|compile <script.cds> [--json] [--labels <dir>]   compile a Code Designer
+            Script: diagnostics, and with compile its codes; --labels names a folder of
+            label sets (Studio's labels/<serial>) whose names :refs may use; <script.cds>
+            `-` reads standard input, its includes relative to the working folder
 
 options:
   --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
@@ -23,7 +37,9 @@ options:
                      the REPL's `gsdump`, replays of it, default 3), programs to run for
                      bench-vu (default: 2000)
   --trace N          print the last N executed instructions when execution stops
-  --memcard <path>   memory card image for slot 1; created blank if missing, saved on exit
+  --memcard <path>   memory card image (or a folder of saves, as PCSX2's folder cards) for
+                     slot 1; created blank if missing, saved on exit
+  --memcard2 <path>  the same for slot 2
   --nvram <path>     MechaCon NVRAM (BIOS settings: language, time zone...); created with
                      defaults if missing, saved on exit
   --disc <path>      ISO disc image to insert into the drive
@@ -49,11 +65,24 @@ options:
                      serve the ps2debug protocol (proto/ps2debug.proto) to remote
                      debuggers; a bare port listens on 127.0.0.1. Runs until stopped
                      (or N steps). Off by default: without it nothing is served
+  --port-file <path> with --debug-server: once listening, write the port, process id and
+                     protocols served to <path> as JSON, so a launcher can pass port 0 and
+                     learn the port (the server speaks ps2debug and the Console Debug Protocol)
   --mcp              with --debug-server: also serve the MCP tools over streamable HTTP
                      at http://<address:port>/mcp, for MCP hosts that connect to a URL
+  --fast-boot        with --disc: skip the BIOS logo and browser and start the game (the
+                     BIOS still boots the kernels; its start of OSDSYS starts the game)
   --network          connect the network adapter (DEV9) through a user-mode NAT: DHCP
                      gives the PS2 192.0.2.100, DNS and the internet are reached through
-                     host sockets, and the gateway 192.0.2.1 is the host's loopback";
+                     host sockets, and the gateway 192.0.2.1 is the host's loopback
+  --online           run the private online servers (DNAS and the Medius servers SOCOM II
+                     and other games use) inside the emulator and lead the console to them
+                     through the network adapter's gateway; implies --network
+  --online-settings <path>  the online servers' settings (JSON, camelCase fields; anything
+                     missing keeps its default). debugApiPort 10090 starts the debug
+                     API on 127.0.0.1 that Code Designer's bot and lobby scripts call
+  --hdd <path>       put a hard disk on the network adapter: a raw image (as PCSX2's
+                     DEV9hdd.raw), read and written in place";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -72,10 +101,43 @@ pub(crate) enum Command {
     },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
+    /// The device register map as JSON, to `out` or standard output.
+    HardwareMap {
+        out: Option<PathBuf>,
+    },
     /// An MCP server on stdio, driving the debug server at `attach`.
     Mcp {
         attach: String,
         readonly: bool,
+    },
+    /// Assembles `lines` (standard input when empty) from `at`, for the IOP
+    /// with `iop`.
+    Asm {
+        lines: Vec<String>,
+        at: u32,
+        iop: bool,
+    },
+    /// Compiles a CDS script: `check` reports its diagnostics, `compile`
+    /// its codes too; as JSON with `json`. `labels` is a folder of label
+    /// sets its `:refs` may name.
+    Cds {
+        compile: bool,
+        path: PathBuf,
+        json: bool,
+        labels: Option<PathBuf>,
+    },
+    /// Disassembles the words of a file from `offset` (`length` bytes, or to
+    /// its end) as if they were at `at` (default: the offset).
+    Disasm {
+        path: PathBuf,
+        at: Option<u32>,
+        offset: u64,
+        length: Option<u64>,
+        json: bool,
+    },
+    /// The online servers for real consoles, with these settings.
+    Online {
+        settings: Option<PathBuf>,
     },
 }
 
@@ -95,6 +157,8 @@ pub(crate) struct Args {
     pub(crate) steps: u64,
     pub(crate) trace: usize,
     pub(crate) memcard: Option<PathBuf>,
+    /// `--memcard2`: the card in slot 2.
+    pub(crate) memcard2: Option<PathBuf>,
     pub(crate) nvram: Option<PathBuf>,
     pub(crate) disc: Option<PathBuf>,
     pub(crate) screenshot: Option<PathBuf>,
@@ -113,10 +177,20 @@ pub(crate) struct Args {
     pub(crate) renderer: RendererChoice,
     /// `--debug-server`: where to serve the debug protocol.
     pub(crate) debug_server: Option<SocketAddr>,
+    /// `--port-file`: where to write the debug server's port once listening.
+    pub(crate) port_file: Option<PathBuf>,
     /// `--mcp`: serve the MCP tools over HTTP too; `Some(readonly)`.
     pub(crate) mcp_http: Option<bool>,
     /// `--network`: attach the network adapter.
     pub(crate) network: bool,
+    /// `--online`: run the online servers behind the network's gateway.
+    pub(crate) online: bool,
+    /// `--online-settings`: their settings file.
+    pub(crate) online_settings: Option<PathBuf>,
+    /// `--fast-boot`: start the disc's game without the BIOS screens.
+    pub(crate) fast_boot: bool,
+    /// `--hdd`: the hard disk image on the network adapter.
+    pub(crate) hdd: Option<PathBuf>,
 }
 
 impl Args {
@@ -147,8 +221,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut debug_server = None;
+    let mut port_file = None;
     let (mut attach, mut readonly, mut mcp) = (None, false, false);
     let mut network = false;
+    let (mut online, mut online_settings) = (false, None);
+    let mut fast_boot = false;
+    let mut hdd = None;
+    let mut memcard2 = None;
+    let (mut at, mut iop) = (None, false);
+    let (mut json, mut labels) = (false, None);
+    let (mut offset, mut length) = (None, None);
 
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
@@ -157,6 +239,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--trace" => trace = number(&value("--trace")?)? as usize,
             "--bios" => bios = Some(PathBuf::from(value("--bios")?)),
             "--memcard" => memcard = Some(PathBuf::from(value("--memcard")?)),
+            "--memcard2" => memcard2 = Some(PathBuf::from(value("--memcard2")?)),
             "--nvram" => nvram = Some(PathBuf::from(value("--nvram")?)),
             "--disc" => disc = Some(PathBuf::from(value("--disc")?)),
             "--screenshot" => screenshot = Some(PathBuf::from(value("--screenshot")?)),
@@ -173,6 +256,18 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
             "--network" => network = true,
+            "--online" => online = true,
+            "--online-settings" => {
+                online_settings = Some(PathBuf::from(value("--online-settings")?));
+            }
+            "--fast-boot" => fast_boot = true,
+            "--hdd" => hdd = Some(PathBuf::from(value("--hdd")?)),
+            "--at" => at = Some(hex_address(&value("--at")?)?),
+            "--iop" => iop = true,
+            "--json" => json = true,
+            "--offset" => offset = Some(u64::from(hex_address(&value("--offset")?)?)),
+            "--length" => length = Some(u64::from(hex_address(&value("--length")?)?)),
+            "--labels" => labels = Some(PathBuf::from(value("--labels")?)),
             "--renderer" => {
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
@@ -184,6 +279,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--readonly" => readonly = true,
             "--mcp" => mcp = true,
             "--debug-server" => debug_server = Some(server_address(&value("--debug-server")?)?),
+            "--port-file" => port_file = Some(PathBuf::from(value("--port-file")?)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),
         }
@@ -200,15 +296,60 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             (Command::BenchGs { trace }, steps)
         }
         "bench-vu" => (Command::BenchVu, 2000),
+        "hardware-map" => (Command::HardwareMap { out: positional.pop() }, 0),
         "mcp" => {
             let attach = attach.take().unwrap_or_else(|| crate::debugging::DEFAULT_ATTACH.into());
             (Command::Mcp { attach, readonly }, 0)
         }
+        "asm" => {
+            let lines = positional.drain(..).map(|p| p.to_string_lossy().into_owned()).collect();
+            (Command::Asm { lines, at: at.take().unwrap_or(0), iop }, 0)
+        }
+        "cds" => {
+            if positional.len() != 2 {
+                return Err("usage: ps2 cds check|compile <file> [--json] [--labels <dir>]".into());
+            }
+            let path = positional.pop().expect("two arguments");
+            let compile = match positional.pop().expect("two arguments").to_str() {
+                Some("check") => false,
+                Some("compile") => true,
+                _ => return Err("`cds` is `cds check <file>` or `cds compile <file>`".into()),
+            };
+            (Command::Cds { compile, path, json, labels: labels.take() }, 0)
+        }
+        "disasm" => {
+            let path = path()?;
+            let disasm = Command::Disasm {
+                path,
+                at: at.take(),
+                offset: offset.take().unwrap_or(0),
+                length: length.take(),
+                json,
+            };
+            (disasm, 0)
+        }
+        "online" => (Command::Online { settings: positional.pop() }, 0),
         other => return Err(format!("unknown command `{other}`")),
     };
+    let is_disasm = matches!(command, Command::Disasm { .. });
+    if json && !is_disasm && !matches!(command, Command::Cds { .. }) {
+        return Err("--json works with `cds` and `disasm`".into());
+    }
+    if labels.is_some() && !matches!(command, Command::Cds { .. }) {
+        return Err("--labels works with `cds`".into());
+    }
+    if (at.is_some() || iop) && !matches!(command, Command::Asm { .. }) {
+        return Err("--at works with `asm` and `disasm`, --iop with `asm`".into());
+    }
+    if (offset.is_some() || length.is_some()) && !is_disasm {
+        return Err("--offset and --length work with `disasm`".into());
+    }
     let is_mcp = matches!(command, Command::Mcp { .. });
     if attach.is_some() && !is_mcp {
         return Err("--attach works with `mcp`".into());
+    }
+    if port_file.is_some() && debug_server.is_none() {
+        return Err("--port-file works with --debug-server".into());
     }
     if mcp && debug_server.is_none() {
         return Err("--mcp works with --debug-server".into());
@@ -250,6 +391,18 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if network && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
         return Err("--network works with `bios` and `elf`".into());
     }
+    if online && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--online works with `bios` and `elf`".into());
+    }
+    if online_settings.is_some() && !online {
+        return Err("--online-settings works with --online".into());
+    }
+    if fast_boot && !matches!(command, Command::Bios { .. }) {
+        return Err("--fast-boot works with `bios` (and --disc)".into());
+    }
+    if hdd.is_some() && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--hdd works with `bios` and `elf`".into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
@@ -261,6 +414,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         steps,
         trace,
         memcard,
+        memcard2,
         nvram,
         disc,
         screenshot,
@@ -272,8 +426,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         gs_inline,
         renderer,
         debug_server,
+        port_file,
         mcp_http: mcp.then_some(readonly),
-        network,
+        network: network || online,
+        online,
+        online_settings,
+        fast_boot,
+        hdd,
     })
 }
 
@@ -288,6 +447,12 @@ fn server_address(text: &str) -> Result<SocketAddr, String> {
 
 /// A count; `_` separators and the suffixes `k`, `m` and `g` (thousands,
 /// millions, billions) are accepted.
+/// An address in hex, with or without 0x (`--at 0x00100000`).
+fn hex_address(text: &str) -> Result<u32, String> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    u32::from_str_radix(digits, 16).map_err(|_| format!("`{text}` is not a hex address"))
+}
+
 pub(crate) fn number(text: &str) -> Result<u64, String> {
     let digits = text.replace('_', "").to_ascii_lowercase();
     let (digits, scale) = match digits.chars().last() {
@@ -321,6 +486,7 @@ mod tests {
                 steps: 1000,
                 trace: 5,
                 memcard: None,
+                memcard2: None,
                 nvram: None,
                 disc: None,
                 screenshot: None,
@@ -332,8 +498,13 @@ mod tests {
                 gs_inline: false,
                 renderer: RendererChoice::Default,
                 debug_server: None,
+                port_file: None,
                 mcp_http: None,
                 network: false,
+                online: false,
+                online_settings: None,
+                fast_boot: false,
+                hdd: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -344,8 +515,26 @@ mod tests {
         assert_eq!(parse_str("bench-gs").unwrap().steps, 100);
         let args = parse_str("bios b.bin --memcard card.ps2").unwrap();
         assert_eq!(args.memcard, Some("card.ps2".into()));
+        let args = parse_str("bios b.bin --memcard2 Mcd002.ps2").unwrap();
+        assert_eq!(args.memcard2, Some("Mcd002.ps2".into()));
         assert_eq!(parse_str("bios b.bin --nvram b.nvm").unwrap().nvram, Some("b.nvm".into()));
         assert_eq!(parse_str("bios b.bin --disc game.iso").unwrap().disc, Some("game.iso".into()));
+        assert_eq!(
+            parse_str("disasm ram.bin --at 0x100000 --offset 100000 --length 4000 --json")
+                .unwrap()
+                .command,
+            Command::Disasm {
+                path: "ram.bin".into(),
+                at: Some(0x10_0000),
+                offset: 0x10_0000,
+                length: Some(0x4000),
+                json: true,
+            }
+        );
+        assert!(parse_str("disasm").is_err());
+        assert!(parse_str("disasm ram.bin --iop").is_err());
+        assert!(parse_str("bios b.bin --offset 4").is_err());
+        assert!(parse_str("bios b.bin --json").is_err());
     }
 
     #[test]
@@ -369,10 +558,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_cds_command() {
+        let args = parse_str("cds compile mod.cds --json --labels labels/SCUS-97275").unwrap();
+        assert_eq!(
+            args.command,
+            Command::Cds {
+                compile: true,
+                path: "mod.cds".into(),
+                json: true,
+                labels: Some("labels/SCUS-97275".into()),
+            }
+        );
+        let check = parse_str("cds check mod.cds").unwrap();
+        assert!(matches!(check.command, Command::Cds { compile: false, json: false, .. }));
+        assert!(parse_str("cds build mod.cds").is_err());
+        assert!(parse_str("cds mod.cds").is_err());
+        assert!(parse_str("bench --json").is_err());
+    }
+
+    #[test]
     fn parses_the_network_option() {
         assert!(!parse_str("bios b.bin").unwrap().network);
         assert!(parse_str("bios b.bin --network").unwrap().network);
         assert!(parse_str("bench --network").is_err());
+        let online = parse_str("bios b.bin --online --online-settings s.json").unwrap();
+        assert!(online.online && online.network, "--online implies --network");
+        assert_eq!(online.online_settings, Some(PathBuf::from("s.json")));
+        assert!(parse_str("bios b.bin --online-settings s.json").is_err());
+        assert_eq!(
+            parse_str("online s.json").unwrap().command,
+            Command::Online { settings: Some(PathBuf::from("s.json")) }
+        );
+        assert_eq!(parse_str("bios b.bin --hdd d.raw").unwrap().hdd, Some("d.raw".into()));
+        assert!(parse_str("bench --hdd d.raw").is_err());
+        assert!(parse_str("bios b.bin --disc g.iso --fast-boot").unwrap().fast_boot);
+        assert!(!parse_str("bios b.bin").unwrap().fast_boot);
+        assert!(parse_str("elf g.elf --fast-boot").is_err());
     }
 
     #[test]
@@ -395,6 +616,11 @@ mod tests {
         assert!(!parse_str("bench-gs t.gstrace").unwrap().wants_gpu());
         assert!(!parse_str("bench").unwrap().wants_gpu());
         assert!(!parse_str("bench-vu").unwrap().wants_gpu());
+        assert_eq!(
+            parse_str("hardware-map map.json").unwrap().command,
+            Command::HardwareMap { out: Some("map.json".into()) }
+        );
+        assert_eq!(parse_str("hardware-map").unwrap().command, Command::HardwareMap { out: None });
     }
 
     #[test]
@@ -409,6 +635,11 @@ mod tests {
         assert!(parse_str("bios b.bin --debug-server 1 --trace 5").is_err());
         assert!(parse_str("bench --debug-server 1").is_err());
         assert_eq!(args.mcp_http, None);
+        assert_eq!(args.port_file, None);
+        let args = parse_str("bios b.bin --debug-server 0 --port-file p.json").unwrap();
+        assert_eq!(args.debug_server, Some("127.0.0.1:0".parse().unwrap()));
+        assert_eq!(args.port_file, Some(PathBuf::from("p.json")));
+        assert!(parse_str("bios b.bin --port-file p.json").is_err());
     }
 
     #[test]

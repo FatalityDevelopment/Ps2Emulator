@@ -19,11 +19,13 @@
 //! frames, emulation never waits for it).
 
 mod analysis;
+mod cdp;
 mod convert;
 mod devices;
 mod hints;
 mod host;
 mod network;
+mod online;
 mod search;
 mod server;
 mod service;
@@ -37,6 +39,14 @@ pub mod proto {
     tonic::include_proto!("ps2debug.v1");
 }
 
+/// Types and services generated from `proto/consoledbg/v1`, the Console
+/// Debug Protocol (CDP) every emulator Code Designer Studio drives speaks.
+#[allow(missing_docs, unreachable_pub, clippy::all)]
+pub mod cdp_proto {
+    tonic::include_proto!("consoledbg.v1");
+}
+
+pub use cdp::storage::{MemcardPaths, save_card};
 pub use server::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Server};
 pub use session::Session;
 pub use transport::{ExtraRoutes, Transport, TransportError, connect_lazy};

@@ -37,6 +37,16 @@ fn is_pvd(sector: &[u8; SECTOR_SIZE]) -> bool {
 /// Reads `name` (case-insensitive, version suffix ignored) from the root
 /// directory, or `None` if the image is not ISO 9660 or lacks the file.
 pub(crate) fn read_file(source: &mut dyn SectorSource, name: &str) -> Option<Vec<u8>> {
+    read_file_up_to(source, name, MAX_FILE_SIZE)
+}
+
+/// [`read_file`] for files up to `max` bytes (an executable, not a
+/// `SYSTEM.CNF`).
+pub(crate) fn read_file_up_to(
+    source: &mut dyn SectorSource,
+    name: &str,
+    max: u32,
+) -> Option<Vec<u8>> {
     let mut sector = [0u8; SECTOR_SIZE];
     source.read_sector(PVD_SECTOR, &mut sector).ok()?;
     if !is_pvd(&sector) {
@@ -44,7 +54,7 @@ pub(crate) fn read_file(source: &mut dyn SectorSource, name: &str) -> Option<Vec
     }
     let (root_lba, root_size) = extent(&sector[ROOT_RECORD..])?;
     let (lba, size) = find_in_directory(source, root_lba, root_size, name)?;
-    if size > MAX_FILE_SIZE {
+    if size > max {
         return None;
     }
     let mut data = Vec::with_capacity(size as usize);
