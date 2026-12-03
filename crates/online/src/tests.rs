@@ -418,11 +418,18 @@ fn the_debug_api_drives_the_lobby_and_a_game() {
     guest.send(rt::CLIENT_APP_SINGLE, vec![5, 0, 0xAA, 0xBB]);
     host.send(rt::CLIENT_APP_BROADCAST, vec![0x01]);
     guest.expect(rt::CLIENT_APP_SINGLE);
+    // The two come in on different connections, so in either order, and the guest's may still be on its way.
+    for _ in 0..100 {
+        if get("/fake/inbox").1.lines().count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let inbox = get(&format!("/fake/inbox?world={world}&clear=1")).1;
     let lines: Vec<&str> = inbox.lines().collect();
     assert_eq!(lines.len(), 2, "{inbox}");
-    assert!(lines[0].ends_with(" 1->5 [2] AABB"), "{inbox}");
-    assert!(lines[1].ends_with(" 0->-1 [1] 01"), "{inbox}");
+    assert!(lines.iter().any(|l| l.ends_with(" 1->5 [2] AABB")), "{inbox}");
+    assert!(lines.iter().any(|l| l.ends_with(" 0->-1 [1] 01")), "{inbox}");
     assert_eq!(get("/fake/inbox").1, "(empty)");
     assert!(get("/app?from=5&hex=00160564").1.starts_with("app payload from 5 relayed to 2"));
     for console in [&mut host, &mut guest] {
