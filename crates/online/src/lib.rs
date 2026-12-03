@@ -326,7 +326,7 @@ impl Online {
             "TCP",
             port,
         );
-        if port == 0 {
+        if !shared.config.debug_api_enabled || port == 0 {
             probe.set_state(State::Disabled);
             return;
         }

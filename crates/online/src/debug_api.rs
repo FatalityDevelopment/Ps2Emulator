@@ -1,8 +1,9 @@
 //! The debug API: plain HTTP on `127.0.0.1:<debugApiPort>` for testing
 //! lobby and game mods without more consoles, as Code Designer's
 //! `DebugApiServer.cs` served it (the bot and lobby scripts in Code
-//! Designer's `Mods` folder call it). Off unless a port is set; it only
-//! ever listens on loopback.
+//! Designer's `Mods` folder call it). Off unless a port is set (and
+//! `debugApiEnabled`, on by default, is not turned off); it only ever
+//! listens on loopback.
 //!
 //! Every reply is plain text; a bad request gets 400 and why.
 //!

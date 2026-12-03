@@ -445,3 +445,23 @@ fn the_debug_api_drives_the_lobby_and_a_game() {
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_debug_api_can_be_switched_off() {
+    let dir = std::env::temp_dir().join(format!("ps2-online-debug-off-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = Config {
+        data_directory: dir.display().to_string(),
+        dnas_enabled: false,
+        debug_api_enabled: false,
+        debug_api_port: port,
+        ..Config::default()
+    };
+    let online = Online::start(config, Mode::Emulator).unwrap();
+    let status = online.status().into_iter().find(|s| s.name == "Debug API").unwrap();
+    assert_eq!(status.state, crate::State::Disabled);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "nothing listens");
+    drop(online);
+    let _ = std::fs::remove_dir_all(&dir);
+}
