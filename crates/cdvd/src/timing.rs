@@ -96,6 +96,8 @@ pub(crate) struct Spindle {
     cav: bool,
 }
 
+ps2_state::fields!(Spindle { speed, cav });
+
 impl Default for Spindle {
     /// The power-on setting: 4×, CLV.
     fn default() -> Self {

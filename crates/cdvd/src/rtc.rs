@@ -59,6 +59,8 @@ pub struct Rtc {
     base_cycle: u64,
 }
 
+ps2_state::fields!(Rtc { base_unix, base_cycle });
+
 impl Rtc {
     /// A clock showing `start` at EE cycle 0.
     pub fn new(start: DateTime) -> Self {

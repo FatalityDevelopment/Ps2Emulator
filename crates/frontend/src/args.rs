@@ -8,13 +8,13 @@ pub(crate) const USAGE: &str = "\
 usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
             [--memcard2 <card.ps2>] [--network] [--online [--online-settings <file.json>]]
-            [--hdd <image.raw>] [--fast-boot]
+            [--hdd <image.raw>] [--fast-boot] [--load-state <file>] [--state <file>]
             [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu|auto]
             [--gpu <name>]
             [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
-            [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
-            [--debug-server <port | address:port> [--mcp [--readonly]]]
+            [--nvram <file.nvm>] [--load-state <file>] [--state <file>] [--steps N]
+            [--trace N] [--window] [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 mcp   [--attach <address:port>] [--readonly]
   ps2 online [<settings.json>]   run the private online servers (DNS, DNAS, patch, MUIS, MAS,
             MLS, NAT, DME) for real consoles on the network, until stopped
@@ -53,7 +53,13 @@ options:
   --interactive      read commands from standard input instead of running --steps:
                      run <count>, tap <button>[,<button>...], shot <path>,
                      regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
-                     trace <count>, hot <count>, quit
+                     trace <count>, hot <count>, save <path>, load <path>, quit
+  --load-state <path>  start from a save state: the whole machine as it was saved. It
+                     needs the BIOS it was saved with, and the same disc in --disc;
+                     memory cards, the hard disk and NVRAM files are not in it (NVRAM's
+                     contents are, as on the console's chip)
+  --state <path>     with --window, the save state file F1 saves to and F3 loads
+                     (default: the --load-state file, else ps2.state)
   --window           show the display live; runs until the window is closed (or N steps)
   --renderer cpu|gpu|auto  GS renderer: Vulkan compute (falls back to the software
                      rasterizer if no Vulkan device is usable), the software rasterizer,
@@ -203,6 +209,10 @@ pub(crate) struct Args {
     pub(crate) fast_boot: bool,
     /// `--hdd`: the hard disk image on the network adapter.
     pub(crate) hdd: Option<PathBuf>,
+    /// `--load-state`: the save state to start from.
+    pub(crate) load_state: Option<PathBuf>,
+    /// `--state`: the save state file of the window's F1/F3.
+    pub(crate) state: Option<PathBuf>,
 }
 
 impl Args {
@@ -240,6 +250,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let (mut online, mut online_settings) = (false, None);
     let mut fast_boot = false;
     let mut hdd = None;
+    let (mut load_state, mut state) = (None, None);
     let mut memcard2 = None;
     let (mut at, mut iop) = (None, false);
     let (mut json, mut labels) = (false, None);
@@ -275,6 +286,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             }
             "--fast-boot" => fast_boot = true,
             "--hdd" => hdd = Some(PathBuf::from(value("--hdd")?)),
+            "--load-state" => load_state = Some(PathBuf::from(value("--load-state")?)),
+            "--state" => state = Some(PathBuf::from(value("--state")?)),
             "--at" => at = Some(hex_address(&value("--at")?)?),
             "--iop" => iop = true,
             "--json" => json = true,
@@ -428,6 +441,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     if hdd.is_some() && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
         return Err("--hdd works with `bios` and `elf`".into());
     }
+    if load_state.is_some() && !matches!(command, Command::Bios { .. } | Command::Elf { .. }) {
+        return Err("--load-state works with `bios` and `elf`".into());
+    }
+    if state.is_some() && !window {
+        return Err("--state works with --window (F1 saves, F3 loads)".into());
+    }
     if screenshot_every.is_some() && screenshot.is_none() {
         return Err("--screenshot-every needs --screenshot <path>".into());
     }
@@ -459,6 +478,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         online_settings,
         fast_boot,
         hdd,
+        load_state,
+        state,
     })
 }
 
@@ -532,6 +553,8 @@ mod tests {
                 online_settings: None,
                 fast_boot: false,
                 hdd: None,
+                load_state: None,
+                state: None,
             }
         );
         assert_eq!(parse_str("bench").unwrap().steps, 200_000_000);
@@ -630,6 +653,16 @@ mod tests {
         assert!(parse_str("bios b.bin --disc g.iso --fast-boot").unwrap().fast_boot);
         assert!(!parse_str("bios b.bin").unwrap().fast_boot);
         assert!(parse_str("elf g.elf --fast-boot").is_err());
+    }
+
+    #[test]
+    fn parses_the_save_state_options() {
+        let args = parse_str("bios b.bin --load-state s.state").unwrap();
+        assert_eq!(args.load_state, Some("s.state".into()));
+        assert!(parse_str("bench --load-state s.state").is_err());
+        let args = parse_str("elf g.elf --window --state w.state").unwrap();
+        assert_eq!(args.state, Some("w.state".into()));
+        assert!(parse_str("bios b.bin --state w.state").is_err(), "F1/F3 need the window");
     }
 
     #[test]

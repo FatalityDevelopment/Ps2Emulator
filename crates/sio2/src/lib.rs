@@ -95,6 +95,66 @@ pub struct Sio2 {
     memcards: [Option<MemoryCard>; 2],
 }
 
+/// The controller and what is plugged in. A memory card's contents are
+/// the host's file and are not part of the state; only where a card is
+/// in its command is, applied to the card in the port when loading.
+impl ps2_state::State for Sio2 {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        self.send3.save(w);
+        self.send1.save(w);
+        self.send2.save(w);
+        for word in [self.ctrl, self.cmd_stat, self.port_stat, self.fifo_stat] {
+            word.save(w);
+        }
+        for word in [self.fifo_tx, self.fifo_rx, self.istat] {
+            word.save(w);
+        }
+        self.queue_position.save(w);
+        self.remaining.save(w);
+        self.dma_block.save(w);
+        self.fifo_in.save(w);
+        self.fifo_out.save(w);
+        self.pads.save(w);
+        for card in &self.memcards {
+            card.as_ref().map(MemoryCard::protocol_state).save(w);
+        }
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        self.send3.load(r)?;
+        self.send1.load(r)?;
+        self.send2.load(r)?;
+        for word in [&mut self.ctrl, &mut self.cmd_stat, &mut self.port_stat, &mut self.fifo_stat] {
+            word.load(r)?;
+        }
+        for word in [&mut self.fifo_tx, &mut self.fifo_rx, &mut self.istat] {
+            word.load(r)?;
+        }
+        self.queue_position.load(r)?;
+        self.remaining.load(r)?;
+        self.dma_block.load(r)?;
+        self.fifo_in.load(r)?;
+        self.fifo_out.load(r)?;
+        // A pad keeps the input the host gave it.
+        let inputs = self.pads.each_ref().map(|pad| pad.as_ref().map(|p| p.input));
+        self.pads.load(r)?;
+        for (pad, input) in self.pads.iter_mut().zip(inputs) {
+            if let (Some(pad), Some(input)) = (pad, input) {
+                pad.input = input;
+            }
+        }
+        for card in &mut self.memcards {
+            let mut saved: Option<(u8, usize)> = None;
+            saved.load(r)?;
+            if let (Some(card), Some((terminator, address))) = (card, saved) {
+                let (t, a) = card.protocol();
+                (*t, *a) = (terminator, address);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for Sio2 {
     fn default() -> Self {
         Self::new()

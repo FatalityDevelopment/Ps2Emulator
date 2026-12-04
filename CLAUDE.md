@@ -11,6 +11,8 @@ compute backend for the GS, see `docs/gpu-renderer.md`), `crates/debug`
 (debugger engine for remote debuggers, see `docs/codedesigner-analysis.md`),
 `crates/debug-server` (its opt-in gRPC server, `proto/ps2debug.proto`),
 `crates/mcp` (the emulator MCP server, `ps2 mcp`, a client of that server),
+`crates/state` (save state encoding: every
+component implements its `State`; `System::save_state`/`load_state`),
 `crates/dev9` (expansion-bay network adapter: SPEED, SMAP, EEPROM, packet
 capture, and its ATA hard disk), `crates/net` (user-mode NAT network backend) and
 `crates/frontend` (`ps2` CLI). Only two crates may use `unsafe`, each

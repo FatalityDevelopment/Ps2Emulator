@@ -27,6 +27,8 @@ pub(crate) enum Phase {
     Top,
 }
 
+ps2_state::unit_enum!(Phase { Phase::Decode, Phase::Address, Phase::Ending, Phase::Top });
+
 /// `IDEC`/`BDEC` command fields.
 mod field {
     pub(super) const DT: u32 = 1 << 25;

@@ -40,6 +40,10 @@ struct Download {
     pending_bits: u32,
 }
 
+ps2_state::fields!(Upload { buffer, x0, width_px, height_px, x, y, pending, pending_bits });
+ps2_state::fields!(Download { buffer, x0, width_px, end_y, x, y, pending, pending_bits });
+ps2_state::fields!(Transfers { bitbltbuf, trxpos, trxreg, upload, download, skipped });
+
 impl Download {
     fn pixels_left(&self) -> u64 {
         let rows = u64::from(self.end_y.saturating_sub(self.y));
@@ -81,6 +85,11 @@ impl Transfers {
             skipped: r.u64()?,
             ..Self::default()
         })
+    }
+
+    /// `BITBLTBUF`, `TRXPOS` and `TRXREG` as last written.
+    pub(crate) fn registers(&self) -> (u64, u64, u64) {
+        (self.bitbltbuf, self.trxpos, self.trxreg)
     }
 
     pub(crate) fn set_bitbltbuf(&mut self, value: u64) {

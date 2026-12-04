@@ -48,6 +48,9 @@ struct Timer {
     target_matched: bool,
 }
 
+ps2_state::fields!(Timer { mode, target, hold, counter, target_matched });
+ps2_state::fields!(Timers { timers });
+
 impl Timer {
     fn divider(&self) -> u64 {
         match self.mode & mode::CLOCK {

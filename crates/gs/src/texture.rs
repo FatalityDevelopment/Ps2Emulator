@@ -186,7 +186,31 @@ impl std::fmt::Debug for Clut {
     }
 }
 
+/// The CLUT's RAM and `CBP`s; the expanded palette is a cache, rebuilt
+/// after a load under a new generation.
+impl ps2_state::State for Clut {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        self.ram.save(w);
+        self.cbp.save(w);
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        self.ram.load(r)?;
+        self.cbp.load(r)?;
+        self.palette_key = None;
+        self.generation += 1;
+        Ok(())
+    }
+}
+
 impl Clut {
+    /// Takes over from `previous`: a palette generation it has not used,
+    /// so a renderer holding its palettes sees them change.
+    pub(crate) fn follow(&mut self, previous: &Clut) {
+        self.generation = self.generation.max(previous.generation) + 1;
+        self.palette_key = None;
+    }
+
     /// Encodes the CLUT (the expanded palette is rebuilt when needed).
     pub(crate) fn save(&self, w: &mut crate::trace::Writer) {
         for &entry in self.ram.iter() {

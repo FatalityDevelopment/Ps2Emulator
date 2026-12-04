@@ -28,6 +28,8 @@ pub(crate) struct Bitstream {
     starved: Cell<bool>,
 }
 
+ps2_state::fields!(Bitstream { qwords, pos, starved });
+
 impl Bitstream {
     /// Whether another quadword fits (always, while a decode step waits for
     /// more data than the FIFO holds).

@@ -57,6 +57,8 @@ impl Default for Dve {
     }
 }
 
+ps2_state::fields!(Dve { regs, dve_regs, current_reg, executing, error });
+
 impl Dve {
     /// 16-bit read of `addr` in the BA0 window.
     pub(crate) fn read16(&mut self, addr: u32) -> u16 {

@@ -111,6 +111,27 @@ pub struct Ipu {
     phase: Phase,
 }
 
+ps2_state::fields!(Ipu {
+    ctrl,
+    data,
+    data_busy,
+    current,
+    last,
+    done,
+    gathered,
+    input,
+    output,
+    intra_matrix,
+    non_intra_matrix,
+    vq_palette,
+    thresholds,
+    interrupt,
+    params,
+    dc,
+    cbp,
+    phase,
+});
+
 impl Default for Ipu {
     fn default() -> Self {
         Self {

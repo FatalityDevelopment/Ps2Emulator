@@ -53,6 +53,18 @@ pub struct SifPath {
     iop_active: bool,
 }
 
+ps2_state::fields!(SifPath {
+    fifo,
+    ee_end,
+    ee_active,
+    ee_stalled,
+    iop_words,
+    iop_padding,
+    iop_end,
+    iop_active,
+});
+ps2_state::fields!(SifDma { sif0, sif1 });
+
 impl SifPath {
     fn free(&self) -> usize {
         FIFO_WORDS - self.fifo.len()

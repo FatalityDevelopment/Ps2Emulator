@@ -70,6 +70,17 @@ pub struct MemoryCard {
 }
 
 impl MemoryCard {
+    /// The command state of the card (not its contents, which are the
+    /// host's file), for a save state.
+    pub(crate) fn protocol_state(&self) -> (u8, usize) {
+        (self.terminator, self.transfer_address)
+    }
+
+    /// Mutable [`Self::protocol_state`].
+    pub(crate) fn protocol(&mut self) -> (&mut u8, &mut usize) {
+        (&mut self.terminator, &mut self.transfer_address)
+    }
+
     /// A blank (erased, unformatted) 8 MiB card.
     pub fn blank() -> Self {
         Self::from_image(vec![0xff; SECTORS_8MB * SECTOR_SIZE]).expect("valid size")

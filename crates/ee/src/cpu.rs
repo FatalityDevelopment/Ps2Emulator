@@ -62,6 +62,20 @@ pub struct Ee {
     pub(crate) syscall_trap: Option<i32>,
 }
 
+// The syscall trap is the host's (fast boot), not the machine's.
+ps2_state::fields!(Ee {
+    state,
+    sa,
+    pc,
+    next_pc,
+    current_pc,
+    in_delay_slot,
+    branch_pending,
+    cop0,
+    scratchpad,
+    cpcond0,
+});
+
 impl Default for Ee {
     fn default() -> Self {
         Self::new()
