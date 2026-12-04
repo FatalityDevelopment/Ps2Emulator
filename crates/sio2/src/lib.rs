@@ -15,6 +15,7 @@ pub mod folder;
 pub mod mcfs;
 mod memcard;
 mod pad;
+pub mod savefile;
 
 use std::collections::VecDeque;
 

@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 ps2-state = { path = "../state" }
+miniz_oxide = "0.8"
