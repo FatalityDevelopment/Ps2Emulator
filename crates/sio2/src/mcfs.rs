@@ -72,7 +72,21 @@ pub struct Tod {
 }
 
 impl Tod {
-    fn read(b: &[u8]) -> Self {
+    /// The time now, as the PS2's clock shows it (Japan time, UTC+9).
+    pub fn now() -> Self {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Self::from_unix(seconds + 9 * 3600)
+    }
+
+    /// Whether the fields make a date (empty ones, all zero, do not).
+    pub fn is_date(self) -> bool {
+        (1..=12).contains(&self.month) && (1..=31).contains(&self.day) && self.year > 0
+    }
+
+    /// Reads the 8 bytes a time takes on the card.
+    pub fn read(b: &[u8]) -> Self {
         Self {
             second: b[1],
             minute: b[2],
@@ -83,7 +97,8 @@ impl Tod {
         }
     }
 
-    fn write(self, b: &mut [u8]) {
+    /// Writes the 8 bytes a time takes on the card.
+    pub fn write(self, b: &mut [u8]) {
         b[..6].copy_from_slice(&[0, self.second, self.minute, self.hour, self.day, self.month]);
         b[6..8].copy_from_slice(&self.year.to_le_bytes());
     }
@@ -646,6 +661,34 @@ impl<'a> Card<'a> {
         self.write_fat();
         Ok(())
     }
+
+    /// Deletes a save (any case): its folder's and files' clusters are
+    /// freed and its entry in the root is marked deleted, as MCMAN does.
+    pub fn delete_save(&mut self, name: &str) -> Result<(), CardError> {
+        let mut root = self.read_root();
+        let Some(at) = root.iter().position(|e| {
+            e.is_dir() && e.name != "." && e.name != ".." && e.name.eq_ignore_ascii_case(name)
+        }) else {
+            return error(format!("there is no save {name} on the card"));
+        };
+        let folder = root[at].clone();
+        let mut clusters = Vec::new();
+        for file in
+            self.read_dir(folder.cluster, folder.length as usize).iter().filter(|e| e.is_file())
+        {
+            if file.length > 0 {
+                clusters.extend(self.chain(file.cluster));
+            }
+        }
+        clusters.extend(self.chain(folder.cluster));
+        for c in clusters {
+            self.fat[c as usize] = FREE;
+        }
+        root[at].mode &= !mode::EXISTS;
+        self.write_dir(self.root, &root)?;
+        self.write_fat();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -686,6 +729,33 @@ mod tests {
         assert_eq!(ECC_TABLE[240..], start);
         assert_eq!(ecc128(&[0u8; 128]), [0x77, 0x7f, 0x7f]);
         assert_eq!(ecc128(&[0xffu8; 128]), [0x77, 0x7f, 0x7f]);
+    }
+
+    #[test]
+    fn deleted_saves_give_their_space_back() {
+        let mut image = format(NOW);
+        let mut card = Card::open(&mut image).unwrap();
+        let empty = card.free();
+        card.add_save(&save("BASLUS-00001A", &[("icon.sys", 964), ("data", 5000)])).unwrap();
+        card.add_save(&save("BASLUS-00002B", &[("data", 100)])).unwrap();
+        let both = card.free();
+        card.delete_save("baslus-00001a").unwrap();
+        assert!(card.delete_save("BASLUS-00001A").is_err(), "gone");
+        let names: Vec<String> = card.saves().into_iter().map(|s| s.entry.name).collect();
+        assert_eq!(names, ["BASLUS-00002B"]);
+        assert_eq!(
+            card.free(),
+            both + Card::clusters_for(&save("x", &[("icon.sys", 964), ("data", 5000)])) * CLUSTER
+        );
+        // The freed space and the deleted entry's slot are used again.
+        card.add_save(&save("BASLUS-00003C", &[("data", 2000)])).unwrap();
+        card.delete_save("BASLUS-00002B").unwrap();
+        card.delete_save("BASLUS-00003C").unwrap();
+        // All but the cluster the root grew by: directories do not shrink.
+        assert_eq!(card.free(), empty - CLUSTER);
+        // And it all reads back the same once reopened.
+        drop(card);
+        assert!(Card::open(&mut image).unwrap().saves().is_empty());
     }
 
     #[test]
