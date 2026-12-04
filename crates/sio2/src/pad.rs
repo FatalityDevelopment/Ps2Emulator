@@ -133,6 +133,21 @@ pub struct DualShock2 {
     bytes_received: usize,
 }
 
+// The input is the host's: a load keeps what the host set last.
+ps2_state::fields!(DualShock2 {
+    mode,
+    in_config,
+    analog_light,
+    analog_locked,
+    response_bytes,
+    motors,
+    small_motor_map,
+    large_motor_map,
+    command_stage,
+    command,
+    bytes_received,
+});
+
 impl Default for DualShock2 {
     fn default() -> Self {
         Self {

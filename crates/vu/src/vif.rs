@@ -107,8 +107,9 @@ pub enum VifOutput {
 }
 
 /// A command waiting for data words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Pending {
+    #[default]
     StMask,
     StRow,
     StCol,
@@ -122,7 +123,7 @@ enum Pending {
 }
 
 /// A decoded `UNPACK`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Unpack {
     /// Elements per vector minus one (S, V2, V3, V4).
     vn: u32,
@@ -134,6 +135,44 @@ struct Unpack {
     num: u32,
     /// Destination quadword address.
     addr: usize,
+}
+
+ps2_state::fields!(Unpack { vn, vl, masked, unsigned, num, addr });
+
+impl ps2_state::State for Pending {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        match *self {
+            Self::StMask => 0u8.save(w),
+            Self::StRow => 1u8.save(w),
+            Self::StCol => 2u8.save(w),
+            Self::Mpg { addr } => (3u8, addr).save(w),
+            Self::Direct => 4u8.save(w),
+            Self::Unpack(unpack) => (5u8, unpack).save(w),
+        }
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        let mut tag = 0u8;
+        tag.load(r)?;
+        *self = match tag {
+            0 => Self::StMask,
+            1 => Self::StRow,
+            2 => Self::StCol,
+            3 => {
+                let mut addr = 0;
+                addr.load(r)?;
+                Self::Mpg { addr }
+            }
+            4 => Self::Direct,
+            5 => {
+                let mut unpack = Unpack::default();
+                unpack.load(r)?;
+                Self::Unpack(unpack)
+            }
+            other => return Err(ps2_state::Error::invalid(format!("no VIF command {other}"))),
+        };
+        Ok(())
+    }
 }
 
 impl Unpack {
@@ -178,6 +217,33 @@ pub struct Vif {
     /// Microprograms started (diagnostics until VU execution exists).
     pub microprograms: u64,
 }
+
+ps2_state::fields!(Vif {
+    unit,
+    stat,
+    err,
+    mark,
+    cycle,
+    mode,
+    num,
+    mask,
+    code,
+    itops,
+    base,
+    ofst,
+    tops,
+    itop,
+    top,
+    mskpath3,
+    row,
+    col,
+    pending,
+    data,
+    irq,
+    stall,
+    held,
+    microprograms,
+});
 
 impl Vif {
     /// Creates VIF `unit` (0 or 1).

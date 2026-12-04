@@ -89,6 +89,8 @@ pub struct Spu2 {
     interrupt: bool,
 }
 
+ps2_state::fields!(Spu2 { regs, sound_ram, dma_busy, dma_irq, adma_half, interrupt });
+
 impl Default for Spu2 {
     fn default() -> Self {
         Self::new()

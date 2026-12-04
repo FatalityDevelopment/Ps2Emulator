@@ -20,6 +20,8 @@ impl Default for LazyCounter {
     }
 }
 
+ps2_state::fields!(LazyCounter { base_count, base_cycle, divider, running });
+
 impl LazyCounter {
     /// Value at EE cycle `now` (unwrapped; callers apply width and wrap).
     ///

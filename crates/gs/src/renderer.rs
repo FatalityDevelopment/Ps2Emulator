@@ -61,6 +61,11 @@ pub trait Renderer: std::fmt::Debug + Send {
 
     /// Everything the renderer holds, on the CPU (snapshots and copies).
     fn to_cpu(&mut self) -> CpuRenderer;
+
+    /// Replaces everything the renderer holds with `state`: local memory,
+    /// the CLUT and transfers (loading a save state). Work submitted
+    /// before is finished or dropped first.
+    fn restore(&mut self, state: CpuRenderer);
 }
 
 /// The software renderer: local memory, the CLUT and transfers on the
@@ -74,7 +79,22 @@ pub struct CpuRenderer {
     pub(crate) taps: Vec<Tap>,
 }
 
+// The taps are scratch space.
+ps2_state::fields!(CpuRenderer { memory, clut, transfers });
+
 impl CpuRenderer {
+    /// `BITBLTBUF`, `TRXPOS` and `TRXREG` as last written (a renderer
+    /// that keeps its own copy takes them over from a restored state).
+    pub fn transfer_registers(&self) -> (u64, u64, u64) {
+        self.transfers.registers()
+    }
+
+    /// No transfer in progress (without the `&mut` of
+    /// [`Renderer::transfers_quiet`]).
+    pub fn quiet(&self) -> bool {
+        self.transfers.quiet()
+    }
+
     /// The pixels a `TEX0`/`TEX2` write with this `TEXCLUT` would load the
     /// CLUT from: the buffer and the rectangle (x, y, columns, rows), or
     /// `None` if it loads nothing.
@@ -155,5 +175,11 @@ impl Renderer for CpuRenderer {
 
     fn to_cpu(&mut self) -> CpuRenderer {
         self.clone()
+    }
+
+    fn restore(&mut self, mut state: CpuRenderer) {
+        state.clut.follow(&self.clut);
+        state.taps = std::mem::take(&mut self.taps);
+        *self = state;
     }
 }

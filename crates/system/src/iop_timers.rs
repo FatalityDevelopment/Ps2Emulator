@@ -68,6 +68,9 @@ struct Timer {
     toggle: bool,
 }
 
+ps2_state::fields!(Timer { mode, target, counter, target_matched, repeat, toggle });
+ps2_state::fields!(IopTimers { timers });
+
 impl Timer {
     /// Overflow point: 16-bit for timers 0–2, 32-bit for 3–5.
     fn limit(n: usize) -> u64 {

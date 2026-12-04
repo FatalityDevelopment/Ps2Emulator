@@ -45,6 +45,8 @@ pub(crate) struct ChainState {
     stalled: bool,
 }
 
+ps2_state::fields!(ChainState { active, start, last_block, plain, end_tag, mfifo_empty, stalled });
+
 impl ChainState {
     /// State at the first run after `STR`, the channel's `start`-th
     /// transfer; `last_block` for normal mode.

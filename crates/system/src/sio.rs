@@ -20,6 +20,8 @@ pub struct Sio {
     config: [u32; 6],
 }
 
+ps2_state::fields!(Sio { config });
+
 impl Sio {
     pub(crate) fn read(&self, addr: u32) -> Option<u32> {
         match addr {

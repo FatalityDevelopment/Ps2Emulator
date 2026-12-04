@@ -46,6 +46,23 @@ pub struct Iop {
     cycles: u64,
 }
 
+ps2_state::fields!(DelayedLoad { reg, value });
+ps2_state::fields!(Iop {
+    gpr,
+    hi,
+    lo,
+    pc,
+    next_pc,
+    current_pc,
+    in_delay_slot,
+    branch_pending,
+    in_flight,
+    next_load,
+    written,
+    cop0,
+    cycles,
+});
+
 impl Default for Iop {
     fn default() -> Self {
         Self::new()

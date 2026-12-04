@@ -36,6 +36,8 @@ pub struct Intc {
     mask: u32,
 }
 
+ps2_state::fields!(Intc { stat, mask });
+
 impl Intc {
     /// Latches an interrupt request.
     pub fn raise(&mut self, source: Interrupt) {

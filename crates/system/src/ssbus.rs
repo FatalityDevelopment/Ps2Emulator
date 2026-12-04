@@ -21,6 +21,8 @@ pub struct Ssbus {
     icfg: u32,
 }
 
+ps2_state::fields!(Ssbus { banks, ram_size, icfg });
+
 impl Ssbus {
     fn register(&mut self, addr: u32) -> Option<&mut u32> {
         let bank = |base: u32| {

@@ -31,6 +31,8 @@ pub struct Mch {
     other: [u32; 16],
 }
 
+ps2_state::fields!(Mch { ricm, drd, device_id, other });
+
 impl Mch {
     pub(crate) fn read(&mut self, addr: u32) -> Option<u32> {
         if addr == MCH_DRD { Some(self.read_drd()) } else { self.peek(addr) }

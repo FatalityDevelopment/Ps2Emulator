@@ -44,6 +44,35 @@ pub(crate) struct Eeprom {
     bit: Option<u8>,
 }
 
+impl ps2_state::State for State {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        let (tag, bit) = match *self {
+            Self::Ready => (0u8, 0),
+            Self::Opcode(bit) => (1, bit),
+            Self::Address(bit) => (2, bit),
+            Self::Data => (3, 0),
+        };
+        (tag, bit).save(w);
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        let mut v = (0u8, 0u8);
+        v.load(r)?;
+        *self = match v {
+            (0, _) => Self::Ready,
+            (1, bit) => Self::Opcode(bit),
+            (2, bit) => Self::Address(bit),
+            (3, _) => Self::Data,
+            (tag, _) => {
+                return Err(ps2_state::Error::invalid(format!("no EEPROM state {tag}")));
+            }
+        };
+        Ok(())
+    }
+}
+
+ps2_state::fields!(Eeprom { words, state, opcode, address, bit });
+
 impl Eeprom {
     /// An EEPROM holding `mac`, with the rest of PCSX2's default image.
     pub(crate) fn new(mac: [u8; 6]) -> Self {

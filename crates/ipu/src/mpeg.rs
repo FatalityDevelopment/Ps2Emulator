@@ -67,6 +67,16 @@ pub(crate) struct Params {
     pub(crate) quantiser_scale: i32,
 }
 
+ps2_state::fields!(Params {
+    mpeg1,
+    intra_vlc_format,
+    alternate_scan,
+    q_scale_type,
+    intra_dc_precision,
+    quantiser_scale,
+});
+ps2_state::fields!(DcPredictors { 0 });
+
 impl Params {
     /// Sets `quantiser_scale` from a 5-bit `quantiser_scale_code`.
     pub(crate) fn set_quantiser_scale(&mut self, code: u32) {

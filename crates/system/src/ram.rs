@@ -32,6 +32,21 @@ impl Default for Ram {
     }
 }
 
+/// The contents. Which lines compiled code came from belongs to the
+/// recompiler, which starts over after a load: nothing is watched.
+impl ps2_state::State for Ram {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        self.memory.save(w);
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        self.memory.load(r)?;
+        self.watched.fill(0);
+        self.written.clear();
+        Ok(())
+    }
+}
+
 impl Ram {
     /// Zero-filled RAM.
     pub fn new() -> Self {

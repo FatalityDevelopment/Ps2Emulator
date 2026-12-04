@@ -62,6 +62,9 @@ pub struct IopChannel {
     pub tadr: u32,
 }
 
+ps2_state::fields!(IopChannel { madr, bcr, chcr, tadr });
+ps2_state::fields!(IopDma { channels, dpcr, dicr, dpcr2, dicr2, dmacen, dmacinten, starts });
+
 impl IopChannel {
     /// Whether a transfer is in progress.
     pub fn busy(&self) -> bool {
