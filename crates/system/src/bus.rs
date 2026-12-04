@@ -125,7 +125,7 @@ pub struct SystemBus {
     /// The EE is spinning on `INTC_STAT`: the next event batch moves the
     /// EE clock to the next event (see [`Self::note_intc_poll`]).
     pub(crate) idle: bool,
-    mch: Mch,
+    pub(crate) mch: Mch,
     pub(crate) console: Vec<u8>,
     /// DVE command interface (the "BA0" window).
     pub dve: Dve,

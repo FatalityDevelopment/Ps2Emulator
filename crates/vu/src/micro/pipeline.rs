@@ -236,7 +236,7 @@ struct Fmac {
 }
 
 /// An FDIV or EFU operation in flight.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Timed {
     start: u64,
     cycles: u64,
@@ -245,7 +245,7 @@ struct Timed {
 }
 
 /// The value a VI register had before the previous instruction wrote it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct ViBackup {
     register: usize,
     value: u16,
@@ -319,6 +319,22 @@ pub(super) struct Pipeline {
     loads: VecDeque<(u64, u64, u16)>,
     vi_backup: Option<ViBackup>,
 }
+
+ps2_state::fields!(Pending { mac, status, clip, q, p });
+ps2_state::fields!(Fmac { start, writes, writes_clip, writes_status, flags });
+ps2_state::fields!(Timed { start, cycles, value, status });
+ps2_state::fields!(ViBackup { register, value, cycles });
+ps2_state::fields!(Pipeline {
+    cycle,
+    pending,
+    fmac,
+    fmac_head,
+    fmac_len,
+    fdiv,
+    efu,
+    loads,
+    vi_backup,
+});
 
 impl Pipeline {
     /// Starts the cycle of the next instruction pair and waits out the

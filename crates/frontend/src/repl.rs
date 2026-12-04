@@ -20,6 +20,8 @@
 //!   registers of both cores;
 //! - `io <address> [count]` reads words straight from the EE bus, registers
 //!   included (a few, such as FIFOs, change when read);
+//! - `save <path>` saves the whole machine to a save state file and
+//!   `load <path>` loads one (see [`crate::save_state`]);
 //! - `trace <count>` executes instructions one at a time, printing each;
 //! - `hot <count>` executes that many instructions and prints the most
 //!   executed addresses (where the EE spends its time);
@@ -139,12 +141,18 @@ fn command(system: &mut System, line: &str) -> Result<Result<(), String>, EeErro
             Err(message) => Err(message),
         },
         "gsdump" => gs_dump(system, argument),
+        "save" if !argument.is_empty() => {
+            crate::save_state::save(system, std::path::Path::new(argument)).map(|m| println!("{m}"))
+        }
+        "load" if !argument.is_empty() => {
+            crate::save_state::load(system, std::path::Path::new(argument)).map(|m| println!("{m}"))
+        }
         "shot" if !argument.is_empty() => {
             crate::save_screenshot(system, std::path::Path::new(argument))
         }
         _ => Err(format!(
-            "unknown command `{line}` (run, tap, shot, gsdump, regs, dma, dis, mem, io, trace, \
-             hot, quit)"
+            "unknown command `{line}` (run, tap, shot, gsdump, save, load, regs, dma, dis, mem, \
+             io, trace, hot, quit)"
         )),
     })
 }

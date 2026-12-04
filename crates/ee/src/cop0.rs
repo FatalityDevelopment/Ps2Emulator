@@ -137,6 +137,9 @@ pub struct Cop0 {
     pub(crate) next_event: u64,
 }
 
+ps2_state::fields!(TlbEntry { page_mask, entry_hi, entry_lo0, entry_lo1 });
+ps2_state::fields!(Cop0 { regs, tlb, cycle, count_offset, compare_cycle, next_event });
+
 impl Default for Cop0 {
     fn default() -> Self {
         let mut cop0 = Self {

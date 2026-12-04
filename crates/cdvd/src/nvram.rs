@@ -91,7 +91,7 @@ fn default_region_params(romver: &str) -> Option<[u8; REGION_PARAMS_SIZE]> {
 }
 
 /// Config block selected by `CdOpenConfig`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConfigCursor {
     pub(crate) write: bool,
     pub(crate) block: u8,
@@ -106,6 +106,10 @@ pub struct Nvram {
     layout: NvmLayout,
     pub(crate) cursor: Option<ConfigCursor>,
 }
+
+ps2_state::fields!(ConfigCursor { write, block, count, index });
+// The layout follows the BIOS, which is not part of a state.
+ps2_state::fields!(Nvram { data, cursor });
 
 impl Nvram {
     /// Blank NVRAM using `layout`.

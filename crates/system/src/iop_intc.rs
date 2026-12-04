@@ -42,6 +42,8 @@ pub struct IopIntc {
     ctrl: u32,
 }
 
+ps2_state::fields!(IopIntc { stat, mask, ctrl });
+
 impl IopIntc {
     /// Latches an interrupt request.
     pub fn raise(&mut self, source: IopInterrupt) {

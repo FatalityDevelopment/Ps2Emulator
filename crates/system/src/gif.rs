@@ -46,6 +46,8 @@ pub(crate) enum GifWrite {
     Unhandled,
 }
 
+ps2_state::fields!(GifRegisters { mode, pse });
+
 impl GifRegisters {
     /// Whether `GIF_MODE.M3R` or `GIF_CTRL.PSE` holds PATH3 back.
     pub(crate) fn path3_held(&self) -> bool {

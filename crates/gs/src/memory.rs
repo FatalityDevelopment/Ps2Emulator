@@ -789,6 +789,9 @@ pub struct LocalMemory {
     words: Box<Words>,
 }
 
+ps2_state::fields!(Buffer { base, width, psm });
+ps2_state::fields!(LocalMemory { words });
+
 impl Default for LocalMemory {
     fn default() -> Self {
         let words = vec![0; WORDS].into_boxed_slice();

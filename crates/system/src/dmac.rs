@@ -172,6 +172,21 @@ impl Default for Dmac {
     }
 }
 
+ps2_state::fields!(Channel { chcr, madr, qwc, tadr, asr, sadr });
+ps2_state::fields!(Dmac {
+    ctrl,
+    stat,
+    pcr,
+    sqwc,
+    rbsr,
+    rbor,
+    stadr,
+    enable,
+    ext,
+    channels,
+    starts
+});
+
 impl Dmac {
     /// State of the EE `INT1` line.
     #[inline]

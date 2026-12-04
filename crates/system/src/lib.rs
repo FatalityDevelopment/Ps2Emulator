@@ -35,6 +35,7 @@ mod sio2_dma;
 mod spr_dma;
 mod spu2_dma;
 pub mod ssbus;
+pub mod state;
 mod system;
 pub mod timers;
 pub mod unhandled;

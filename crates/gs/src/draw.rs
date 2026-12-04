@@ -238,6 +238,8 @@ pub struct Vertex {
     values: [f64; value::COUNT],
 }
 
+ps2_state::fields!(Vertex { x, y, values });
+
 impl Vertex {
     /// Window X, 12.4 fixed point (the drawing offset already removed).
     pub fn x(&self) -> i32 {
@@ -290,6 +292,8 @@ struct Context {
     zbuf: u64,
     fba: bool,
 }
+
+ps2_state::fields!(Context { xyoffset, scissor, frame, tex0, tex1, clamp, test, alpha, zbuf, fba });
 
 impl Context {
     fn save(&self, w: &mut crate::trace::Writer) {
@@ -373,6 +377,26 @@ pub struct DrawState {
     /// Primitives drawn.
     pub drawn: u64,
 }
+
+ps2_state::fields!(DrawState {
+    prim,
+    prmode,
+    prmodecont,
+    rgbaq,
+    st,
+    uv,
+    texclut,
+    texa,
+    fog,
+    fogcol,
+    pabe,
+    colclamp,
+    contexts,
+    queue,
+    fan_origin,
+    skipped,
+    drawn,
+});
 
 impl DrawState {
     /// No vertices waiting for the rest of a primitive.

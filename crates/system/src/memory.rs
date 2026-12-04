@@ -16,6 +16,17 @@ impl<const SIZE: usize> Default for Memory<SIZE> {
     }
 }
 
+impl<const SIZE: usize> ps2_state::State for Memory<SIZE> {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        w.bytes(self.data.as_slice());
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        self.data.copy_from_slice(r.bytes(SIZE)?);
+        Ok(())
+    }
+}
+
 impl<const SIZE: usize> Memory<SIZE> {
     const MASK: usize = {
         assert!(SIZE.is_power_of_two(), "memory size must be a power of two");

@@ -59,6 +59,8 @@ pub struct Cop0 {
     regs: [u32; 16],
 }
 
+ps2_state::fields!(Cop0 { regs });
+
 impl Default for Cop0 {
     fn default() -> Self {
         let mut regs = [0; 16];

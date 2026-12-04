@@ -177,6 +177,47 @@ pub struct Transfer {
     pub release_dma: bool,
 }
 
+ps2_state::fields!(Decrypt { 0 });
+
+impl Job {
+    fn save(job: &Option<Self>, w: &mut ps2_state::Writer) {
+        use ps2_state::State;
+        match *job {
+            None => 0u8.save(w),
+            Some(Self::Read { lsn, remaining, block, due }) => {
+                1u8.save(w);
+                (lsn, remaining, block, due).save(w);
+            }
+            Some(Self::Toc) => 2u8.save(w),
+            Some(Self::Move { lsn, status, due }) => {
+                3u8.save(w);
+                (lsn, status, due).save(w);
+            }
+        }
+    }
+
+    fn load(r: &mut ps2_state::Reader<'_>) -> Result<Option<Self>, ps2_state::Error> {
+        use ps2_state::State;
+        let mut tag = 0u8;
+        tag.load(r)?;
+        Ok(match tag {
+            0 => None,
+            1 => {
+                let mut v = (0u32, 0u32, 0usize, 0u64);
+                v.load(r)?;
+                Some(Self::Read { lsn: v.0, remaining: v.1, block: v.2, due: v.3 })
+            }
+            2 => Some(Self::Toc),
+            3 => {
+                let mut v = (0u32, 0u8, 0u64);
+                v.load(r)?;
+                Some(Self::Move { lsn: v.0, status: v.1, due: v.2 })
+            }
+            other => return Err(ps2_state::Error::invalid(format!("no CDVD job {other}"))),
+        })
+    }
+}
+
 /// The CDVD drive and MechaCon.
 #[derive(Debug)]
 pub struct Cdvd {
@@ -207,6 +248,64 @@ pub struct Cdvd {
     key: [u8; 16],
     /// Decryption applied to the sectors read.
     decrypt: Decrypt,
+}
+
+/// The drive's state; the disc itself is not part of it. A state saved
+/// with a disc in the drive loads only with a disc of the same size in.
+impl ps2_state::State for Cdvd {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        for byte in [self.ready, self.error, self.status, self.status_sticky] {
+            byte.save(w);
+        }
+        for byte in [self.interrupt_status, self.ncmd, self.scmd] {
+            byte.save(w);
+        }
+        for bytes in [&self.ncmd_params, &self.scmd_params, &self.results] {
+            bytes.save(w);
+        }
+        self.result_pos.save(w);
+        self.nvram.save(w);
+        self.rtc.save(w);
+        self.disc.as_ref().map(Disc::sector_count).save(w);
+        self.sector.save(w);
+        self.spinning.save(w);
+        self.spindle.save(w);
+        self.key.save(w);
+        self.decrypt.save(w);
+        Job::save(&self.job, w);
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        for byte in [&mut self.ready, &mut self.error, &mut self.status, &mut self.status_sticky] {
+            byte.load(r)?;
+        }
+        for byte in [&mut self.interrupt_status, &mut self.ncmd, &mut self.scmd] {
+            byte.load(r)?;
+        }
+        for bytes in [&mut self.ncmd_params, &mut self.scmd_params, &mut self.results] {
+            bytes.load(r)?;
+        }
+        self.result_pos.load(r)?;
+        self.nvram.load(r)?;
+        self.rtc.load(r)?;
+        let mut disc: Option<u32> = None;
+        disc.load(r)?;
+        let here = self.disc.as_ref().map(Disc::sector_count);
+        if disc.is_some() && disc != here {
+            return Err(ps2_state::Error::invalid(if here.is_none() {
+                "the state was saved with a disc in the drive; insert it first"
+            } else {
+                "the disc in the drive is not the one the state was saved with"
+            }));
+        }
+        self.sector.load(r)?;
+        self.spinning.load(r)?;
+        self.spindle.load(r)?;
+        self.key.load(r)?;
+        self.decrypt.load(r)?;
+        self.job = Job::load(r)?;
+        Ok(())
+    }
 }
 
 impl Cdvd {

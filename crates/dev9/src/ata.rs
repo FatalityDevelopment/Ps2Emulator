@@ -142,6 +142,54 @@ pub struct Ata {
     pub(crate) raised: bool,
 }
 
+ps2_state::unit_enum!(PioNext { PioNext::Done, PioNext::ReadBlock });
+
+// The drive's registers and the transfer under way; the image, its size
+// and its identity are the host's.
+ps2_state::fields!(Ata {
+    pio_mode,
+    mdma_mode,
+    udma_mode,
+    heads,
+    sectors,
+    cylinders,
+    multiple,
+    lba48,
+    smart_enabled,
+    write_cache,
+    smart_self_tests,
+    irq_enabled,
+    hob_read,
+    error,
+    select,
+    feature,
+    feature_hob,
+    sector,
+    sector_hob,
+    lcyl,
+    lcyl_hob,
+    hcyl,
+    hcyl_hob,
+    count,
+    count_hob,
+    status,
+    seek_lock,
+    pending,
+    nsector,
+    dma_ready,
+    read_buffer,
+    write_buffer,
+    write_lba,
+    transferred,
+    pio,
+    pio_at,
+    pio_end,
+    pio_next,
+    sectors_per_irq,
+    intrq,
+    raised,
+});
+
 impl std::fmt::Debug for Ata {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ata")

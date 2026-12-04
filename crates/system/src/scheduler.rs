@@ -67,6 +67,8 @@ impl Default for Scheduler {
     }
 }
 
+ps2_state::fields!(Scheduler { deadlines, next });
+
 impl Scheduler {
     /// Schedules (or reschedules) `event` at absolute cycle `at`.
     pub fn schedule(&mut self, event: Event, at: u64) {

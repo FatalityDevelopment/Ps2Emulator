@@ -22,6 +22,31 @@ impl std::fmt::Debug for VuMemory {
     }
 }
 
+/// Both memories; a load moves the micro generation, as a write would.
+impl ps2_state::State for VuMemory {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        w.length(self.micro.len());
+        w.bytes(&self.micro);
+        w.length(self.data.len());
+        w.bytes(&self.data);
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        for memory in [&mut self.micro, &mut self.data] {
+            let len = r.length()?;
+            if len != memory.len() {
+                return Err(ps2_state::Error::invalid(format!(
+                    "a VU memory of {len} bytes, {} here",
+                    memory.len()
+                )));
+            }
+            memory.copy_from_slice(r.bytes(len)?);
+        }
+        self.micro_generation += 1;
+        Ok(())
+    }
+}
+
 impl VuMemory {
     /// VU0: 4 KiB micro memory, 4 KiB data memory.
     pub fn vu0() -> Self {
