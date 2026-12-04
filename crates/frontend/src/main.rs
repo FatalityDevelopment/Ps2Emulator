@@ -175,7 +175,7 @@ fn cds(compile: bool, path: &Path, json: bool, labels: Option<&Path>) -> Result<
 fn run(args: &Args) -> Result<(), String> {
     if let Command::BenchGs { trace } = &args.command {
         match trace {
-            Some(path) => replay_gs(path, args.steps, args.wants_gpu())?,
+            Some(path) => replay_gs(path, args.steps, args.wants_gpu(), args.gpu.as_deref())?,
             None => bench_gs(args.steps),
         }
         return Ok(());
@@ -183,6 +183,9 @@ fn run(args: &Args) -> Result<(), String> {
     if args.command == Command::BenchVu {
         bench_vu(args.steps);
         return Ok(());
+    }
+    if let Command::Gpus { json } = args.command {
+        return list_gpus(json);
     }
     if let Command::HardwareMap { out } = &args.command {
         let json = hardware_map::json();
@@ -229,6 +232,7 @@ fn run(args: &Args) -> Result<(), String> {
         Command::BenchGs { .. }
         | Command::BenchVu
         | Command::HardwareMap { .. }
+        | Command::Gpus { .. }
         | Command::Mcp { .. }
         | Command::Asm { .. }
         | Command::Disasm { .. }
@@ -251,16 +255,34 @@ fn run(args: &Args) -> Result<(), String> {
     let mut on_gpu = false;
     if args.wants_gpu() {
         // Without a usable Vulkan device the software renderer stays.
-        let mut device = String::new();
-        let made = system.bus.gs.set_renderer(|cpu| {
-            ps2_gpu::GpuRenderer::new(cpu).map(|r| {
-                device = r.device().to_owned();
-                threaded(Box::new(r))
+        let (mut device, mut others) = (String::new(), Vec::new());
+        let mut gpu_renderer = |system: &mut System, wanted: Option<&str>| {
+            system.bus.gs.set_renderer(|cpu| {
+                ps2_gpu::GpuRenderer::on(cpu, wanted).map(|r| {
+                    device = r.device().to_owned();
+                    others = r.other_devices().to_vec();
+                    threaded(Box::new(r))
+                })
             })
-        });
+        };
+        let mut made = gpu_renderer(&mut system, args.gpu.as_deref());
+        if let (Err(error), Some(_)) = (&made, &args.gpu) {
+            // A device that is not there (another PC's setting): the
+            // automatic choice instead.
+            println!("--gpu: {error}; choosing automatically");
+            made = gpu_renderer(&mut system, None);
+        }
         on_gpu = made.is_ok();
         match made {
-            Ok(()) => println!("GS renderer: GPU ({device})"),
+            Ok(()) => {
+                println!("GS renderer: GPU ({device})");
+                if !others.is_empty() {
+                    println!(
+                        "  other Vulkan devices: {} (--gpu <part of a name> picks one)",
+                        others.join(", ")
+                    );
+                }
+            }
             Err(error) => {
                 println!("GS renderer: CPU (no usable Vulkan device: {error})");
             }
@@ -348,6 +370,7 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::BenchGs { .. }
             | Command::BenchVu
             | Command::HardwareMap { .. }
+            | Command::Gpus { .. }
             | Command::Mcp { .. }
             | Command::Asm { .. }
             | Command::Disasm { .. }
@@ -408,10 +431,46 @@ fn bench_gs(frames: u64) {
     );
 }
 
+/// Prints the Vulkan devices, the GPU renderer's automatic choice first:
+/// a line each, or as JSON (`[{"name", "kind", "usable", "automatic"}]`)
+/// for Code Designer Studio's GPU setting.
+fn list_gpus(json: bool) -> Result<(), String> {
+    let devices = ps2_gpu::devices().map_err(|e| e.to_string())?;
+    let automatic = devices.iter().position(|d| d.usable);
+    if json {
+        let list: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .map(|(n, d)| {
+                serde_json::json!({
+                    "name": d.name,
+                    "kind": d.kind.as_str(),
+                    "usable": d.usable,
+                    "automatic": Some(n) == automatic,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+        return Ok(());
+    }
+    if devices.is_empty() {
+        println!("no Vulkan devices");
+    }
+    for (n, d) in devices.iter().enumerate() {
+        let note = match (d.usable, Some(n) == automatic) {
+            (false, _) => " (unusable: needs compute, int64, robust buffer access)",
+            (true, true) => " (the automatic choice)",
+            (true, false) => "",
+        };
+        println!("{} ({}){note}", d.name, d.kind.as_str());
+    }
+    Ok(())
+}
+
 /// Replays the GS trace at `path` `runs` times and prints the time per
 /// field and a hash of local memory at the end, which a change to the
 /// rasterizer must leave as it was.
-fn replay_gs(path: &Path, runs: u64, gpu: bool) -> Result<(), String> {
+fn replay_gs(path: &Path, runs: u64, gpu: bool, device: Option<&str>) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut trace =
         ps2_gs::Trace::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -422,7 +481,7 @@ fn replay_gs(path: &Path, runs: u64, gpu: bool) -> Result<(), String> {
         let mut gs = if gpu {
             trace
                 .replay_with(|cpu| {
-                    ps2_gpu::GpuRenderer::new(cpu).map(|r| Box::new(r) as Box<dyn Renderer>)
+                    ps2_gpu::GpuRenderer::on(cpu, device).map(|r| Box::new(r) as Box<dyn Renderer>)
                 })
                 .map_err(|e| format!("GPU renderer: {e}"))?
         } else {
