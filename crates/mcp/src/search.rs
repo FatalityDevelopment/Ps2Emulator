@@ -1,7 +1,8 @@
 //! Tools for finding where a game keeps a value: scans narrowed down
 //! scan by scan, pointer chains to what they find, and snapshots of
 //! memory compared with each other. Sessions and copies stay in the
-//! emulator; these tools page through them.
+//! emulator; these tools page through them. Save states of the whole
+//! machine (CDP's `State` service, on the same port) go back to a moment.
 
 use ps2_debug_server::proto::{
     self, AddressSpace, Compare, ValueKind, search_client::SearchClient,
@@ -10,6 +11,10 @@ use ps2_debug_server::proto::{
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+use ps2_debug_server::cdp_proto::{
+    self as cdp, load_state_request, save_state_request, state_client::StateClient,
+};
 
 use crate::{Ps2Tools, ToolResult, fail, ok, text};
 
@@ -92,6 +97,26 @@ pub(crate) struct SnapshotArgs {
     pub(crate) name: String,
     /// ee (main RAM, default), iop or scratchpad.
     pub(crate) region: Option<String>,
+}
+
+/// `ps2_save_state` and `ps2_load_state`: a slot or a file.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct StateArgs {
+    /// A slot kept in the emulator for this session, 0 to 9.
+    pub(crate) slot: Option<u32>,
+    /// Or a file on the emulator's machine.
+    pub(crate) path: Option<String>,
+}
+
+impl StateArgs {
+    /// Where the state is, as a slot or a path; exactly one must be given.
+    fn place(self) -> Result<Result<u32, String>, String> {
+        match (self.slot, self.path) {
+            (Some(slot), None) => Ok(Ok(slot)),
+            (None, Some(path)) => Ok(Err(path)),
+            _ => Err("give a slot (0-9) or a path, one of them".into()),
+        }
+    }
 }
 
 /// `ps2_diff`.
@@ -419,6 +444,61 @@ impl Ps2Tools {
         if let Some(next) = reply.next {
             lines.push(format!("... more from {next:#x}"));
         }
+        ok(lines.join("\n"))
+    }
+
+    #[tool(description = "Save the whole machine (both CPUs, all memory, the GS and its video \
+        memory, VUs, sound, drives, every device) to a slot (0-9, kept in the emulator for this \
+        session) or a file on the emulator's machine; ps2_load_state goes back to that moment. \
+        The BIOS, disc, memory cards and hard disk are not in it.")]
+    async fn ps2_save_state(&self, Parameters(args): Parameters<StateArgs>) -> ToolResult {
+        use save_state_request::Target;
+        let target = match tri!(self, args.place()) {
+            Ok(slot) => Target::Slot(slot),
+            Err(path) => Target::Path(path),
+        };
+        let request = cdp::SaveStateRequest { target: Some(target), with_screenshot: false };
+        let reply =
+            tri!(self, StateClient::new(self.channel.clone()).save(request).await).into_inner();
+        let state = reply.state.unwrap_or_default();
+        let place = state.slot.map_or(state.path, |slot| format!("slot {slot}"));
+        ok(format!("saved to {place} ({} MiB)", state.size >> 20))
+    }
+
+    #[tool(description = "Load a save state from a slot or file (see ps2_save_state): the \
+        whole machine goes back to that moment, paused if it is paused. A state that needs \
+        another BIOS or disc is refused and nothing changes.")]
+    async fn ps2_load_state(&self, Parameters(args): Parameters<StateArgs>) -> ToolResult {
+        use load_state_request::Source;
+        let (source, place) = match tri!(self, args.place()) {
+            Ok(slot) => (Source::Slot(slot), format!("slot {slot}")),
+            Err(path) => (Source::Path(path.clone()), path),
+        };
+        let request = cdp::LoadStateRequest { source: Some(source) };
+        tri!(self, StateClient::new(self.channel.clone()).load(request).await);
+        ok(format!("loaded {place}"))
+    }
+
+    #[tool(description = "The save state slots in use: slot, size and when each was saved.")]
+    async fn ps2_list_states(&self) -> ToolResult {
+        let request = cdp::ListStatesRequest {};
+        let reply =
+            tri!(self, StateClient::new(self.channel.clone()).list(request).await).into_inner();
+        if reply.states.is_empty() {
+            return ok("no slots in use");
+        }
+        let lines: Vec<String> = reply
+            .states
+            .iter()
+            .map(|s| {
+                let slot = s.slot.unwrap_or_default();
+                format!(
+                    "slot {slot}: {} MiB, saved at {} (Unix ms)",
+                    s.size >> 20,
+                    s.created_unix_ms
+                )
+            })
+            .collect();
         ok(lines.join("\n"))
     }
 }

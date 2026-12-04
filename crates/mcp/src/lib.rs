@@ -56,7 +56,7 @@ const MAX_LINES: u32 = 512;
 /// How long tools that run the emulator wait for it to stop by default.
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Tools left out with `readonly`.
-const WRITE_TOOLS: [&str; 7] = [
+const WRITE_TOOLS: [&str; 8] = [
     "ps2_cds_apply",
     "ps2_write_memory",
     "ps2_set_register",
@@ -64,6 +64,7 @@ const WRITE_TOOLS: [&str; 7] = [
     "ps2_enable_patch",
     "ps2_press",
     "ps2_hold",
+    "ps2_load_state",
 ];
 
 type ToolResult = Result<CallToolResult, ErrorData>;

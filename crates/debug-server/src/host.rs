@@ -58,6 +58,8 @@ pub(crate) struct Shared {
     /// A hard disk bay was fitted through `Expansions.Set` (it shows the
     /// hard disk slot before an image is in it).
     pub(crate) hdd_fitted: std::sync::atomic::AtomicBool,
+    /// CDP's save state slots.
+    pub(crate) states: crate::cdp::states::Slots,
 }
 
 impl Shared {
@@ -79,6 +81,7 @@ impl Shared {
             online: Mutex::new(None),
             memcards: crate::cdp::storage::MemcardPaths::default(),
             hdd_fitted: std::sync::atomic::AtomicBool::new(false),
+            states: crate::cdp::states::Slots::default(),
         }
     }
 }
