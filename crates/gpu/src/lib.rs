@@ -21,7 +21,7 @@ mod vk;
 pub use renderer::GpuRenderer;
 
 use ps2_gs::memory::{Buffer, Layout, Table};
-pub use vk::Error;
+pub use vk::{Device, DeviceKind, Error};
 use vk::{Memory, Pipeline, Step, Vulkan};
 
 /// Words of GS local memory (4 MiB).
@@ -127,10 +127,16 @@ impl std::fmt::Debug for Gpu {
 }
 
 impl Gpu {
-    /// Opens the most capable Vulkan device and sets up GS local memory
-    /// (zeroed) on it.
+    /// Opens the automatic choice of Vulkan device and sets up GS local
+    /// memory (zeroed) on it.
     pub fn new() -> Result<Self, Error> {
-        let mut vulkan = Vulkan::new()?;
+        Self::on(None)
+    }
+
+    /// As [`Gpu::new`], on the device with `device` in its name (any case)
+    /// if given: an error names the devices there are when none has.
+    pub fn on(device: Option<&str>) -> Result<Self, Error> {
+        let mut vulkan = Vulkan::new(device)?;
         let bytes = (WORDS * 4) as u64;
         let memory = vulkan.buffer(bytes, Memory::Device)?;
         let mut staging = vulkan.buffer(bytes, Memory::Readback)?;
@@ -513,6 +519,13 @@ impl Gpu {
         self.staging.read(0, &mut bytes);
         bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
     }
+}
+
+/// The Vulkan devices on this machine, the one [`Gpu::new`] picks first
+/// (unless `PS2_GPU_DEVICE` names another), then in the order it falls back
+/// to them.
+pub fn devices() -> Result<Vec<Device>, Error> {
+    Vulkan::devices()
 }
 
 /// The 8 KiB pages of local memory a rectangle of `buffer` touches, as a

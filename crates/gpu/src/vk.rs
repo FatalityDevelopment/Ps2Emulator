@@ -254,6 +254,82 @@ struct Slot {
     busy: Vec<Arc<AtomicUsize>>,
 }
 
+/// What kind of device a Vulkan device is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeviceKind {
+    /// A GPU sharing the CPU's memory (comes first: see [`Vulkan::new`]).
+    Integrated,
+    /// A GPU of its own.
+    Discrete,
+    /// A GPU in a virtual machine.
+    Virtual,
+    /// A software implementation on the CPU.
+    Cpu,
+    /// Anything else.
+    Other,
+}
+
+impl DeviceKind {
+    /// A lower-case word for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceKind::Integrated => "integrated",
+            DeviceKind::Discrete => "discrete",
+            DeviceKind::Virtual => "virtual",
+            DeviceKind::Cpu => "cpu",
+            DeviceKind::Other => "other",
+        }
+    }
+}
+
+/// A Vulkan device found on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// Its name, as the driver reports it.
+    pub name: String,
+    /// What kind of device it is.
+    pub kind: DeviceKind,
+    /// Whether the renderer can run on it (Vulkan 1.1, a compute queue,
+    /// 64-bit integers in shaders, robust buffer access).
+    pub usable: bool,
+}
+
+impl Device {
+    /// Whether `part` is in its name, ignoring case.
+    pub fn is_named(&self, part: &str) -> bool {
+        self.name.to_lowercase().contains(&part.to_lowercase())
+    }
+}
+
+/// A device of an instance while one is picked.
+struct Candidate {
+    physical: vk::PhysicalDevice,
+    /// Its compute queue family, if usable.
+    family: Option<u32>,
+    properties: vk::PhysicalDeviceProperties,
+    device: Device,
+}
+
+impl Candidate {
+    /// Its name, and why it is unusable if it is.
+    fn describe(&self) -> String {
+        let name = &self.device.name;
+        if self.device.usable {
+            name.clone()
+        } else {
+            format!("{name} (unusable: needs compute, int64, robust buffer access)")
+        }
+    }
+}
+
+/// The first usable candidate, or the first usable one with `part` in its
+/// name.
+fn choose(candidates: &[Candidate], part: Option<&str>) -> Option<usize> {
+    candidates
+        .iter()
+        .position(|c| c.device.usable && part.is_none_or(|part| c.device.is_named(part)))
+}
+
 /// A Vulkan device with one compute queue.
 pub(crate) struct Vulkan {
     shared: Arc<Shared>,
@@ -281,14 +357,63 @@ const BUFFERS_PER_SET: u32 = 8;
 
 impl Vulkan {
     /// Loads Vulkan and opens a device with a compute queue, 64-bit
-    /// integers in shaders and robust buffer access: the one whose name
-    /// contains `PS2_GPU_DEVICE` if that is set, else an integrated GPU
-    /// before a discrete one. The renderer waits for the GPU often (games
-    /// read back what it drew, a few bytes at a time), and an integrated
-    /// GPU, sharing the CPU's memory, answers sooner: SOCOM II gameplay
-    /// ran 221 s per 10 G cycles on an Intel UHD 630 and 298 s on the same
-    /// laptop's GTX 1050 Ti.
-    pub(crate) fn new() -> Result<Self, Error> {
+    /// integers in shaders and robust buffer access.
+    ///
+    /// `wanted`, part of a device's name (any case), picks that device, or
+    /// fails naming the devices there are. Without it, the device whose
+    /// name contains `PS2_GPU_DEVICE` if that is set and matches, else an
+    /// integrated GPU before a discrete one: the renderer waits for the
+    /// GPU often (games read back what it drew, a few bytes at a time), and
+    /// an integrated GPU, sharing the CPU's memory, answers sooner (SOCOM
+    /// II gameplay ran 221 s per 10 G cycles on an Intel UHD 630 and 298 s
+    /// on the same laptop's GTX 1050 Ti).
+    pub(crate) fn new(wanted: Option<&str>) -> Result<Self, Error> {
+        let (entry, instance) = Self::instance()?;
+        let candidates = match Self::survey(&instance) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                // SAFETY: nothing was created from the instance.
+                unsafe { instance.destroy_instance(None) };
+                return Err(error);
+            }
+        };
+        let from_env = std::env::var("PS2_GPU_DEVICE").ok().filter(|name| !name.is_empty());
+        let chosen = match wanted {
+            Some(wanted) => choose(&candidates, Some(wanted)).ok_or_else(|| {
+                let names: Vec<_> = candidates.iter().map(Candidate::describe).collect();
+                Error(format!(
+                    "no usable Vulkan device has \"{wanted}\" in its name (found: {})",
+                    if names.is_empty() { "none".into() } else { names.join(", ") }
+                ))
+            }),
+            None => choose(&candidates, from_env.as_deref())
+                .or_else(|| choose(&candidates, None))
+                .ok_or_else(|| {
+                    Error("no Vulkan device with compute, int64 and robust buffer access".into())
+                }),
+        };
+        match chosen {
+            Ok(n) => Self::open(entry, instance, candidates, n),
+            Err(error) => {
+                // SAFETY: nothing was created from the instance.
+                unsafe { instance.destroy_instance(None) };
+                Err(error)
+            }
+        }
+    }
+
+    /// The Vulkan devices there are, the automatic choice first, then in
+    /// the order it would fall back to them (`PS2_GPU_DEVICE` aside).
+    pub(crate) fn devices() -> Result<Vec<Device>, Error> {
+        let (_entry, instance) = Self::instance()?;
+        let candidates = Self::survey(&instance);
+        // SAFETY: nothing was created from the instance.
+        unsafe { instance.destroy_instance(None) };
+        Ok(candidates?.into_iter().map(|c| c.device).collect())
+    }
+
+    /// The loader and an instance.
+    fn instance() -> Result<(ash::Entry, ash::Instance), Error> {
         // SAFETY: loading the system's Vulkan loader runs its initialisation,
         // which is what it is for.
         let entry =
@@ -297,76 +422,74 @@ impl Vulkan {
             .application_name(c"ps2")
             .api_version(vk::API_VERSION_1_1);
         let info = vk::InstanceCreateInfo::default().application_info(&application);
-        // SAFETY: valid create info; destroyed in `Shared::drop` (or below).
+        // SAFETY: valid create info; the caller destroys it (`Shared::drop`
+        // once a device is open).
         let instance =
             unsafe { entry.create_instance(&info, None) }.map_err(failed("vkCreateInstance"))?;
-        Self::open(entry, instance)
+        Ok((entry, instance))
     }
 
-    /// Picks a device of `instance` and opens it; destroys the instance if
-    /// that fails.
-    fn open(entry: ash::Entry, instance: ash::Instance) -> Result<Self, Error> {
+    /// The devices of `instance`, usable ones first, integrated GPUs before
+    /// discrete ones (stable: the loader's order breaks ties).
+    fn survey(instance: &ash::Instance) -> Result<Vec<Candidate>, Error> {
+        // SAFETY: a valid instance.
+        let physicals = unsafe { instance.enumerate_physical_devices() }
+            .map_err(failed("vkEnumeratePhysicalDevices"))?;
+        let mut candidates: Vec<_> = physicals
+            .into_iter()
+            .map(|physical| {
+                // SAFETY: a device of this instance.
+                let (properties, features, families) = unsafe {
+                    (
+                        instance.get_physical_device_properties(physical),
+                        instance.get_physical_device_features(physical),
+                        instance.get_physical_device_queue_family_properties(physical),
+                    )
+                };
+                let usable = properties.api_version >= vk::API_VERSION_1_1
+                    && features.shader_int64 == vk::TRUE
+                    && features.robust_buffer_access == vk::TRUE;
+                let family = families
+                    .iter()
+                    .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .filter(|_| usable)
+                    .map(|family| family as u32);
+                let name = properties.device_name_as_c_str().map_or_else(
+                    |_| "unknown device".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let kind = match properties.device_type {
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => DeviceKind::Integrated,
+                    vk::PhysicalDeviceType::DISCRETE_GPU => DeviceKind::Discrete,
+                    vk::PhysicalDeviceType::VIRTUAL_GPU => DeviceKind::Virtual,
+                    vk::PhysicalDeviceType::CPU => DeviceKind::Cpu,
+                    _ => DeviceKind::Other,
+                };
+                let device = Device { name, kind, usable: family.is_some() };
+                Candidate { physical, family, properties, device }
+            })
+            .collect();
+        candidates.sort_by_key(|c| (!c.device.usable, c.device.kind));
+        Ok(candidates)
+    }
+
+    /// Opens candidate `n` of `candidates` (usable); destroys the instance
+    /// if that fails.
+    fn open(
+        entry: ash::Entry,
+        instance: ash::Instance,
+        mut candidates: Vec<Candidate>,
+        n: usize,
+    ) -> Result<Self, Error> {
         let give_up = |instance: ash::Instance, error: Error| {
             // SAFETY: nothing was created from the instance.
             unsafe { instance.destroy_instance(None) };
             Err(error)
         };
-        // SAFETY: a valid instance.
-        let physicals = match unsafe { instance.enumerate_physical_devices() } {
-            Ok(physicals) => physicals,
-            Err(e) => return give_up(instance, failed("vkEnumeratePhysicalDevices")(e)),
-        };
-        let wanted = std::env::var("PS2_GPU_DEVICE").ok().filter(|name| !name.is_empty());
-        let candidate = |physical: vk::PhysicalDevice| {
-            // SAFETY: a device of this instance.
-            let (properties, features, families) = unsafe {
-                (
-                    instance.get_physical_device_properties(physical),
-                    instance.get_physical_device_features(physical),
-                    instance.get_physical_device_queue_family_properties(physical),
-                )
-            };
-            let family =
-                families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE));
-            let usable = properties.api_version >= vk::API_VERSION_1_1
-                && features.shader_int64 == vk::TRUE
-                && features.robust_buffer_access == vk::TRUE;
-            let named = |wanted: &str| {
-                properties.device_name_as_c_str().is_ok_and(|name| {
-                    name.to_string_lossy().to_lowercase().contains(&wanted.to_lowercase())
-                })
-            };
-            let rank = match properties.device_type {
-                _ if wanted.as_deref().is_some_and(named) => 0,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                vk::PhysicalDeviceType::DISCRETE_GPU => 2,
-                _ => 3,
-            };
-            let name = properties.device_name_as_c_str().map_or_else(
-                |_| "unknown device".into(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            let family = family.filter(|_| usable).map(|family| family as u32);
-            (rank, physical, family, properties, name)
-        };
-        let mut candidates: Vec<_> = physicals.into_iter().map(candidate).collect();
-        // Usable devices first, by rank (stable: the loader's order breaks
-        // ties).
-        candidates.sort_by_key(|c| (c.2.is_none(), c.0));
-        let others = candidates
-            .iter()
-            .skip(1)
-            .map(|(_, _, family, _, name)| match family {
-                Some(_) => name.clone(),
-                None => format!("{name} (unusable: needs compute, int64, robust buffer access)"),
-            })
-            .collect();
-        let Some((_, physical, Some(family), properties, name)) = candidates.into_iter().next()
-        else {
-            let error =
-                Error("no Vulkan device with compute, int64 and robust buffer access".into());
-            return give_up(instance, error);
-        };
+        let Candidate { physical, family, properties, device: Device { name, .. } } =
+            candidates.remove(n);
+        let family = family.expect("a usable device");
+        let others = candidates.iter().map(Candidate::describe).collect();
         let priorities = [1.0];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
