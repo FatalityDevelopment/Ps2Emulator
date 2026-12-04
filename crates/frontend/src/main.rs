@@ -11,6 +11,7 @@ mod hardware_map;
 mod input;
 mod online;
 mod repl;
+mod save_state;
 mod window;
 
 use std::{
@@ -346,6 +347,10 @@ fn run(args: &Args) -> Result<(), String> {
             }
         }
     }
+    // Last: the state needs the disc it was saved with in the drive.
+    if let Some(path) = &args.load_state {
+        println!("{}", save_state::load(&mut system, path)?);
+    }
     let session = match args.debug_server {
         Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
         None => None,
@@ -378,7 +383,8 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::Online { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let outcome = window::run(system, args.steps, &name, session)?;
+        let state = save_state::window_path(args.state.as_deref(), args.load_state.as_deref());
+        let outcome = window::run(system, args.steps, &name, session, state)?;
         system = outcome.system;
         report(&mut system, outcome.executed, outcome.seconds, &VecDeque::new());
         if let Err(error) = outcome.result {

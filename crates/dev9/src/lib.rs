@@ -168,6 +168,65 @@ pub struct Dev9 {
     pub capture: Capture,
 }
 
+/// The adapter's state. The network backend, the capture and the hard
+/// disk image are the host's: a drive's registers are loaded into the drive
+/// attached here, if any.
+impl ps2_state::State for Dev9 {
+    fn save(&self, w: &mut ps2_state::Writer) {
+        self.regs.save(w);
+        (self.irq_cause, self.irq_mask, self.irq_pending).save(w);
+        self.eeprom.save(w);
+        self.phy.save(w);
+        (self.bd_swap, self.tx_bd, self.rx_bd, self.rx_write).save(w);
+        self.tx_fifo.save(w);
+        self.rx_fifo.save(w);
+        self.ata.is_some().save(w);
+        if let Some(ata) = &self.ata {
+            ata.save(w);
+        }
+        self.fifo.save(w);
+        (self.fifo_written, self.fifo_read, self.xfr_ctrl, self.if_ctrl).save(w);
+        self.iop_dma.as_ref().map(|dma| (dma.buffer.clone(), dma.done)).save(w);
+        self.rx_backlog.save(w);
+        self.mac.save(w);
+        self.ip.save(w);
+    }
+
+    fn load(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        self.regs.load(r)?;
+        let mut irq = (0u16, 0u16, false);
+        irq.load(r)?;
+        (self.irq_cause, self.irq_mask, self.irq_pending) = irq;
+        self.eeprom.load(r)?;
+        self.phy.load(r)?;
+        let mut bd = (false, 0usize, 0usize, 0usize);
+        bd.load(r)?;
+        (self.bd_swap, self.tx_bd, self.rx_bd, self.rx_write) = bd;
+        self.tx_fifo.load(r)?;
+        self.rx_fifo.load(r)?;
+        let mut had_ata = false;
+        had_ata.load(r)?;
+        if had_ata {
+            match &mut self.ata {
+                Some(ata) => ata.load(r)?,
+                // No drive here: read past the saved one.
+                None => Ata::new(Box::new(std::io::Cursor::new(Vec::new())), 0, None).load(r)?,
+            }
+        }
+        self.fifo.load(r)?;
+        let mut fifo = (0usize, 0usize, 0u16, 0u16);
+        fifo.load(r)?;
+        (self.fifo_written, self.fifo_read, self.xfr_ctrl, self.if_ctrl) = fifo;
+        let mut dma: Option<(Vec<u8>, usize)> = None;
+        dma.load(r)?;
+        self.iop_dma = dma.map(|(buffer, done)| IopDma { buffer, done });
+        self.rx_backlog.load(r)?;
+        self.mac.load(r)?;
+        self.ip.load(r)?;
+        Ok(())
+    }
+}
+
 impl fmt::Debug for Dev9 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dev9")

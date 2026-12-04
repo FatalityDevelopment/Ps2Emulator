@@ -37,6 +37,8 @@ pub struct Sif {
     pub bd6: u32,
 }
 
+ps2_state::fields!(Sif { mscom, smcom, msflg, smflg, ctrl, bd6 });
+
 impl Sif {
     pub(crate) fn read(&self, addr: u32) -> Option<u32> {
         Some(match addr {

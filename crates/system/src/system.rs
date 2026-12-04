@@ -52,9 +52,9 @@ pub struct System {
     pub iop: Iop,
     /// EE physical bus and the devices on it.
     pub bus: SystemBus,
-    timing: VideoTiming,
+    pub(crate) timing: VideoTiming,
     /// INT0 as currently asserted to the EE (lags the INTC; see [`INT0_DELAY`]).
-    int0: bool,
+    pub(crate) int0: bool,
     /// EE code compiled to native code, used by [`System::run`].
     pub(crate) recompiler: Recompiler,
     /// IOP breakpoints and watches; while set the IOP runs checked

@@ -304,6 +304,12 @@ impl Renderer for ThreadedRenderer {
     fn to_cpu(&mut self) -> CpuRenderer {
         self.settled().to_cpu()
     }
+
+    fn restore(&mut self, state: CpuRenderer) {
+        let renderer = self.settled();
+        renderer.restore(state);
+        self.downloading = renderer.download_qwords() > 0;
+    }
 }
 
 impl Drop for ThreadedRenderer {

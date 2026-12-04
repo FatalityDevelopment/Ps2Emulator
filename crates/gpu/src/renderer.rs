@@ -746,6 +746,24 @@ impl Renderer for GpuRenderer {
         self.cpu_read(&ALL);
         self.cpu.to_cpu()
     }
+    fn restore(&mut self, state: CpuRenderer) {
+        self.finish_upload();
+        self.flush_draws();
+        self.cpu.restore(state);
+        // All of memory is the CPU's now; the GPU gets it before it draws.
+        self.gpu_dirty = NONE;
+        self.cpu_dirty = ALL;
+        let (bitbltbuf, trxpos, trxreg) = self.cpu.transfer_registers();
+        self.registers = TransferRegisters { bitbltbuf, trxpos, trxreg };
+        // A host→local transfer under way goes on on the CPU.
+        self.transfer_pages = if self.cpu.quiet() {
+            NONE
+        } else {
+            let (buffer, rect) = self.registers.destination();
+            rect_pages(buffer, rect)
+        };
+        self.palette_generation = None;
+    }
 }
 
 #[cfg(test)]
@@ -795,6 +813,41 @@ mod tests {
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
         (0..len).map(|n| (n as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn a_restored_state_goes_on_as_on_the_cpu() {
+        // A state from a GPU that drew and is half way through an upload,
+        // loaded into a GPU that drew something else: both go on as the
+        // CPU does from the same state.
+        let Some(mut saved) = gpu_gs() else { return };
+        let Some(mut loaded) = gpu_gs() else { return };
+        let sprite = |gs: &mut Gs, colour: u64, right: u64| {
+            gs.write_register(reg::FRAME_1, 4 << 16);
+            gs.write_register(reg::SCISSOR_1, 255 << 16 | 127 << 48);
+            gs.write_register(reg::PRIM, 6);
+            gs.write_register(reg::RGBAQ, colour);
+            gs.write_register(reg::XYZF2, 0);
+            gs.write_register(reg::XYZF2, (right * 16) | (100 * 16) << 16);
+        };
+        sprite(&mut saved, 0x8012_3456, 200);
+        sprite(&mut loaded, 0x8065_4321, 150);
+        begin(&mut saved, 0, 4, psm::CT32, (10, 10), (64, 4));
+        send(&mut saved, &pattern(64 * 4 * 2, 1));
+        let mut w = ps2_state::Writer::new();
+        saved.save_state(&mut w);
+        let state = w.into_bytes();
+        let mut cpu = Gs::default();
+        for gs in [&mut loaded, &mut cpu] {
+            gs.load_state(&mut ps2_state::Reader::new(&state)).unwrap();
+        }
+        for gs in [&mut saved, &mut loaded, &mut cpu] {
+            send(gs, &pattern(64 * 4 * 2, 2));
+            sprite(gs, 0x8000_ff00, 100);
+        }
+        let words = cpu.memory().words().to_vec();
+        assert!(saved.memory().words() == words.as_slice(), "the saved GPU differs");
+        assert!(loaded.memory().words() == words.as_slice(), "the loaded GPU differs");
     }
 
     #[test]

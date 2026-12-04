@@ -16,6 +16,9 @@
 //! Console text also goes to a console window ([`crate::console`]), over
 //! a channel that never drops text.
 //!
+//! F1 saves the whole machine to the save state file and F3 loads it
+//! ([`crate::save_state`]); the worker does it between fields.
+//!
 //! Controller port 1 is driven from the keyboard (in either window) and
 //! from a virtual controller window ([`crate::controller`]); the input
 //! reaches the emulator through [`SharedPad`], once per field.
@@ -24,14 +27,14 @@ use std::{
     io::Write,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use minifb::{Key, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use ps2_ee::EeError;
 use ps2_system::System;
 
@@ -40,6 +43,7 @@ use crate::{
     controller::{self, Controller},
     debugging::Session,
     input::{STICKS_CENTERED, SharedPad},
+    save_state,
 };
 
 /// Initial window size (the OSD's display size).
@@ -49,6 +53,14 @@ const HEIGHT: usize = 448;
 const NTSC_FIELDS_PER_SECOND: f64 = 59.94;
 /// How often the title statistics refresh.
 const TITLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the window asks the worker to do with the save state file
+/// (F1 and F3), in a shared [`AtomicU8`].
+mod state_request {
+    pub(super) const NONE: u8 = 0;
+    pub(super) const SAVE: u8 = 1;
+    pub(super) const LOAD: u8 = 2;
+}
 
 /// What the worker reports after each field.
 struct Update {
@@ -79,12 +91,13 @@ pub(crate) struct Outcome {
 
 /// Runs `system` for up to `steps` EE cycles while showing its
 /// display in a window titled `name`, under `session` if a debug server
-/// was asked for.
+/// was asked for. F1 and F3 save to and load from `state`.
 pub(crate) fn run(
     system: System,
     steps: u64,
     name: &str,
     session: Option<Session>,
+    state: std::path::PathBuf,
 ) -> Result<Outcome, String> {
     let options = WindowOptions {
         resize: true,
@@ -98,16 +111,19 @@ pub(crate) fn run(
     let mut console = ConsoleWindow::open()?;
     let mut controller = Controller::open()?;
     println!("controller port 1 keys: {}", controller::KEY_HELP);
+    println!("save state: F1 saves, F3 loads ({})", state.display());
 
     let stop = Arc::new(AtomicBool::new(false));
+    let request = Arc::new(AtomicU8::new(state_request::NONE));
     let pad = Arc::new(SharedPad::default());
     let (sender, receiver) = sync_channel(1);
     let (console_sender, console_receiver) = channel();
     let worker = {
-        let (stop, pad) = (Arc::clone(&stop), Arc::clone(&pad));
+        let (stop, pad, request) = (Arc::clone(&stop), Arc::clone(&pad), Arc::clone(&request));
+        let worker = Worker { stop, pad, request, state, sender, console: console_sender };
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulate(system, steps, &stop, &pad, &sender, &console_sender, session))
+            .spawn(move || emulate(system, steps, &worker, session))
             .map_err(|e| format!("cannot start the emulator thread: {e}"))?
     };
 
@@ -116,7 +132,7 @@ pub(crate) fn run(
         console: Some(&mut console),
         controller: Some(&mut controller),
     };
-    let shown = show(windows, &pad, &receiver, &console_receiver, name, &worker);
+    let shown = show(windows, &pad, &request, &receiver, &console_receiver, name, &worker);
     stop.store(true, Ordering::Relaxed);
     let outcome = worker.join().map_err(|_| "the emulator thread panicked".to_string())?;
     shown.map(|()| outcome)
@@ -135,6 +151,7 @@ struct Windows<'a> {
 fn show(
     mut windows: Windows<'_>,
     pad: &SharedPad,
+    request: &AtomicU8,
     receiver: &Receiver<Update>,
     console_receiver: &Receiver<(Source, Vec<u8>)>,
     name: &str,
@@ -147,6 +164,11 @@ fn show(
         let window = &mut *windows.display;
         if !window.is_open() || window.is_key_down(Key::Escape) || worker.is_finished() {
             break;
+        }
+        if window.is_key_pressed(Key::F1, KeyRepeat::No) {
+            request.store(state_request::SAVE, Ordering::Relaxed);
+        } else if window.is_key_pressed(Key::F3, KeyRepeat::No) {
+            request.store(state_request::LOAD, Ordering::Relaxed);
         }
         if windows.controller.as_ref().is_some_and(|c| !c.is_open()) {
             windows.controller = None;
@@ -197,17 +219,27 @@ fn show(
     Ok(())
 }
 
+/// What the worker shares with the window.
+struct Worker {
+    stop: Arc<AtomicBool>,
+    pad: Arc<SharedPad>,
+    /// A [`state_request`] from the window.
+    request: Arc<AtomicU8>,
+    /// The save state file.
+    state: std::path::PathBuf,
+    sender: SyncSender<Update>,
+    console: Sender<(Source, Vec<u8>)>,
+}
+
 /// The worker: runs one field at a time, no faster than a real console,
 /// until `steps`, an error or `stop`.
 fn emulate(
     mut system: System,
     steps: u64,
-    stop: &AtomicBool,
-    pad: &SharedPad,
-    sender: &SyncSender<Update>,
-    console: &Sender<(Source, Vec<u8>)>,
+    worker: &Worker,
     mut session: Option<Session>,
 ) -> Outcome {
+    let Worker { stop, pad, sender, console, .. } = worker;
     let field = system.timing().field_cycles;
     let start = system.ee.cycles();
     let started = Instant::now();
@@ -218,6 +250,17 @@ fn emulate(
     let mut due = Instant::now();
     while remaining > 0 && result.is_ok() && !stop.load(Ordering::Relaxed) {
         let chunk = field.min(remaining);
+        match worker.request.swap(state_request::NONE, Ordering::Relaxed) {
+            state_request::SAVE => {
+                report_state(save_state::save(&mut system, &worker.state), console);
+            }
+            state_request::LOAD => {
+                report_state(save_state::load(&mut system, &worker.state), console);
+                // The loaded machine's time starts now.
+                due = Instant::now();
+            }
+            _ => {}
+        }
         if let Some(port) = system.bus.sio2.pad_mut(0) {
             port.input = pad.take();
         }
@@ -258,6 +301,16 @@ fn emulate(
         system,
         result,
     }
+}
+
+/// Prints how a save or load went, in the console window too.
+fn report_state(outcome: Result<String, String>, console: &Sender<(Source, Vec<u8>)>) {
+    let line = match outcome {
+        Ok(message) => format!("{message}\n"),
+        Err(message) => format!("save state: {message}\n"),
+    };
+    print!("{line}");
+    let _ = console.send((Source::Ee, line.into_bytes()));
 }
 
 /// Prints console text produced since the last call and sends it to the

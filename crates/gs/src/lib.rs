@@ -395,6 +395,40 @@ impl Gs {
         Ok(gs)
     }
 
+    /// Appends the whole GS to a save state: registers, packet parsers,
+    /// queued vertices and everything the renderer holds (fetched from
+    /// where it works, hence `&mut`). A recording is not part of it.
+    pub fn save_state(&mut self, w: &mut ps2_state::Writer) {
+        use ps2_state::State;
+        self.display.save(w);
+        for value in [self.csr, self.imr, self.busdir, self.siglblid] {
+            value.save(w);
+        }
+        State::save(&self.draw, w);
+        self.general.save(w);
+        self.gif.save(w);
+        self.interrupt.save(w);
+        self.renderer.to_cpu().save(w);
+    }
+
+    /// Replaces the GS with what [`Gs::save_state`] wrote, on the renderer
+    /// it has now.
+    pub fn load_state(&mut self, r: &mut ps2_state::Reader<'_>) -> Result<(), ps2_state::Error> {
+        use ps2_state::State;
+        self.display.load(r)?;
+        for value in [&mut self.csr, &mut self.imr, &mut self.busdir, &mut self.siglblid] {
+            value.load(r)?;
+        }
+        State::load(&mut self.draw, r)?;
+        self.general.load(r)?;
+        self.gif.load(r)?;
+        self.interrupt.load(r)?;
+        let mut renderer = CpuRenderer::default();
+        renderer.load(r)?;
+        self.renderer.restore(renderer);
+        Ok(())
+    }
+
     /// Replaces the renderer with the one `make` builds from the current
     /// one's local memory, CLUT and transfer state (as a CPU renderer).
     /// On error the GS keeps its renderer.
@@ -541,6 +575,52 @@ mod tests {
         gs.write32(0x0080, 0x1111_2222);
         gs.write32(0x0084, 0x3333_4444);
         assert_eq!(gs.read64(0x0080), 0x3333_4444_1111_2222);
+    }
+
+    #[test]
+    fn a_state_saved_mid_packet_and_mid_transfer_goes_on_alike() {
+        use crate::{draw::reg as gp, gif::tests::tag};
+        let xyz = |x: u128, y: u128| (x * 16) | ((y * 16) << 32);
+        let mut gs = Gs::default();
+        // An upload of 4×2 CT32 pixels, half sent; a sprite with one of
+        // its two vertices; PATH3 half way through a packet.
+        gs.write_register(gp::BITBLTBUF, 1 << 48);
+        gs.write_register(gp::TRXPOS, 8 << 32);
+        gs.write_register(gp::TRXREG, 4 | (2 << 32));
+        gs.write_register(gp::TRXDIR, 0);
+        gs.write_register(gp::HWREG, 0x2222_2222_1111_1111);
+        gs.write_register(gp::FRAME_1, 1 << 16);
+        gs.write_register(gp::SCISSOR_1, 63 << 16 | 63 << 48);
+        gs.write_gif(GifPath::Path3, tag(1, true, Some(6), 0, &[0x1, 0x5, 0x5]));
+        gs.write_gif(GifPath::Path3, 0xff | (0x80 << 32));
+        gs.write_gif(GifPath::Path3, xyz(0, 4));
+        let mut w = ps2_state::Writer::new();
+        gs.save_state(&mut w);
+        let state = w.into_bytes();
+
+        let mut loaded = Gs::default();
+        loaded.write_register(gp::HWREG, 0x5555);
+        loaded
+            .set_renderer(|cpu| {
+                Ok::<_, ()>(Box::new(crate::threaded::ThreadedRenderer::new(Box::new(cpu))) as _)
+            })
+            .unwrap();
+        loaded.load_state(&mut ps2_state::Reader::new(&state)).unwrap();
+
+        for gs in [&mut gs, &mut loaded] {
+            gs.write_gif(GifPath::Path3, xyz(3, 6));
+            for value in [0x4444_4444_3333_3333, 0x6666_6666_5555_5555, 0x8888_8888_7777_7777] {
+                gs.write_register(gp::HWREG, value);
+            }
+        }
+        assert!(gs.memory().words() == loaded.memory().words());
+        assert_eq!(loaded.memory().read_32(0, 1, 11, 1), 0x8888_8888, "the upload ended");
+        assert_eq!(loaded.memory().read_32(0, 1, 1, 5), 0x80ff, "the sprite was drawn");
+        let mut again = ps2_state::Writer::new();
+        loaded.save_state(&mut again);
+        let mut original = ps2_state::Writer::new();
+        gs.save_state(&mut original);
+        assert!(again.into_bytes() == original.into_bytes());
     }
 
     #[test]

@@ -18,20 +18,24 @@ pub(crate) enum GifOutput {
     Image(u128),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Format {
+    #[default]
     Packed,
     Reglist,
     Image,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Tag {
     loops: u32,
     format: Format,
     registers: u64,
     count: u32,
 }
+
+ps2_state::unit_enum!(Format { Format::Packed, Format::Reglist, Format::Image });
+ps2_state::fields!(Tag { loops, format, registers, count });
 
 /// PACKED register descriptors.
 mod packed {
@@ -61,6 +65,8 @@ pub(crate) struct Gif {
     /// The current (or last) tag had `EOP` set.
     eop: bool,
 }
+
+ps2_state::fields!(Gif { tag, index, q, eop });
 
 impl Gif {
     /// Feeds one quadword, handing the resulting writes to `out` in order.

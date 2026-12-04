@@ -110,6 +110,32 @@ pub struct Vu {
     native: Option<Box<native::Native>>,
 }
 
+// Decoded pairs and compiled code are caches, checked against micro
+// memory (whose generation a load moves).
+ps2_state::fields!(Vu {
+    vf,
+    vi,
+    acc,
+    q,
+    p,
+    i,
+    r,
+    mac,
+    status,
+    clip,
+    pc,
+    top,
+    itop,
+    cmsar0,
+    fbrst,
+    running,
+    delayed_branch,
+    ending,
+    kick,
+    cycles,
+    pipeline,
+});
+
 /// What the interpreter derives from each micro memory instruction pair:
 /// everything that depends only on its two words, so executing it decides
 /// nothing that was decided before.
