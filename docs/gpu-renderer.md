@@ -158,6 +158,17 @@ crates/frontend  `--renderer cpu|gpu` (GPU by default for `bios`/`elf`);
   GPU tests, the trace and the boot run on both and must match the CPU
   renderer on both.
 
+## Choosing the GPU
+
+`ps2 gpus` lists the Vulkan devices (`--json` for Code Designer Studio),
+the automatic choice first: an integrated GPU before a discrete one, which
+was faster on this laptop (the renderer waits on many small read backs).
+`--gpu <part of a name>` picks another (`PS2_GPU_DEVICE` does the same when
+`--gpu` is absent); a name no device has falls back to the automatic choice
+with a note. `--renderer cpu|gpu|auto` chooses the renderer. Studio passes
+both from its **Ps2Emulator: Renderer** and **Ps2Emulator: GPU** settings.
+The startup line names the device used and the others found.
+
 ## Portability: what must hold on every GPU
 
 The renderer is checked on two GPUs from different vendors; what one

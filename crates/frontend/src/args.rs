@@ -9,7 +9,8 @@ usage:
   ps2 bios  <bios.bin> [--disc <image.iso>] [--memcard <card.ps2>] [--nvram <file.nvm>]
             [--memcard2 <card.ps2>] [--network] [--online [--online-settings <file.json>]]
             [--hdd <image.raw>] [--fast-boot]
-            [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu]
+            [--steps N] [--trace N] [--window | --interactive] [--renderer cpu|gpu|auto]
+            [--gpu <name>]
             [--debug-server <port | address:port> [--port-file <path>] [--mcp [--readonly]]]
   ps2 elf   <program.elf> [--bios <bios.bin>] [--disc <image.iso>] [--memcard <card.ps2>]
             [--nvram <file.nvm>] [--steps N] [--trace N] [--window]
@@ -18,7 +19,9 @@ usage:
   ps2 online [<settings.json>]   run the private online servers (DNS, DNAS, patch, MUIS, MAS,
             MLS, NAT, DME) for real consoles on the network, until stopped
   ps2 bench [--steps N]
-  ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu]
+  ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu|auto] [--gpu <name>]
+  ps2 gpus  [--json]   the Vulkan devices the GPU renderer can use, its automatic choice
+            first
   ps2 bench-vu [--steps N]
   ps2 hardware-map [<out.json>]   the device register map, for console packs
   ps2 asm   [<line>...] [--at <address>] [--iop]   assemble lines (or standard input), with
@@ -52,11 +55,14 @@ options:
                      regs, dma, dis <addr> [n], mem <addr> [n], io <addr> [n],
                      trace <count>, hot <count>, quit
   --window           show the display live; runs until the window is closed (or N steps)
-  --renderer cpu|gpu GS renderer: Vulkan compute (the default for bios and elf; falls
-                     back to the software rasterizer if no Vulkan device is usable) or
-                     the software rasterizer (the default for bench-gs); an integrated
-                     GPU is preferred, or set PS2_GPU_DEVICE to part of a device's
-                     name to pick it
+  --renderer cpu|gpu|auto  GS renderer: Vulkan compute (falls back to the software
+                     rasterizer if no Vulkan device is usable), the software rasterizer,
+                     or auto: gpu for bios and elf, cpu for bench-gs (the default); an
+                     integrated GPU is preferred (see --gpu)
+  --gpu <name>       run the GPU renderer on the Vulkan device with <name> in its name
+                     (any case; `ps2 gpus` lists them), e.g. --gpu radeon; without it,
+                     PS2_GPU_DEVICE does the same, else the automatic choice; a name
+                     no device has falls back to the automatic choice
   --interpreter      interpret every EE instruction (no native code)
   --gs-inline        run the GS renderer on the emulation's thread instead of its own
   --attach <address:port>  for `mcp`: the debug server to drive (default 127.0.0.1:28100)
@@ -101,6 +107,10 @@ pub(crate) enum Command {
     },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
+    /// The Vulkan devices, as text or JSON.
+    Gpus {
+        json: bool,
+    },
     /// The device register map as JSON, to `out` or standard output.
     HardwareMap {
         out: Option<PathBuf>,
@@ -175,6 +185,8 @@ pub(crate) struct Args {
     pub(crate) gs_inline: bool,
     /// `--renderer`.
     pub(crate) renderer: RendererChoice,
+    /// `--gpu`: part of the name of the Vulkan device to draw on.
+    pub(crate) gpu: Option<String>,
     /// `--debug-server`: where to serve the debug protocol.
     pub(crate) debug_server: Option<SocketAddr>,
     /// `--port-file`: where to write the debug server's port once listening.
@@ -218,6 +230,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut interpreter = false;
     let mut gs_inline = false;
     let mut renderer = RendererChoice::Default;
+    let mut gpu = None;
     let mut nvram = None;
     let (mut screenshot_every, mut presses) = (None, Vec::new());
     let mut debug_server = None;
@@ -272,9 +285,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
                 renderer = match value("--renderer")?.as_str() {
                     "cpu" => RendererChoice::Cpu,
                     "gpu" => RendererChoice::Gpu,
-                    other => return Err(format!("--renderer is cpu or gpu, not `{other}`")),
+                    "auto" => RendererChoice::Default,
+                    other => return Err(format!("--renderer is cpu, gpu or auto, not `{other}`")),
                 }
             }
+            "--gpu" => gpu = Some(value("--gpu")?).filter(|name| !name.is_empty()),
             "--attach" => attach = Some(value("--attach")?),
             "--readonly" => readonly = true,
             "--mcp" => mcp = true,
@@ -297,6 +312,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         }
         "bench-vu" => (Command::BenchVu, 2000),
         "hardware-map" => (Command::HardwareMap { out: positional.pop() }, 0),
+        "gpus" => (Command::Gpus { json }, 0),
         "mcp" => {
             let attach = attach.take().unwrap_or_else(|| crate::debugging::DEFAULT_ATTACH.into());
             (Command::Mcp { attach, readonly }, 0)
@@ -332,8 +348,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         other => return Err(format!("unknown command `{other}`")),
     };
     let is_disasm = matches!(command, Command::Disasm { .. });
-    if json && !is_disasm && !matches!(command, Command::Cds { .. }) {
-        return Err("--json works with `cds` and `disasm`".into());
+    if json && !is_disasm && !matches!(command, Command::Cds { .. } | Command::Gpus { .. }) {
+        return Err("--json works with `cds`, `disasm` and `gpus`".into());
     }
     if labels.is_some() && !matches!(command, Command::Cds { .. }) {
         return Err("--labels works with `cds`".into());
@@ -373,6 +389,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         )
     {
         return Err("--renderer gpu works with `bios`, `elf` and `bench-gs <trace>`".into());
+    }
+    // With --renderer cpu, --gpu is left unused (a launcher may pass both).
+    if gpu.is_some()
+        && !matches!(
+            command,
+            Command::Bios { .. } | Command::Elf { .. } | Command::BenchGs { trace: Some(_) }
+        )
+    {
+        return Err("--gpu works with the GPU renderer: `bios`, `elf`, `bench-gs <trace>`".into());
     }
     if window && (screenshot_every.is_some() || !presses.is_empty()) {
         return Err("--press and --screenshot-every work without --window".into());
@@ -425,6 +450,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         interpreter,
         gs_inline,
         renderer,
+        gpu,
         debug_server,
         port_file,
         mcp_http: mcp.then_some(readonly),
@@ -497,6 +523,7 @@ mod tests {
                 interpreter: false,
                 gs_inline: false,
                 renderer: RendererChoice::Default,
+                gpu: None,
                 debug_server: None,
                 port_file: None,
                 mcp_http: None,
@@ -552,6 +579,15 @@ mod tests {
         assert!(parse_str("bench-gs t.gstrace --renderer vulkan").is_err());
         assert!(parse_str("bench-gs --renderer gpu").is_err());
         assert!(parse_str("bench --renderer gpu").is_err());
+        assert_eq!(parse_str("bios b.bin --gpu Radeon").unwrap().gpu.as_deref(), Some("Radeon"));
+        // An empty name (an unset setting) is the automatic choice.
+        let empty = parse(["bios", "b.bin", "--gpu", ""].map(String::from)).unwrap();
+        assert_eq!(empty.gpu, None);
+        assert!(!parse_str("bios b.bin --renderer cpu --gpu nvidia").unwrap().wants_gpu());
+        assert!(parse_str("bench --gpu nvidia").is_err());
+        assert!(parse_str("bios b.bin --renderer auto").unwrap().wants_gpu());
+        assert!(!parse_str("bench-gs t.gstrace --renderer auto").unwrap().wants_gpu());
+        assert_eq!(parse_str("gpus --json").unwrap().command, Command::Gpus { json: true });
         assert!(parse_str("bios b.bin --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bench-gs t.gstrace --renderer gpu").unwrap().wants_gpu());
         assert!(parse_str("bios b.bin --interactive").unwrap().interactive);

@@ -192,8 +192,14 @@ pub struct GpuRenderer {
 impl GpuRenderer {
     /// A renderer on the best Vulkan device, starting from `cpu`'s memory,
     /// CLUT and transfer state.
-    pub fn new(mut cpu: CpuRenderer) -> Result<Self, Error> {
-        let mut gpu = Gpu::new()?;
+    pub fn new(cpu: CpuRenderer) -> Result<Self, Error> {
+        Self::on(cpu, None)
+    }
+
+    /// As [`GpuRenderer::new`], on the device with `device` in its name if
+    /// given (see [`Gpu::on`]).
+    pub fn on(mut cpu: CpuRenderer, device: Option<&str>) -> Result<Self, Error> {
+        let mut gpu = Gpu::on(device)?;
         gpu.write_memory(Renderer::memory(&mut cpu).words())?;
         Ok(Self {
             cpu,
