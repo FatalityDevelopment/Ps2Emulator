@@ -19,7 +19,7 @@ use ps2_state::{Error, Reader, State, Writer};
 use crate::{System, bus::SystemBus};
 
 /// Identifies a save state file.
-const MAGIC: &[u8; 8] = b"PS2STATE";
+pub const MAGIC: &[u8; 8] = b"PS2STATE";
 /// Format version, raised whenever a component's state changes shape.
 pub const VERSION: u32 = 1;
 

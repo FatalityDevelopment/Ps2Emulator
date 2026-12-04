@@ -112,6 +112,32 @@ async fn readonly_leaves_out_writes() {
     assert!(names.iter().any(|n| n == "ps2_read_memory"));
     assert!(!names.iter().any(|n| n == "ps2_write_memory" || n == "ps2_set_register"));
     assert!(!names.iter().any(|n| n == "ps2_set_patch" || n == "ps2_press"));
+    assert!(!names.iter().any(|n| n == "ps2_load_state"));
+    assert!(names.iter().any(|n| n == "ps2_save_state"));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_states_go_back_to_a_moment() {
+    let emulator = Emulator::start();
+    let client = client(&emulator.addr, false).await;
+    let write =
+        |address: &str, hex: &str| json!({ "space": "ee_ram", "address": address, "hex": hex });
+    let read = json!({ "address": "0xa0030000", "length": 4 });
+    call(&client, "ps2_write_memory", write("0x30000", "11 22 33 44")).await;
+    let (text, error) = call(&client, "ps2_save_state", json!({ "slot": 2 })).await;
+    assert!(!error && text.starts_with("saved to slot 2"), "{text}");
+    let (text, _) = call(&client, "ps2_list_states", json!({})).await;
+    assert!(text.starts_with("slot 2: "), "{text}");
+    call(&client, "ps2_write_memory", write("0x30000", "00 00 00 00")).await;
+    let (text, error) = call(&client, "ps2_load_state", json!({ "slot": 2 })).await;
+    assert!(!error && text == "loaded slot 2", "{text}");
+    let (dump, _) = call(&client, "ps2_read_memory", read).await;
+    assert!(dump.contains("11 22 33 44"), "the state put memory back: {dump}");
+    let (text, error) = call(&client, "ps2_load_state", json!({})).await;
+    assert!(error && text.contains("a slot (0-9) or a path"), "{text}");
+    let (text, error) = call(&client, "ps2_load_state", json!({ "slot": 5 })).await;
+    assert!(error && text.contains("empty"), "{text}");
     client.cancel().await.unwrap();
 }
 
