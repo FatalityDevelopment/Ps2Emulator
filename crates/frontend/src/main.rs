@@ -245,6 +245,8 @@ fn run(args: &Args) -> Result<(), String> {
     if args.interpreter {
         system.set_recompiler(false);
     }
+    // VU1 and the GS front end work beside the EE unless asked not to.
+    system.bus.graphics.set_threaded(!args.vu_inline);
     // The renderer works on a thread of its own unless asked not to.
     let threaded = |renderer: Box<dyn Renderer>| -> Box<dyn Renderer> {
         if args.gs_inline {
@@ -260,7 +262,7 @@ fn run(args: &Args) -> Result<(), String> {
         // Without a usable Vulkan device the software renderer stays.
         let (mut device, mut others) = (String::new(), Vec::new());
         let mut gpu_renderer = |system: &mut System, wanted: Option<&str>| {
-            system.bus.gs.set_renderer(|cpu| {
+            system.bus.gs().set_renderer(|cpu| {
                 ps2_gpu::GpuRenderer::on(cpu, wanted).map(|r| {
                     device = r.device().to_owned();
                     others = r.other_devices().to_vec();
@@ -297,7 +299,7 @@ fn run(args: &Args) -> Result<(), String> {
     if !on_gpu && !args.gs_inline {
         let made = system
             .bus
-            .gs
+            .gs()
             .set_renderer(|cpu| Ok::<_, std::convert::Infallible>(threaded(Box::new(cpu))));
         let Ok(()) = made;
     }
@@ -527,7 +529,7 @@ fn bench_vu(runs: u64) {
 
 /// Writes the displayed frame as a binary PPM (P6) image.
 fn save_screenshot(system: &mut System, path: &Path) -> Result<(), String> {
-    let Some(frame) = system.bus.gs.frame() else {
+    let Some(frame) = system.bus.gs().frame() else {
         println!("no screenshot: the display is off or uses an unsupported format");
         return Ok(());
     };

@@ -41,6 +41,9 @@ pub(crate) struct Shared {
     pub(crate) frames: watch::Sender<Option<Arc<proto::FrameImage>>>,
     /// Open `Frames` streams; frames are only captured while there are some.
     pub(crate) frame_subscribers: AtomicUsize,
+    /// The number of the last presented frame sent to `frames`
+    /// (`ps2_gs::Gs::presented_after`).
+    pub(crate) frame_seen: AtomicU64,
     pub(crate) next_client: AtomicU32,
     pub(crate) fields: AtomicU64,
     /// Symbols and code indexes (no emulation state).
@@ -74,6 +77,7 @@ impl Shared {
             console_history: Mutex::default(),
             frames: watch::channel(None).0,
             frame_subscribers: AtomicUsize::new(0),
+            frame_seen: AtomicU64::new(0),
             next_client: AtomicU32::new(1),
             fields: AtomicU64::new(0),
             analysis: AnalysisState::new(),

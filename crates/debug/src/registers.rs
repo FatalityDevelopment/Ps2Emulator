@@ -41,7 +41,7 @@ impl EeRegisters {
     pub fn capture(system: &System) -> Self {
         let ee = &system.ee;
         let fpu = ee.fpu();
-        let vu0 = &system.bus.vu_core[0];
+        let vu0 = &system.bus.vu0;
         Self {
             pc: ee.pc(),
             gpr: std::array::from_fn(|i| ee.gpr(i)),
@@ -154,10 +154,10 @@ pub fn set_register(
         Register::EeFpr(i) => ee.fpu_mut().set_reg(index(i, 32)?, value as u32),
         Register::EeFcr31 => ee.fpu_mut().set_control(31, value as u32),
         Register::Vu0Vf(i) => {
-            let vf = &mut system.bus.vu_core[0].vf[index(i, 32)?];
+            let vf = &mut system.bus.vu0.vf[index(i, 32)?];
             *vf = std::array::from_fn(|k| (value >> (32 * k)) as u32);
         }
-        Register::Vu0Vi(i) => system.bus.vu_core[0].vi[index(i, 16)?] = value as u16,
+        Register::Vu0Vi(i) => system.bus.vu0.vi[index(i, 16)?] = value as u16,
         Register::IopPc => system.iop.set_pc(value as u32),
         Register::IopGpr(i) => system.iop.set_gpr(index(i, 32)?, value as u32),
         Register::IopCop0(i) => system.iop.cop0_mut().write(index(i, 32)?, value as u32),

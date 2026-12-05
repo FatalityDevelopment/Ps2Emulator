@@ -5,9 +5,10 @@
 //! - GIF packets ([`Gs::write_gif`]) and general-purpose register writes
 //!   ([`Gs::write_register`]) driving a reference software rasterizer into
 //!   4 MiB of swizzled local memory (see [`draw`] for what is covered).
-//! - Host→local image transfers and display capture ([`Gs::frame`]).
+//! - Host→local image transfers and display capture ([`Gs::frame`],
+//!   [`Gs::present`]).
 
-mod display;
+pub mod display;
 pub mod draw;
 mod gif;
 pub mod memory;
@@ -19,7 +20,7 @@ pub mod threaded;
 pub mod trace;
 mod transfer;
 
-pub use display::Frame;
+pub use display::{Frame, FrameSlot};
 pub use memory::LocalMemory;
 pub use trace::{Input, Trace};
 pub use transfer::Transfers;
@@ -90,6 +91,8 @@ const DISPFB2_INDEX: usize = 9;
 const DISPLAY2_INDEX: usize = 10;
 const BGCOLOR_INDEX: usize = 14;
 const IMR_RESET: u64 = 0x7f00;
+/// The `IMR` bits that exist.
+const IMR_WRITABLE: u64 = 0x7f00;
 /// `SMODE2` bits: interlaced (`INT`) and field mode (`FFMD`).
 const SMODE2_FIELD_MODE: u64 = 0b11;
 const DISPLAY_REGISTERS: usize = (reg::BGCOLOR / 0x10) as usize + 1;
@@ -116,6 +119,54 @@ pub struct Gs {
     interrupt: bool,
     /// Inputs received since [`Gs::start_recording`], if recording.
     recording: Option<Vec<Input>>,
+    /// Frames asked for with [`Gs::present`].
+    presented: FrameSlot,
+}
+
+/// A copy of the GS's `IMR` kept beside the GS by a caller that queues
+/// work for it elsewhere (a thread): it follows the privileged writes the
+/// caller makes, so it says without asking the GS whether an event can
+/// interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterruptMask(u64);
+
+impl Default for InterruptMask {
+    fn default() -> Self {
+        Self(IMR_RESET)
+    }
+}
+
+impl InterruptMask {
+    /// Follows [`Gs::write64`].
+    pub fn write64(&mut self, offset: u32, value: u64) {
+        match offset & !7 {
+            reg::CSR if value & csr::RESET != 0 => self.0 = IMR_RESET,
+            reg::IMR => self.0 = value & IMR_WRITABLE,
+            _ => {}
+        }
+    }
+
+    /// Follows [`Gs::write32`].
+    pub fn write32(&mut self, offset: u32, value: u32) {
+        let shifted = u64::from(value) << ((offset & 4) * 8);
+        match offset & !7 {
+            reg::CSR => self.write64(offset, shifted),
+            // The upper half holds no mask bits.
+            reg::IMR if offset & 4 == 0 => self.0 = shifted & IMR_WRITABLE,
+            _ => {}
+        }
+    }
+
+    /// GIF data can raise the GS interrupt: `SIGNAL` or `FINISH` is
+    /// unmasked.
+    pub fn gif_events(&self) -> bool {
+        self.0 & (IMR_SIGMSK | IMR_FINISHMSK) != IMR_SIGMSK | IMR_FINISHMSK
+    }
+
+    /// Vertical sync raises the GS interrupt ([`Gs::vblank_start`]).
+    pub fn vsync(&self) -> bool {
+        self.0 & IMR_VSMSK == 0
+    }
 }
 
 /// The three ways GIF data reaches the GS, each with its own packet state.
@@ -143,6 +194,7 @@ impl Default for Gs {
             gif: Default::default(),
             interrupt: false,
             recording: None,
+            presented: FrameSlot::default(),
         }
     }
 }
@@ -169,7 +221,7 @@ impl Gs {
     fn apply_write64(&mut self, offset: u32, value: u64) {
         match offset & !7 {
             reg::CSR => self.write_csr(value),
-            reg::IMR => self.imr = value & 0x7f00,
+            reg::IMR => self.imr = value & IMR_WRITABLE,
             reg::BUSDIR => self.busdir = value & 1,
             reg::SIGLBLID => self.siglblid = value,
             o if o <= reg::BGCOLOR => self.display[(o / 0x10) as usize] = value,
@@ -202,7 +254,18 @@ impl Gs {
     pub fn vblank_start(&mut self) -> bool {
         self.record(Input::VblankStart);
         self.csr |= csr::VSINT;
-        self.imr & IMR_VSMSK == 0
+        self.interrupt_mask().vsync()
+    }
+
+    /// `IMR`, to start an [`InterruptMask`] from.
+    pub fn interrupt_mask(&self) -> InterruptMask {
+        InterruptMask(self.imr)
+    }
+
+    /// Where [`Gs::present`] puts frames, for a caller to read them from
+    /// while the GS works elsewhere.
+    pub fn frame_slot(&self) -> FrameSlot {
+        self.presented.clone()
     }
 
     /// Leaves vertical blank: the next field begins.
@@ -342,6 +405,7 @@ impl Gs {
             gif: self.gif,
             interrupt: self.interrupt,
             recording: None,
+            presented: FrameSlot::default(),
         }
     }
 
@@ -442,16 +506,38 @@ impl Gs {
     }
 
     /// The frame the CRTC shows: the enabled read circuits combined by
-    /// the merge circuit (see `display`).
+    /// the merge circuit (see `display`). Waits for everything submitted
+    /// to the renderer to be done.
     pub fn frame(&mut self) -> Option<Frame> {
-        let output = display::Output {
+        let output = self.output();
+        self.renderer.frame(&output)
+    }
+
+    /// Asks for the frame the CRTC shows now without waiting for the
+    /// renderer: [`Gs::presented_after`] returns it once the renderer has
+    /// done everything submitted before. A renderer working on another
+    /// thread draws on meanwhile, which [`Gs::frame`] would stop for.
+    pub fn present(&mut self) {
+        let output = self.output();
+        self.renderer.present(&output, &self.presented);
+    }
+
+    /// The latest frame [`Gs::present`] asked for that is ready, with its
+    /// number, if that number is above `seen` (frames are numbered from 1;
+    /// a `None` frame: no circuit showed anything).
+    pub fn presented_after(&self, seen: u64) -> Option<(u64, Option<Frame>)> {
+        self.presented.after(seen)
+    }
+
+    /// The registers the display output depends on.
+    fn output(&self) -> display::Output {
+        display::Output {
             pmode: self.display[PMODE_INDEX],
             circuit1: (self.display[DISPFB1_INDEX], self.display[DISPLAY1_INDEX]),
             circuit2: (self.display[DISPFB2_INDEX], self.display[DISPLAY2_INDEX]),
             bgcolor: self.display[BGCOLOR_INDEX],
             field_mode: self.display[SMODE2_INDEX] & SMODE2_FIELD_MODE == SMODE2_FIELD_MODE,
-        };
-        display::output(self.renderer.memory(), output)
+        }
     }
 
     fn raise(&mut self, event: u64, mask: u64) {
@@ -467,8 +553,8 @@ impl Gs {
             let mut renderer =
                 std::mem::replace(&mut self.renderer, Box::new(CpuRenderer::default()));
             renderer.reset();
-            let recording = self.recording.take();
-            *self = Self { renderer, recording, ..Self::default() };
+            let (recording, presented) = (self.recording.take(), self.presented.clone());
+            *self = Self { renderer, recording, presented, ..Self::default() };
             return;
         }
         self.csr &= !(value & csr::EVENTS);
@@ -621,6 +707,70 @@ mod tests {
         let mut original = ps2_state::Writer::new();
         gs.save_state(&mut original);
         assert!(again.into_bytes() == original.into_bytes());
+    }
+
+    #[test]
+    fn an_interrupt_mask_follows_imr_through_privileged_writes() {
+        let mut gs = Gs::default();
+        let mut mask = InterruptMask::default();
+        assert_eq!(mask, gs.interrupt_mask());
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let offset = [reg::CSR, reg::CSR + 4, reg::IMR, reg::IMR + 4][(seed % 4) as usize];
+            // A reset now and then; mask bits most of the time.
+            let value = match (seed >> 8) % 8 {
+                0 => csr::RESET,
+                1 => seed.rotate_left(20) | csr::RESET,
+                _ => seed.rotate_right(12),
+            };
+            if seed >> 63 == 0 {
+                gs.write64(offset & !7, value);
+                mask.write64(offset & !7, value);
+            } else {
+                gs.write32(offset, value as u32);
+                mask.write32(offset, value as u32);
+            }
+            assert_eq!(mask, gs.interrupt_mask(), "after {value:#x} to {offset:#x}");
+        }
+    }
+
+    #[test]
+    fn presented_frames_show_memory_as_it_was_when_asked_for() {
+        use crate::draw::reg as gp;
+        let mut gs = Gs::default();
+        gs.set_renderer(|cpu| {
+            Ok::<_, ()>(Box::new(crate::threaded::ThreadedRenderer::new(Box::new(cpu))) as _)
+        })
+        .unwrap();
+        // Circuit 1, opaque, shows a 64×2 CT32 buffer at block 0.
+        gs.write64(reg::PMODE, 0xff21);
+        gs.write64(0x0070, 1 << 9);
+        gs.write64(0x0080, (63u64 << 32) | (1u64 << 44));
+        let upload = |gs: &mut Gs, value: u64| {
+            gs.write_register(gp::BITBLTBUF, 1 << 48);
+            gs.write_register(gp::TRXPOS, 0);
+            gs.write_register(gp::TRXREG, 2 | (1 << 32));
+            gs.write_register(gp::TRXDIR, 0);
+            gs.write_register(gp::HWREG, value);
+        };
+        assert!(gs.presented_after(0).is_none(), "nothing asked for yet");
+        upload(&mut gs, 0x00ff_0000_0000_00ff);
+        gs.present();
+        let first = gs.frame();
+        upload(&mut gs, 0x0000_ff00_0000_ff00);
+        gs.present();
+        let second = gs.frame();
+        assert_ne!(first, second);
+
+        // `frame` waited for the worker, so both requests were done.
+        let (number, frame) = gs.presented_after(0).expect("presented");
+        assert_eq!((number, frame), (2, second));
+        assert!(gs.presented_after(2).is_none(), "no newer frame");
+        let red = first.unwrap();
+        assert_eq!(&red.rgba[..8], [0xff, 0, 0, 0xff, 0, 0, 0xff, 0xff]);
     }
 
     #[test]

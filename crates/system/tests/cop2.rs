@@ -42,7 +42,7 @@ fn ee_code_drives_vu0_and_starts_vu1() {
     let qword = vector.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
     system.bus.write128(0x2_0000, qword);
     // VU1 program at pair 2: IADDIU vi3 = vi0 + 42 with the E bit.
-    let vu1 = &mut system.bus.vu[1];
+    let vu1 = &mut system.bus.vu_memory(1);
     vu1.write_micro_word(16, (0x08 << 25) | (3 << 16) | 42);
     vu1.write_micro_word(20, 0x0000_02ff | (1 << 30));
     vu1.write_micro_word(24, 0x8000_033c);
@@ -58,5 +58,5 @@ fn ee_code_drives_vu0_and_starts_vu1() {
     let expected = doubled.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
     assert_eq!(system.ee.gpr(T1), expected, "QMFC2");
     assert_eq!(system.bus.read128(0x2_0010), expected, "SQC2");
-    assert_eq!(system.bus.vu_core[1].vi[3], 42, "CMSAR1 ran VU1");
+    assert_eq!(system.bus.vu(1).vi[3], 42, "CMSAR1 ran VU1");
 }

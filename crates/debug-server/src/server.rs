@@ -202,8 +202,10 @@ impl Server {
         self.shared.devices.field_start(system);
     }
 
-    /// Counts a finished field and, while `Frames` streams are open,
-    /// captures the displayed frame for them. While clients follow events,
+    /// Counts a finished field and, while `Frames` streams are open, asks
+    /// for the displayed frame and sends them the latest one ready (the
+    /// GS renderer's thread finishes a frame while the next field runs, so
+    /// a frame's `field` is the one it was sent in). While clients follow events,
     /// now and then reports IOP modules loaded and unloaded.
     pub fn field_done(&self, system: &mut System) {
         let field = self.shared.fields.fetch_add(1, Ordering::Relaxed) + 1;
@@ -213,7 +215,11 @@ impl Server {
         if self.shared.frame_subscribers.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if let Some(frame) = system.bus.gs.frame() {
+        system.bus.graphics.present();
+        let seen = self.shared.frame_seen.load(Ordering::Relaxed);
+        let Some((number, frame)) = system.bus.graphics.presented_after(seen) else { return };
+        self.shared.frame_seen.store(number, Ordering::Relaxed);
+        if let Some(frame) = frame {
             let image = proto::FrameImage {
                 width: frame.width,
                 height: frame.height,
