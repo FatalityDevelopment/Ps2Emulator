@@ -85,6 +85,9 @@ pub struct Gpu {
     staging: vk::Buffer,
     /// GPU scratch as big as memory (copies).
     scratch: vk::Buffer,
+    /// Host-visible copy of the pages a presented frame shows, read back
+    /// without waiting ([`Gpu::start_page_read`]).
+    shown: vk::Buffer,
     /// Host-visible data of uploads (each as big as memory), used in turn
     /// and kept apart from `staging`, so an upload waits neither for the
     /// ones before it nor for a push.
@@ -141,6 +144,7 @@ impl Gpu {
         let memory = vulkan.buffer(bytes, Memory::Device)?;
         let mut staging = vulkan.buffer(bytes, Memory::Readback)?;
         let scratch = vulkan.buffer(bytes, Memory::Device)?;
+        let shown = vulkan.buffer(bytes, Memory::Readback)?;
         let uploads: Vec<vk::Buffer> = (0..UPLOAD_BUFFERS)
             .map(|_| vulkan.buffer(bytes, Memory::Host))
             .collect::<Result<_, _>>()?;
@@ -193,6 +197,7 @@ impl Gpu {
             memory,
             staging,
             scratch,
+            shown,
             uploads,
             upload_slot: 0,
             upload_used: 0,
@@ -291,6 +296,52 @@ impl Gpu {
             })
             .collect();
         if steps.is_empty() { Ok(()) } else { self.vulkan.submit_async(&steps) }
+    }
+
+    /// Starts copying the pages in `set` out of GPU memory, after the work
+    /// already submitted, without waiting for it (but for the copy before,
+    /// if it is still running); [`Gpu::finish_page_read`] takes them.
+    pub fn start_page_read(&mut self, set: &Pages) -> Result<(), Error> {
+        self.submit_uploads()?;
+        self.vulkan.wait_free(&self.shown)?;
+        let steps: Vec<Step> = runs(set)
+            .into_iter()
+            .map(|(first, count)| Step::Copy {
+                from: &self.memory,
+                from_offset: (first * PAGE_WORDS * 4) as u64,
+                to: &self.shown,
+                to_offset: (first * PAGE_WORDS * 4) as u64,
+                size: (count * PAGE_WORDS * 4) as u64,
+            })
+            .collect();
+        if steps.is_empty() { Ok(()) } else { self.vulkan.submit_async(&steps) }
+    }
+
+    /// Whether the copy [`Gpu::start_page_read`] started is done (looks
+    /// without waiting).
+    pub fn page_read_done(&mut self) -> Result<bool, Error> {
+        self.vulkan.retire()?;
+        Ok(!self.shown.is_busy())
+    }
+
+    /// Puts the pages of `set` that [`Gpu::start_page_read`] copied into
+    /// `words` (all of local memory), waiting for the copy if need be.
+    ///
+    /// # Panics
+    ///
+    /// If `words` is not exactly the size of local memory.
+    pub fn finish_page_read(&mut self, words: &mut [u32], set: &Pages) -> Result<(), Error> {
+        assert_eq!(words.len(), WORDS, "all of local memory");
+        self.vulkan.wait_free(&self.shown)?;
+        for (first, count) in runs(set) {
+            let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
+            let mut bytes = vec![0; (end - start) * 4];
+            self.shown.read(start * 4, &mut bytes);
+            for (word, chunk) in words[start..end].iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*chunk);
+            }
+        }
+        Ok(())
     }
 
     /// Reads the pages in `set` from the GPU into `words` (all of local

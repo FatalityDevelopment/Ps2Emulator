@@ -38,7 +38,7 @@ use crate::{
 const BATCH: usize = 64;
 /// Batches the worker may have waiting before the caller waits for it: a
 /// renderer slower than the emulation must slow it down, not fill memory.
-const QUEUED_BATCHES: usize = 64;
+const QUEUED_BATCHES: usize = 512;
 
 /// One request that needs no answer.
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +66,14 @@ struct Batch {
 }
 
 impl Batch {
+    /// Empties the batch, keeping its memory.
+    fn clear(&mut self) {
+        self.commands.clear();
+        self.draws.clear();
+        self.data.clear();
+        self.slots.clear();
+    }
+
     fn run(&self, renderer: &mut dyn Renderer) {
         let mut data = &self.data[..];
         let mut draws = self.draws.iter();
@@ -118,6 +126,9 @@ pub struct ThreadedRenderer {
     work: Option<SyncSender<Message>>,
     /// The renderer coming home.
     back: Receiver<Box<dyn Renderer>>,
+    /// Batches the worker ran, emptied, to be filled again (allocating and
+    /// freeing them on two threads cost a few percent of each).
+    spare: Receiver<Batch>,
     worker: Option<JoinHandle<()>>,
     /// A local→host transfer is active (see the module documentation).
     downloading: bool,
@@ -142,6 +153,7 @@ impl ThreadedRenderer {
     pub fn new(renderer: Box<dyn Renderer>) -> Self {
         let (work, messages) = sync_channel::<Message>(QUEUED_BATCHES);
         let (send_back, back) = sync_channel(1);
+        let (send_spare, spare) = sync_channel(QUEUED_BATCHES);
         let worker = std::thread::Builder::new()
             .name("gs".into())
             .spawn(move || {
@@ -149,10 +161,13 @@ impl ThreadedRenderer {
                 for message in messages {
                     match message {
                         Message::Take(taken) => renderer = Some(taken),
-                        Message::Run(batch) => {
+                        Message::Run(mut batch) => {
                             batch.run(
                                 &mut **renderer.as_mut().expect("the worker has the renderer"),
                             );
+                            batch.clear();
+                            // Dropped instead if the caller has enough.
+                            let _ = send_spare.try_send(batch);
                         }
                         Message::Return => {
                             let renderer = renderer.take().expect("the worker has the renderer");
@@ -170,6 +185,7 @@ impl ThreadedRenderer {
             batch: Batch::default(),
             work: Some(work),
             back,
+            spare,
             worker: Some(worker),
             downloading,
         }
@@ -189,7 +205,8 @@ impl ThreadedRenderer {
         if let Some(renderer) = self.home.take() {
             self.tell(Message::Take(renderer));
         }
-        let batch = std::mem::take(&mut self.batch);
+        let spare = self.spare.try_recv().unwrap_or_default();
+        let batch = std::mem::replace(&mut self.batch, spare);
         self.tell(Message::Run(batch));
     }
 
@@ -224,10 +241,7 @@ impl ThreadedRenderer {
         let renderer = &mut **self.home.as_mut().expect("just brought home");
         if !self.batch.commands.is_empty() {
             self.batch.run(renderer);
-            self.batch.commands.clear();
-            self.batch.draws.clear();
-            self.batch.data.clear();
-            self.batch.slots.clear();
+            self.batch.clear();
         }
         renderer
     }
