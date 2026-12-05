@@ -615,6 +615,9 @@ impl Renderer for GpuRenderer {
             }
             Setup::Unsupported => {}
         }
+        // Pending draws that sample or depth-test the pages the CPU writes
+        // must run first: they would see its pixels otherwise.
+        self.flush_if_busy(&writes);
         self.cpu_read(&reads);
         let drawn = self.cpu.draw(draw);
         if drawn {
@@ -1406,6 +1409,39 @@ mod tests {
             sprite(gs, 0xff00, 50);
             begin(gs, 64 * 32, 4, psm::Z32, (0, 0), (32, 32));
             send(gs, &[0; 32 * 32 * 4]);
+        });
+    }
+
+    #[test]
+    fn primitives_the_cpu_draws_wait_for_draws_sampling_their_pages() {
+        same_memory(|gs| {
+            gs.write_register(reg::SCISSOR_1, 255 << 16 | 255 << 48);
+            gs.write_register(reg::PRMODECONT, 1);
+            // A 16×16 texture at page 64.
+            begin(gs, 64 * 32, 1, psm::CT32, (0, 0), (16, 16));
+            send(gs, &pattern(16 * 16 * 4, 7));
+            // A pending GPU sprite on the frame at page 0 samples it
+            // (decal, UV given).
+            gs.write_register(reg::FRAME_1, 4 << 16);
+            gs.write_register(reg::ZBUF_1, 128 | 1 << 32);
+            gs.write_register(reg::TEST_1, 1 << 16 | 1 << 17);
+            let tex0 = (64 * 32) | 1 << 14 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35;
+            gs.write_register(reg::TEX0_1, tex0);
+            gs.write_register(reg::PRIM, 6 | 1 << 4 | 1 << 8);
+            gs.write_register(reg::UV, 0);
+            gs.write_register(reg::XYZ2, 0);
+            gs.write_register(reg::UV, (16 << 4) | (16 << 4) << 16);
+            gs.write_register(reg::XYZ2, (16 << 4) | (16 << 4) << 16);
+            // Then a sprite onto the texture's page whose depth buffer is
+            // on that page too: the CPU draws it, and the pending sprite
+            // must still sample the texture as it was.
+            gs.write_register(reg::FRAME_1, 64 | 1 << 16);
+            gs.write_register(reg::ZBUF_1, 64);
+            gs.write_register(reg::TEST_1, 1 << 16 | 2 << 17);
+            gs.write_register(reg::PRIM, 6);
+            gs.write_register(reg::RGBAQ, 0x8000_ff00);
+            gs.write_register(reg::XYZ2, 0xffff_ffff << 32);
+            gs.write_register(reg::XYZ2, (16 << 4) | (16 << 4) << 16 | 0xffff_ffff << 32);
         });
     }
 
