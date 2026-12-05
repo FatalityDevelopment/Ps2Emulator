@@ -1415,6 +1415,7 @@ dependencies = [
  "ps2-debug-server",
  "ps2-dev9",
  "ps2-ee",
+ "ps2-sio2",
  "ps2-system",
  "rmcp",
  "schemars",
