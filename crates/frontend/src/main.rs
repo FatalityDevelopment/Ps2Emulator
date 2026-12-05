@@ -398,9 +398,7 @@ fn run(args: &Args) -> Result<(), String> {
         }
     } else if let Some(mut session) = session {
         let started = Instant::now();
-        let start_cycles = system.ee.cycles();
-        let result = run_debugged(&mut system, args.steps, &mut session);
-        let executed = system.ee.cycles() - start_cycles;
+        let (executed, result) = run_debugged(&mut system, args.steps, &mut session);
         report(&mut system, executed, started.elapsed().as_secs_f64(), &VecDeque::new());
         if let Err(error) = result {
             println!("stopped: {error}");
@@ -654,20 +652,22 @@ fn execute(system: &mut System, args: &Args) {
 
 /// Runs field by field under a debug session for up to `steps` EE cycles,
 /// printing console text as it comes (and sending it to subscribers).
+/// Returns the cycles run: counted by field, as a save state loaded by a
+/// client moves the EE's clock.
 fn run_debugged(
     system: &mut System,
     steps: u64,
     session: &mut Session,
-) -> Result<(), ps2_ee::EeError> {
+) -> (u64, Result<(), ps2_ee::EeError>) {
     let field = system.timing().field_cycles;
-    let start = system.ee.cycles();
     let never = AtomicBool::new(false);
-    loop {
-        let executed = system.ee.cycles() - start;
-        if executed >= steps {
-            return Ok(());
+    let mut executed = 0;
+    while executed < steps {
+        let chunk = field.min(steps - executed);
+        if let Err(error) = session.run_field(system, chunk, &never) {
+            return (executed, Err(error));
         }
-        session.run_field(system, field.min(steps - executed), &never)?;
+        executed += chunk;
         let (ee, iop) = (system.bus.take_console_output(), system.bus.iop_console.take());
         if !ee.is_empty() || !iop.is_empty() {
             let mut out = std::io::stdout().lock();
@@ -677,6 +677,7 @@ fn run_debugged(
             session.console(&ee, &iop);
         }
     }
+    (executed, Ok(()))
 }
 
 /// Runs field by field, applying the `--press` script to controller port 1
