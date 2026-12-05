@@ -137,9 +137,14 @@ fn a_chain_started_with_a_count_and_an_ending_tag_sends_only_that_block() {
     assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff], "only the block was sent");
     assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
 
-    // With a tag that continues the chain (CNT in CHCR.TAG), TADR is followed.
+    // With a tag that continues the chain left in CHCR.TAG (CNT, the last
+    // tag read before the chain paused), TADR is followed. CHCR.TAG is
+    // read-only: the restart writes zeros there, as SOCOM II's VIF1
+    // restarts do, and the tag stays.
     let mut system = system_with(&packet, &red);
-    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN | (1 << 28));
+    system.bus.dmac.channels[2].chcr = 1 << 28;
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
+    assert_eq!(system.bus.read32(GIF_CHCR) >> 16, 1 << 12, "the tag is kept");
     system.run(10).unwrap();
     assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff], "then the chain at TADR");
 }
