@@ -254,6 +254,8 @@ fn run(args: &Args) -> Result<(), String> {
         }
     };
     let mut on_gpu = false;
+    // How the GS draws, for the debug server's clients.
+    let mut renderer_label = String::from("CPU");
     if args.wants_gpu() {
         // Without a usable Vulkan device the software renderer stays.
         let (mut device, mut others) = (String::new(), Vec::new());
@@ -277,6 +279,7 @@ fn run(args: &Args) -> Result<(), String> {
         match made {
             Ok(()) => {
                 println!("GS renderer: GPU ({device})");
+                renderer_label = format!("GPU · {device}");
                 if !others.is_empty() {
                     println!(
                         "  other Vulkan devices: {} (--gpu <part of a name> picks one)",
@@ -355,11 +358,14 @@ fn run(args: &Args) -> Result<(), String> {
         Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
         None => None,
     };
-    // With a debug server, clients may swap memory cards: each card is saved
-    // to its own file on exit, not the slot-1 card to --memcard's.
+    if let Some(session) = &session {
+        debugging::set_renderer(session, renderer_label);
+    }
     if let (Some(session), Some(servers)) = (&session, &online) {
         debugging::set_online(session, std::sync::Arc::clone(servers));
     }
+    // With a debug server, clients may swap memory cards: each card is saved
+    // to its own file on exit, not the slot-1 card to --memcard's.
     let memcards = session.as_ref().map(debugging::memcard_paths);
     if let Some(paths) = &memcards {
         for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {

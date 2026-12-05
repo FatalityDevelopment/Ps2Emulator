@@ -237,6 +237,12 @@ impl Server {
         }
     }
 
+    /// Says how the GS draws ("GPU · <device>", "CPU"), for `Target.Describe`;
+    /// the first call wins.
+    pub fn set_renderer(&self, renderer: String) {
+        let _ = self.shared.renderer.set(renderer);
+    }
+
     /// The files of the cards in the memory card slots: set the one given at
     /// launch, and save each card to its current file on exit (clients can
     /// swap cards).
