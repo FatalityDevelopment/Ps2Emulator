@@ -839,7 +839,6 @@ impl LocalMemory {
     }
 
     /// The words at their fixed size, as texture sampling takes them.
-    #[cfg(test)]
     pub(crate) fn as_words(&self) -> &Words {
         &self.words
     }

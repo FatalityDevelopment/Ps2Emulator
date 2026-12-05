@@ -16,9 +16,12 @@
 //! circuits are placed at the top left of the output: the display area
 //! offsets (`DISPLAYn.DX`/`DY`) are not modelled.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    sync::{Arc, Condvar, Mutex, PoisonError},
+    time::Duration,
+};
 
-use crate::memory::{Buffer, LocalMemory, psm};
+use crate::memory::{Buffer, HalfRow, LocalMemory, Scanline, WordRow, Words, psm};
 
 /// A captured frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,20 +86,40 @@ impl Output {
 /// Frames are numbered from 1 so that several readers can each tell a new
 /// one from one they have seen.
 #[derive(Debug, Clone, Default)]
-pub struct FrameSlot(Arc<Mutex<(u64, Option<Frame>)>>);
+pub struct FrameSlot(Arc<(Mutex<Numbered>, Condvar)>);
+
+/// The latest frame put in a [`FrameSlot`] and its number.
+type Numbered = (u64, Option<Frame>);
 
 impl FrameSlot {
     /// Puts the frame for a request (`None`: no circuit shows anything),
     /// replacing the one before.
     pub fn put(&self, frame: Option<Frame>) {
-        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
         *slot = (slot.0 + 1, frame);
+        self.0.1.notify_all();
+    }
+
+    /// The number of the latest frame put (0 before the first).
+    pub fn number(&self) -> u64 {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// Waits up to `timeout` for frame `number` to be put; whether it was.
+    pub fn wait_for(&self, number: u64, timeout: Duration) -> bool {
+        let slot = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (slot, _) = self
+            .0
+            .1
+            .wait_timeout_while(slot, timeout, |slot| slot.0 < number)
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.0 >= number
     }
 
     /// The latest frame put and its number, if its number is above
     /// `seen`.
     pub fn after(&self, seen: u64) -> Option<(u64, Option<Frame>)> {
-        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
         (slot.0 > seen).then(|| slot.clone())
     }
 }
@@ -137,6 +160,11 @@ pub fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
             .then_some(((output.pmode >> pmode::ALP_SHIFT) & 0xff) as u16);
         covered(&first, width, &mut rgba, |pixel, target| {
             let alpha = fixed.unwrap_or_else(|| (u16::from(pixel[3]) * 2).min(255));
+            if alpha == 255 {
+                // Opaque (the usual case): the blend is a copy.
+                target[..3].copy_from_slice(&pixel[..3]);
+                return;
+            }
             for (target, &source) in target[..3].iter_mut().zip(&pixel[..3]) {
                 *target = blend(source, *target, alpha);
             }
@@ -190,27 +218,30 @@ fn area(dispfb: u64, display: u64, field_mode: bool) -> Option<Area> {
 /// shown on both fields, so it is doubled here and the frame keeps the
 /// display's size and aspect.
 fn capture(memory: &LocalMemory, area: Area) -> Frame {
+    // The format is chosen once a frame, each line's addressing once a line.
+    match area.buffer.psm {
+        psm::CT32 => capture_as::<WordRow>(memory.as_words(), area, u32::to_le_bytes),
+        psm::CT24 => capture_as::<WordRow>(memory.as_words(), area, |value| {
+            let [r, g, b, _] = value.to_le_bytes();
+            [r, g, b, 0x80]
+        }),
+        _ => capture_as::<HalfRow>(memory.as_words(), area, rgba_from_16),
+    }
+}
+
+/// [`capture`] through scanlines of type `R`, each pixel made RGBA by
+/// `colour`.
+fn capture_as<R: Scanline>(words: &Words, area: Area, colour: impl Fn(u32) -> [u8; 4]) -> Frame {
     let Area { buffer, x: x0, y: y0, width, lines, height } = area;
     let field_mode = lines != height;
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     let row_bytes = (width * 4) as usize;
-    for y in 0..height {
-        if field_mode && y % 2 == 1 {
-            // The second field shows the line the first field just read.
-            rgba.extend_from_within(rgba.len() - row_bytes..);
-            continue;
-        }
-        let line = if field_mode { y / 2 } else { y };
-        for x in 0..width {
-            let value = memory.read(buffer, x0 + x, y0 + line);
-            rgba.extend_from_slice(&match buffer.psm {
-                psm::CT32 => value.to_le_bytes(),
-                psm::CT24 => {
-                    let [r, g, b, _] = value.to_le_bytes();
-                    [r, g, b, 0x80]
-                }
-                _ => rgba_from_16(value),
-            });
+    let mut rgba = vec![0; row_bytes * height as usize];
+    for (y, out) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+        // In field mode both lines of a pair show the line the field read.
+        let line = if field_mode { y as u32 / 2 } else { y as u32 };
+        let row = R::new(buffer, y0 + line);
+        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+            pixel.copy_from_slice(&colour(row.read(words, x)));
         }
     }
     Frame { width, height, rgba }
@@ -327,5 +358,41 @@ mod tests {
             red(&capture(&memory, area(dispfb, display, false).unwrap())),
             [0x10, 0x20, 0x30, 0x40]
         );
+    }
+
+    #[test]
+    fn captures_match_reading_each_pixel() {
+        let mut memory = LocalMemory::default();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for word in memory.raw_words_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *word = seed as u32;
+        }
+        for psm in [psm::CT32, psm::CT24, psm::CT16, psm::CT16S] {
+            for field_mode in [false, true] {
+                let buffer = Buffer { base: 96, width: 3, psm };
+                let area = Area { buffer, x: 37, y: 21, width: 150, lines: 40, height: 80 };
+                let area = Area { lines: if field_mode { 40 } else { 80 }, ..area };
+                let frame = capture(&memory, area);
+                for y in 0..80 {
+                    let line = if field_mode { y / 2 } else { y };
+                    for x in 0..150 {
+                        let value = memory.read(buffer, 37 + x, 21 + line);
+                        let expected = match psm {
+                            psm::CT32 => value.to_le_bytes(),
+                            psm::CT24 => {
+                                let [r, g, b, _] = value.to_le_bytes();
+                                [r, g, b, 0x80]
+                            }
+                            _ => rgba_from_16(value),
+                        };
+                        let at = ((y * 150 + x) * 4) as usize;
+                        assert_eq!(frame.rgba[at..at + 4], expected, "{psm:#x} ({x}, {y})");
+                    }
+                }
+            }
+        }
     }
 }

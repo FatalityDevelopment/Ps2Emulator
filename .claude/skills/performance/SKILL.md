@@ -418,6 +418,43 @@ on a drawn page, and a `T8` upload one unit wide whose page rows alias,
 which the upload shader refuses), CPU uploads (`Transfers::feed`) ~12%,
 CPU CLUT loads ~5%.
 
+Second round (same state, `--window`, 4 interleaved runs, median):
+26.6 s → 22.2 s, about 17% more. What each thread waited on was timed
+directly (`Instant` around channel sends and receives, and around each
+Vulkan fence wait with `#[track_caller]`); that showed far more than the
+sampling profiler, where every wait is one `ZwWaitForAlertByThreadId`.
+
+- **Queues sized for whole fields.** The EE was blocked 6.8 s of 22 on
+  a full queue to `vu1-gs` while the worker sat idle during game logic:
+  work comes in bursts. Queues of 512 batches (EE → worker, worker →
+  renderer) let one field's drawing overlap the next field's logic. So
+  the player does not see old frames, `GraphicsPort::present` lets
+  emulation run at most `FIELDS_IN_FLIGHT` (2) presented frames ahead.
+  The `CSR` reads that drain the worker (~1 per field, SOCOM's vblank
+  handler) cost only 0.1–2 s: exactness needs them, since VU1 kicks can
+  set `FINISH`/`SIGNAL`.
+- **Frames read back without waiting.** `GpuRenderer::present` copies
+  the shown pages to a host buffer asynchronously and puts the frame in
+  its slot once the copy's fence has signalled (`Vulkan::retire`, at the
+  latest at the next present), instead of a synchronous read back that
+  drained the GPU every field. `display::capture` reads through
+  `WordRow`/`HalfRow` scanlines, the format chosen once a frame: 11.8%
+  → 4.3% of the renderer thread.
+- **Uploads whose lines share addresses go to the GPU in bands.** A
+  buffer narrower than a page (SOCOM: `T8` 64×128, one unit wide) or a
+  width that is not whole pages makes lines of pages land on each other;
+  the GS keeps the later write. Written a line of pages at a time, in
+  order (`GpuRenderer::upload_bands`), each band is free of shared
+  addresses. Synchronous read backs 3.9 s → 0.26 s per 2 G cycles.
+- **Batch vectors recycled.** Each 1024-op batch was a fresh 32 KiB
+  allocation freed on the other thread (`NtAllocateVirtualMemory`,
+  `NtFreeVirtualMemory`, heap calls ~5% of both threads); emptied
+  batches now go back on a spare channel.
+
+After it the renderer thread idles ~25%; the EE thread (~86% busy:
+recompiled code, the step loop, VIF unpack, GIF DMA) and `vu1-gs` (~82%:
+native VU code 37%, `Gs::write_gif`, `Graphics::apply`) are the limits.
+
 ## Profiling
 
 On Windows (no admin rights, nothing to install) there is a sampling
