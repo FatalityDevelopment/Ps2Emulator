@@ -747,6 +747,23 @@ impl Vulkan {
         Ok(())
     }
 
+    /// Retires the running submissions that have finished, without
+    /// waiting: host buffers only they used are free again.
+    pub(crate) fn retire(&mut self) -> Result<(), Error> {
+        for n in 0..IN_FLIGHT {
+            if !self.slots[n].in_flight {
+                continue;
+            }
+            // SAFETY: the fence belongs to the submission in this slot.
+            let done = unsafe { self.shared.device.get_fence_status(self.slots[n].fence) }
+                .map_err(failed("vkGetFenceStatus"))?;
+            if done {
+                self.wait_slot(n)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Waits for running submissions, oldest first, until none uses
     /// `buffer`.
     pub(crate) fn wait_free(&mut self, buffer: &Buffer) -> Result<(), Error> {

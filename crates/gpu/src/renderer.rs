@@ -36,7 +36,7 @@
 //! has no way to report it and there is nothing to continue with.
 
 use ps2_gs::{
-    Frame,
+    Frame, FrameSlot, LocalMemory,
     display::{self, Output},
     draw::{Draw, Primitive, Setup},
     memory::{Buffer, psm},
@@ -181,6 +181,11 @@ struct Upload {
     pages: Pages,
     /// Whether the CPU copy gets the data too.
     mirrored: bool,
+    /// Lines of pixels that may share addresses with other lines (a
+    /// buffer narrower than a page, or a width that is not whole pages):
+    /// the upload is then written a line of pages at a time, in order, as
+    /// the GS writes it, each line of pages free of shared addresses.
+    banded: bool,
 }
 
 /// The GS renderer with local memory on a GPU.
@@ -219,6 +224,10 @@ pub struct GpuRenderer {
     gpu_draws: u64,
     /// Read backs of GPU pages to the CPU copy (each waits for the GPU).
     read_backs: u64,
+    /// A presented frame whose pages are on their way from the GPU, the
+    /// pages, and the memory its frame is made from once they are here.
+    presenting: Option<(Output, FrameSlot, Pages)>,
+    shown: Box<LocalMemory>,
 }
 
 impl GpuRenderer {
@@ -250,6 +259,8 @@ impl GpuRenderer {
             layouts: Vec::new(),
             gpu_draws: 0,
             read_backs: 0,
+            presenting: None,
+            shown: Box::default(),
         })
     }
 
@@ -419,9 +430,10 @@ impl GpuRenderer {
     /// The upload of the host→local transfer just started, if the GPU
     /// should do it: it lands on pages the GPU drew (the CPU would have to
     /// read them back first, waiting for the GPU) and the upload shader
-    /// writes it exactly (a format it takes, inside the buffer's width, and
-    /// no two pixels at one address, which the GS resolves in order and
-    /// the shader does not).
+    /// writes it exactly (a format it takes, inside the buffer's width).
+    /// Where two pixels share an address the GS keeps the later one and
+    /// the shader would not decide, so such an upload is written in bands
+    /// that share none, in order ([`GpuRenderer::upload_bands`]).
     fn gpu_upload(&self) -> Option<Upload> {
         let (buffer, rect) = self.registers.destination();
         let touched = rect_pages(buffer, rect);
@@ -461,9 +473,15 @@ impl GpuRenderer {
         let (top, bottom) = (rect.y >> ph, (rect.y + rect.rows - 1) >> ph);
         let (left, right) = (rect.x >> pw, (rect.x + rect.columns - 1) >> pw);
         let apart = top == bottom || right - left < per_row;
-        let extent = (bottom - top) * per_row + right - left + 2;
-        let distinct = apart && extent as usize <= WORDS / 2048;
-        distinct.then(|| Upload {
+        // Bands after the first start on a line of pages: at a whole byte.
+        let whole_bytes =
+            bits.is_multiple_of(8) || rect.columns.is_multiple_of(2) || rect.y.is_multiple_of(2);
+        if !apart && !whole_bytes {
+            return None;
+        }
+        let extent =
+            if apart { (bottom - top) * per_row + right - left + 2 } else { right - left + 2 };
+        (extent as usize <= WORDS / 2048).then(|| Upload {
             buffer,
             rect,
             bits,
@@ -471,6 +489,7 @@ impl GpuRenderer {
             data: Vec::with_capacity(wanted),
             pages: touched,
             mirrored: wanted <= MIRRORED_UPLOAD,
+            banded: !apart,
         })
     }
 
@@ -486,13 +505,23 @@ impl GpuRenderer {
         // what the CPU wrote anywhere.
         self.push();
         let count = (upload.data.len() * 8 / upload.bits as usize).min(upload.rect.pixels());
-        self.gpu
-            .write_pixels(upload.buffer, upload.rect, 0, upload.bits, &upload.data, count as u32)
-            .expect("GPU upload");
+        for (first, end) in Self::upload_bands(&upload, count) {
+            let skip = first * upload.bits as usize / 8;
+            self.gpu
+                .write_pixels(
+                    upload.buffer,
+                    upload.rect,
+                    first as u32,
+                    upload.bits,
+                    &upload.data[skip..],
+                    (end - first) as u32,
+                )
+                .expect("GPU upload");
+        }
         if upload.mirrored {
             // Both copies took the same pixels: pages in step stay so, and
             // blocks written whole are in step now.
-            let whole = if count == upload.rect.pixels() {
+            let whole = if count == upload.rect.pixels() && !upload.banded {
                 Self::whole_blocks(&upload)
             } else {
                 Vec::new()
@@ -513,6 +542,31 @@ impl GpuRenderer {
             self.transfer_pages = upload.pages;
             self.cpu_write(&upload.pages);
         }
+    }
+
+    /// The pixel ranges (row-major indices) of the first `count` pixels of
+    /// `upload` to write one after the other: all at once, or a line of
+    /// pages at a time for a banded upload. Each line of pages is a whole
+    /// number of bytes (pages are at least 32 lines high).
+    fn upload_bands(upload: &Upload, count: usize) -> Vec<(usize, usize)> {
+        if !upload.banded {
+            return vec![(0, count)];
+        }
+        let Rect { y, columns, rows, .. } = upload.rect;
+        let height = 1 << ps2_gs::memory::Layout::of(upload.buffer.psm).page_height_shift;
+        let mut bands = Vec::new();
+        let mut line = y;
+        while line < y + rows {
+            let next = ((line / height + 1) * height).min(y + rows);
+            let (first, end) = ((line - y) * columns, (next - y) * columns);
+            let (first, end) = (first as usize, (end as usize).min(count));
+            if first >= end {
+                break;
+            }
+            bands.push((first, end));
+            line = next;
+        }
+        bands
     }
 
     /// Marks the pages in `set` as drawn on the GPU: the CPU copy is stale
@@ -632,6 +686,33 @@ impl GpuRenderer {
         self.written = NONE;
         self.sampled = NONE;
         self.layouts.clear();
+        self.finish_present(false);
+    }
+
+    /// The pages the display areas of `output` show.
+    fn shown_pages(output: &Output) -> Pages {
+        let mut shown = NONE;
+        for area in output.areas() {
+            let rect = Rect { x: area.x, y: area.y, columns: area.width, rows: area.lines };
+            add(&mut shown, &rect_pages(area.buffer, rect));
+        }
+        shown
+    }
+
+    /// Puts the frame being presented in its slot once its pages are here
+    /// (`wait`: waiting for them).
+    fn finish_present(&mut self, wait: bool) {
+        if self.presenting.is_none() {
+            return;
+        }
+        if !wait && !self.gpu.page_read_done().expect("GPU fence") {
+            return;
+        }
+        let Some((output, slot, pages)) = self.presenting.take() else { return };
+        self.gpu
+            .finish_page_read(self.shown.raw_words_mut(), &pages)
+            .expect("GPU memory read back");
+        slot.put(display::output(&self.shown, output));
     }
 
     /// Draws the queued primitives if they write or read any of `set`
@@ -872,16 +953,33 @@ impl Renderer for GpuRenderer {
     /// rarely waits for the draws queued.
     fn frame(&mut self, output: &Output) -> Option<Frame> {
         self.finish_upload();
-        let mut shown = NONE;
-        for area in output.areas() {
-            let rect = Rect { x: area.x, y: area.y, columns: area.width, rows: area.lines };
-            add(&mut shown, &rect_pages(area.buffer, rect));
-        }
-        self.cpu_read(&shown);
+        self.cpu_read(&Self::shown_pages(output));
         display::output(Renderer::memory(&mut self.cpu), *output)
     }
 
+    /// Reads the shown pages back without waiting for the GPU: the frame
+    /// goes into `slot` once they arrive (at the latest when the next one
+    /// is asked for), so frames keep their order.
+    fn present(&mut self, output: &Output, slot: &FrameSlot) {
+        self.finish_present(true);
+        self.finish_upload();
+        let shown = Self::shown_pages(output);
+        if !overlap(&shown, &self.gpu_dirty) && !overlap(&shown, &self.written) {
+            // The CPU copy is current there.
+            slot.put(display::output(Renderer::memory(&mut self.cpu), *output));
+            return;
+        }
+        if overlap(&shown, &self.written) {
+            self.flush_draws();
+        }
+        // The GPU copy is current once what the CPU wrote is sent.
+        self.push();
+        self.gpu.start_page_read(&shown).expect("GPU memory read back");
+        self.presenting = Some((*output, slot.clone(), shown));
+    }
+
     fn reset(&mut self) {
+        self.finish_present(true);
         self.finish_upload();
         self.flush_draws();
         self.cpu.reset();
@@ -890,11 +988,13 @@ impl Renderer for GpuRenderer {
     }
 
     fn to_cpu(&mut self) -> CpuRenderer {
+        self.finish_present(true);
         self.finish_upload();
         self.cpu_read(&ALL);
         self.cpu.to_cpu()
     }
     fn restore(&mut self, state: CpuRenderer) {
+        self.finish_present(true);
         self.finish_upload();
         self.flush_draws();
         self.cpu.restore(state);
@@ -1057,6 +1157,102 @@ mod tests {
                 send(gs, &data[cut.min(bytes)..]);
             }
         });
+    }
+
+    #[test]
+    fn uploads_whose_lines_share_addresses_match_the_cpu() {
+        // Onto drawn pages (so the GPU does them): T8 and T4 one unit wide
+        // (half a page, so the second line of pages lands on the first),
+        // T8 three units wide (a page and a half), whole and cut by a draw.
+        same_memory(|gs| {
+            gs.write_register(reg::FRAME_1, 4 << 16);
+            gs.write_register(reg::SCISSOR_1, 255 << 16 | 255 << 48);
+            let sprite = |gs: &mut Gs, colour: u64| {
+                gs.write_register(reg::PRIM, 6);
+                gs.write_register(reg::RGBAQ, colour);
+                gs.write_register(reg::XYZF2, 0);
+                gs.write_register(reg::XYZF2, (256 * 16) | (256 * 16) << 16);
+            };
+            sprite(gs, 0x8012_3456);
+            for (n, (format, units, (x, y), (w, h), cut)) in [
+                (psm::T8, 1, (0, 0), (64, 128), usize::MAX),
+                (psm::T8, 1, (0, 5), (64, 150), 3000),
+                (psm::T4, 1, (0, 3), (64, 300), usize::MAX),
+                (psm::T4, 1, (0, 0), (63, 300), 5000),
+                (psm::T8, 3, (10, 7), (180, 100), usize::MAX),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bytes = (w * h * u64::from(psm::bits_per_pixel(format))).div_ceil(8) as usize;
+                let data = pattern(bytes, n as u8 + 3);
+                begin(gs, 0x40, units, format, (x, y), (w, h));
+                send(gs, &data[..cut.min(bytes)]);
+                sprite(gs, 0x4000_ff00 + n as u64);
+                send(gs, &data[cut.min(bytes)..]);
+            }
+        });
+    }
+
+    /// Whether no two of pixels `first..end` (row-major) of `rect` in
+    /// `buffer` share an address: each keeps the value written to it.
+    fn apart(buffer: Buffer, rect: Rect, (first, end): (usize, usize)) -> bool {
+        let mut memory = ps2_gs::LocalMemory::default();
+        let mask = (1u64 << psm::bits_per_pixel(buffer.psm)) - 1;
+        let at = |n: usize| (rect.x + n as u32 % rect.columns, rect.y + n as u32 / rect.columns);
+        let value = |n: usize| {
+            let mut z = (n as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) & mask) as u32
+        };
+        for n in first..end {
+            let (x, y) = at(n);
+            memory.write(buffer, x, y, value(n), 0);
+        }
+        (first..end).all(|n| {
+            let (x, y) = at(n);
+            memory.read(buffer, x, y) == value(n)
+        })
+    }
+
+    #[test]
+    fn bands_of_uploads_whose_lines_share_addresses_share_none() {
+        // T8 and T4 one unit wide (half a page: the second line of pages
+        // lands on the first) and T8 three units wide (a page and a half).
+        for (format, units, (x, y), (columns, rows)) in [
+            (psm::T8, 1, (0, 0), (64, 128)),
+            (psm::T8, 1, (0, 5), (64, 150)),
+            (psm::T4, 1, (0, 3), (64, 300)),
+            (psm::T4, 1, (0, 0), (63, 300)),
+            (psm::T8, 3, (10, 7), (180, 100)),
+        ] {
+            let buffer = Buffer { base: 0x40, width: units, psm: format };
+            let rect = Rect { x, y, columns, rows };
+            let bits = psm::bits_per_pixel(format);
+            let wanted = (rect.pixels() * bits as usize).div_ceil(8);
+            let upload = Upload {
+                buffer,
+                rect,
+                bits,
+                wanted,
+                data: Vec::new(),
+                pages: NONE,
+                mirrored: false,
+                banded: true,
+            };
+            assert!(!apart(buffer, rect, (0, rect.pixels())), "{format:#x}: lines share addresses");
+            let bands = GpuRenderer::upload_bands(&upload, rect.pixels());
+            assert_eq!(bands.first().map(|b| b.0), Some(0));
+            assert_eq!(bands.last().map(|b| b.1), Some(rect.pixels()));
+            for (band, next) in bands.iter().zip(bands.iter().skip(1)) {
+                assert_eq!(band.1, next.0, "bands follow each other");
+            }
+            for band in bands {
+                assert!(apart(buffer, rect, band), "{format:#x}: band {band:?}");
+                assert_eq!(band.0 * bits as usize % 8, 0, "a band starts on a byte");
+            }
+        }
     }
 
     #[test]
@@ -1391,6 +1587,44 @@ mod tests {
         while renderer.download_qwords() > 0 {
             renderer.read_download();
         }
+    }
+
+    #[test]
+    fn frames_presented_without_waiting_are_the_ones_asked_for() {
+        // Sprites drawn on the GPU, presented, then drawn over: each frame
+        // shows memory as it was when it was asked for, as on the CPU.
+        let Some(mut gpu) = gpu_gs() else { return };
+        let mut cpu = Gs::default();
+        let mut expected = Vec::new();
+        for gs in [&mut cpu, &mut gpu] {
+            // Circuit 1, opaque, shows a 64×2 CT32 buffer at block 0.
+            gs.write64(0x0000, 0xff21);
+            gs.write64(0x0070, 1 << 9);
+            gs.write64(0x0080, (63u64 << 32) | (1u64 << 44));
+            gs.write_register(reg::FRAME_1, 1 << 16);
+            gs.write_register(reg::SCISSOR_1, 63 << 16 | 1 << 48);
+        }
+        let sprite = |gs: &mut Gs, colour: u64| {
+            gs.write_register(reg::PRIM, 6);
+            gs.write_register(reg::RGBAQ, colour);
+            gs.write_register(reg::XYZF2, 0);
+            gs.write_register(reg::XYZF2, (64 * 16) | (2 * 16) << 16);
+        };
+        for (asked, colour) in [0x80ff_0000, 0x8000_ff00, 0x8000_00ff].into_iter().enumerate() {
+            sprite(&mut cpu, colour);
+            expected.push(cpu.frame());
+            sprite(&mut gpu, colour);
+            gpu.present();
+            // Out by now: the frame asked for before, if not this one
+            // already; never one asked for later or out of order.
+            let (number, frame) = gpu.presented_after(0).unwrap_or((0, None));
+            let number = number as usize;
+            assert!(number == asked || number == asked + 1, "frame {number} after {asked}");
+            if number > 0 {
+                assert_eq!(frame, expected[number - 1], "frame {number}");
+            }
+        }
+        assert_ne!(expected[1], expected[2]);
     }
 
     #[test]
