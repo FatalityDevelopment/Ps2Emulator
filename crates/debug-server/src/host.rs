@@ -60,6 +60,8 @@ pub(crate) struct Shared {
     pub(crate) hdd_fitted: std::sync::atomic::AtomicBool,
     /// CDP's save state slots.
     pub(crate) states: crate::cdp::states::Slots,
+    /// How the GS draws, as `Target.Describe` reports it (set at launch).
+    pub(crate) renderer: std::sync::OnceLock<String>,
 }
 
 impl Shared {
@@ -82,6 +84,7 @@ impl Shared {
             memcards: crate::cdp::storage::MemcardPaths::default(),
             hdd_fitted: std::sync::atomic::AtomicBool::new(false),
             states: crate::cdp::states::Slots::default(),
+            renderer: std::sync::OnceLock::new(),
         }
     }
 }

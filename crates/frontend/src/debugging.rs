@@ -48,6 +48,12 @@ pub(crate) fn set_online(session: &Session, online: std::sync::Arc<ps2_online::O
     session.server.set_online(online);
 }
 
+/// Tells the session's clients how the GS draws ("GPU · <device>", "CPU").
+#[cfg(feature = "debug-server")]
+pub(crate) fn set_renderer(session: &Session, renderer: String) {
+    session.server.set_renderer(renderer);
+}
+
 #[cfg(feature = "debug-server")]
 pub(crate) use ps2_debug_server::MemcardPaths;
 
@@ -148,6 +154,11 @@ pub(crate) fn start(
 
 #[cfg(not(feature = "debug-server"))]
 pub(crate) fn set_online(session: &Session, _online: std::sync::Arc<ps2_online::Online>) {
+    match *session {}
+}
+
+#[cfg(not(feature = "debug-server"))]
+pub(crate) fn set_renderer(session: &Session, _renderer: String) {
     match *session {}
 }
 

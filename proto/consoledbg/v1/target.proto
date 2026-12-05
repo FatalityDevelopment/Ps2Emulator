@@ -76,6 +76,9 @@ message TargetDescription {
   repeated string extensions = 12;
   // Increases whenever the description changes.
   uint64 revision = 13;
+  // How the emulator draws the picture, for a client to show beside it: "GPU · NVIDIA GeForce GTX 1050 Ti",
+  // "CPU". Empty if the emulator does not say.
+  string renderer = 14;
 }
 
 message System {

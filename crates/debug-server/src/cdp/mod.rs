@@ -244,6 +244,7 @@ impl Target for Cdp {
             settings_schema_json: r#"{"type":"object","properties":{}}"#.into(),
             extensions: crate::service::SERVICES.iter().map(|&s| s.into()).collect(),
             revision: 1,
+            renderer: self.0.shared.renderer.get().cloned().unwrap_or_default(),
         }))
     }
 
