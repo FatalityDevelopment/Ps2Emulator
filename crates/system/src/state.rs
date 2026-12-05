@@ -152,10 +152,14 @@ impl SystemBus {
             self.mch.save(w);
             self.dve.save(w);
         });
-        w.section("gs", |w| self.gs.save_state(w));
+        let graphics = self.graphics.get();
+        w.section("gs", |w| graphics.gs.save_state(w));
+        // The order of the arrays the units were kept in.
         w.section("vu", |w| {
-            self.vu.save(w);
-            self.vu_core.save(w);
+            self.vu0_memory.save(w);
+            graphics.vu1_memory.save(w);
+            self.vu0.save(w);
+            graphics.vu1.save(w);
             self.vif.save(w);
         });
         w.section("ipu", |w| self.ipu.save(w));
@@ -206,12 +210,16 @@ impl SystemBus {
             self.mch.load(r)?;
             self.dve.load(r)
         })?;
-        r.section("gs", |r| self.gs.load_state(r))?;
+        let graphics = self.graphics.get();
+        r.section("gs", |r| graphics.gs.load_state(r))?;
         r.section("vu", |r| {
-            self.vu.load(r)?;
-            self.vu_core.load(r)?;
+            self.vu0_memory.load(r)?;
+            graphics.vu1_memory.load(r)?;
+            self.vu0.load(r)?;
+            graphics.vu1.load(r)?;
             self.vif.load(r)
         })?;
+        self.graphics.resync();
         r.section("ipu", |r| self.ipu.load(r))?;
         r.section("iop-dma", |r| {
             self.iop_dma.load(r)?;

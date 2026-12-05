@@ -71,6 +71,8 @@ options:
                      no device has falls back to the automatic choice
   --interpreter      interpret every EE instruction (no native code)
   --gs-inline        run the GS renderer on the emulation's thread instead of its own
+  --vu-inline        run VU1 microprograms and the GS front end on the emulation's thread
+                     instead of their own (same results, slower)
   --attach <address:port>  for `mcp`: the debug server to drive (default 127.0.0.1:28100)
   --readonly         for `mcp` and --mcp: leave out the tools that write memory or registers
   --debug-server <port | address:port>
@@ -189,6 +191,8 @@ pub(crate) struct Args {
     pub(crate) interpreter: bool,
     /// Keep the GS renderer on the emulation's thread.
     pub(crate) gs_inline: bool,
+    /// Keep VU1 and the GS front end on the emulation's thread.
+    pub(crate) vu_inline: bool,
     /// `--renderer`.
     pub(crate) renderer: RendererChoice,
     /// `--gpu`: part of the name of the Vulkan device to draw on.
@@ -239,6 +243,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut interactive = false;
     let mut interpreter = false;
     let mut gs_inline = false;
+    let mut vu_inline = false;
     let mut renderer = RendererChoice::Default;
     let mut gpu = None;
     let mut nvram = None;
@@ -279,6 +284,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "--interactive" => interactive = true,
             "--interpreter" => interpreter = true,
             "--gs-inline" => gs_inline = true,
+            "--vu-inline" => vu_inline = true,
             "--network" => network = true,
             "--online" => online = true,
             "--online-settings" => {
@@ -468,6 +474,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         interactive,
         interpreter,
         gs_inline,
+        vu_inline,
         renderer,
         gpu,
         debug_server,
@@ -543,6 +550,7 @@ mod tests {
                 interactive: false,
                 interpreter: false,
                 gs_inline: false,
+                vu_inline: false,
                 renderer: RendererChoice::Default,
                 gpu: None,
                 debug_server: None,

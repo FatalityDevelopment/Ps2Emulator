@@ -1,7 +1,8 @@
 //! [`ThreadedRenderer`]: any [`Renderer`] working on a thread of its own.
 //!
 //! Everything the front end asks of a renderer without needing an answer
-//! (drawing, CLUT loads, transfer registers and host→local data) is queued
+//! (drawing, CLUT loads, transfer registers, host→local data and frames
+//! for [`Renderer::present`]) is queued
 //! and done by a worker thread, in the order it was asked for, while the
 //! caller's thread goes on emulating. What needs an answer (local memory,
 //! local→host data, a copy of the renderer) first waits for the queue to
@@ -26,6 +27,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
 use crate::{
+    display::{Frame, FrameSlot, Output},
     draw::Draw,
     memory::LocalMemory,
     renderer::{CpuRenderer, Renderer},
@@ -48,21 +50,26 @@ enum Command {
     StartTransfer(u64),
     /// Host→local data: the next bytes of the batch's data.
     Transfer(usize),
+    /// The displayed frame, for the batch's next slot.
+    Present(Output),
 }
 
-/// Commands in order, with the primitives they draw and the data of their
-/// transfers (kept apart so a command stays small).
+/// Commands in order, with the primitives they draw, the data of their
+/// transfers and where presented frames go (kept apart so a command stays
+/// small).
 #[derive(Debug, Default)]
 struct Batch {
     commands: Vec<Command>,
     draws: Vec<Draw>,
     data: Vec<u8>,
+    slots: Vec<FrameSlot>,
 }
 
 impl Batch {
     fn run(&self, renderer: &mut dyn Renderer) {
         let mut data = &self.data[..];
         let mut draws = self.draws.iter();
+        let mut slots = self.slots.iter();
         for command in &self.commands {
             match *command {
                 Command::Draw => {
@@ -77,6 +84,10 @@ impl Batch {
                     let (bytes, rest) = data.split_at(len);
                     renderer.write_transfer(bytes);
                     data = rest;
+                }
+                Command::Present(output) => {
+                    let slot = slots.next().expect("a slot per present command");
+                    renderer.present(&output, slot);
                 }
             }
         }
@@ -216,6 +227,7 @@ impl ThreadedRenderer {
             self.batch.commands.clear();
             self.batch.draws.clear();
             self.batch.data.clear();
+            self.batch.slots.clear();
         }
         renderer
     }
@@ -286,6 +298,22 @@ impl Renderer for ThreadedRenderer {
 
     fn transfers_quiet(&mut self) -> bool {
         self.settled().transfers_quiet()
+    }
+
+    fn frame(&mut self, output: &Output) -> Option<Frame> {
+        self.settled().frame(output)
+    }
+
+    fn present(&mut self, output: &Output, slot: &FrameSlot) {
+        if self.downloading {
+            return self.settled().present(output, slot);
+        }
+        self.batch.slots.push(slot.clone());
+        self.queue(Command::Present(*output));
+        // Sent now, so the frame does not wait for a full batch.
+        if !self.batch.commands.is_empty() {
+            self.send();
+        }
     }
 
     fn memory(&mut self) -> &LocalMemory {

@@ -374,6 +374,50 @@ Experiments that did **not** help (don't retry without new evidence):
 (±0), `-C llvm-args=-align-all-functions=6` (does not stabilise timings:
 loop placement inside functions still varies).
 
+### Threads: VU1 and the GS front end
+
+In gameplay (Dec 2026) the emulation thread ran the EE, VU1's
+microprograms and the GS front end (GIF parsing, vertex setup) one after
+another. Following PCSX2's MTVU and PX86's VU1/GIF threads, VU1, its
+memory and the `Gs` now live on a worker thread, `vu1-gs`
+(`ps2_system::graphics`): the EE side queues ordered `Op`s (VIF writes to
+VU1 memory as field-masked writes, GIF quadwords, microprogram starts,
+privileged GS writes, vblank) and waits only to *read* (GS registers, VU1
+memory, save states), through `GraphicsPort::get`. The GS interrupt is
+predicted from a mirror of `IMR` (`ps2_gs::InterruptMask`): SOCOM II
+masks every GS interrupt in gameplay, so its GIF data never makes the EE
+wait. `--vu-inline` keeps everything on one thread; results are identical
+either way (same final PC, GIF/VIF tests run in both modes). Frames reach
+the window through `Gs::present` and a `FrameSlot`, without waiting.
+
+Thread time after that (SOCOM II, q1 state, 2 G cycles): EE ~60%,
+`vu1-gs` ~75% (native VU code ~36%), `gs` (renderer) ~85%, each
+waiting on the next at times. The renderer thread was the critical path:
+
+- **CLUT loads read back from the GPU.** SOCOM uploads its 16×16
+  palettes every frame onto pages the GPU had drawn or uploaded to, so
+  every `TEX0` CLUT load waited for the GPU (609 read backs per 2 G
+  cycles). Small uploads onto GPU pages (≤ 4 KiB) are now written to both
+  copies, and `GpuRenderer::fresh` records per 256-byte block which parts
+  of a `gpu_dirty` page the CPU copy still matches; a CLUT load from fresh
+  blocks needs no read back, and a page all fresh is in step again.
+  Read backs 1014 → 406; the wait time hardly moved (the GPU was busy
+  anyway), but the waits stop draining the GPU's queue.
+- **`ps2_gpu::pages` was 14% of the renderer thread**: every draw
+  computed the page set of its whole scissor (frame + depth) in case the
+  CPU had to draw it, although nearly all go to the GPU. Computed only
+  when needed now; the function vanished from the profile.
+
+Headless, 2 G cycles from the q1 gameplay state, best of 3 interleaved
+(this laptop swings ±20%): single thread 22.98 s, threads 20.64 s,
+threads + renderer fixes 19.31 s. With the window (`--window`, 3
+interleaved runs, median / best): 32.4 / 29.1 s → 27.0 / 26.6 s → 25.7 /
+25.4 s, about 21% faster; same final PC in every run. Remaining on the renderer thread:
+GPU waits ~30% (draw batch staging and the read backs left: one CLUT
+on a drawn page, and a `T8` upload one unit wide whose page rows alias,
+which the upload shader refuses), CPU uploads (`Transfers::feed`) ~12%,
+CPU CLUT loads ~5%.
+
 ## Profiling
 
 On Windows (no admin rights, nothing to install) there is a sampling

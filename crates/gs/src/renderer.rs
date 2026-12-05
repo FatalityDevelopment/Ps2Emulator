@@ -9,6 +9,7 @@
 //! (see `docs/gpu-renderer.md`).
 
 use crate::{
+    display::{self, Frame, FrameSlot, Output},
     draw::Draw,
     memory::{Buffer, LocalMemory},
     texture::{Clut, Tap, Tex0},
@@ -54,6 +55,21 @@ pub trait Renderer: std::fmt::Debug + Send {
     /// Mutable local memory, for the host (loading test images, restoring
     /// traces).
     fn memory_mut(&mut self) -> &mut LocalMemory;
+
+    /// The displayed frame for the read circuit registers `output`, as
+    /// [`display::output`] computes it from local memory after everything
+    /// submitted so far. A renderer that keeps memory elsewhere need only
+    /// bring up to date the [`Output::areas`].
+    fn frame(&mut self, output: &Output) -> Option<Frame> {
+        display::output(self.memory(), *output)
+    }
+
+    /// As [`Renderer::frame`], but the frame goes to `slot`, and a
+    /// renderer working on another thread puts it there once it gets to
+    /// this request instead of stopping the caller until then.
+    fn present(&mut self, output: &Output, slot: &FrameSlot) {
+        slot.put(self.frame(output));
+    }
 
     /// A `CSR` reset: the CLUT and transfers start over, local memory keeps
     /// its contents.

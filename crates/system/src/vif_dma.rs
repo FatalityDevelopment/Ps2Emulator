@@ -81,9 +81,10 @@ impl System {
     /// Copies GS local→host data to memory: `min(QWC, data left)`
     /// quadwords.
     fn vif1_download(&mut self) {
-        let count = self.bus.dmac.channels[1].qwc.min(self.bus.gs.download_qwords());
+        let gs = self.bus.graphics.get().gs.download_qwords();
+        let count = self.bus.dmac.channels[1].qwc.min(gs);
         for _ in 0..count {
-            let qword = self.bus.gs.read_download();
+            let qword = self.bus.graphics.get().gs.read_download();
             let channel = &mut self.bus.dmac.channels[1];
             ee_write(&mut self.bus.ram, self.ee.scratchpad_mut(), channel.madr, qword);
             channel.madr = channel.madr.wrapping_add(16);

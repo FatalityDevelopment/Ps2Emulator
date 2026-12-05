@@ -96,7 +96,7 @@ fn store(system: &mut System, addr: u32, qwords: &[u128]) {
 }
 
 fn pixel(system: &mut System, x: usize, y: usize) -> [u8; 4] {
-    let frame = system.bus.gs.frame().expect("display enabled");
+    let frame = system.bus.gs().frame().expect("display enabled");
     frame.rgba[(y * frame.width as usize + x) * 4..][..4].try_into().unwrap()
 }
 
@@ -104,7 +104,7 @@ fn pixel(system: &mut System, x: usize, y: usize) -> [u8; 4] {
 fn vu_memory_is_mapped_and_vu0_mirrors() {
     let mut system = system();
     system.bus.write32(VU1_DATA + 0x10, 0x1234_5678);
-    assert_eq!(system.bus.vu[1].read_qword(1)[0], 0x1234_5678);
+    assert_eq!(system.bus.vu_memory(1).read_qword(1)[0], 0x1234_5678);
     system.bus.write32(VU0_DATA, 0xabcd);
     assert_eq!(system.bus.read32(VU0_DATA + 0x1000), 0xabcd, "4 KiB mirror");
     system.bus.write64(0x1100_8000, 0x1111_2222_3333_4444);
@@ -269,7 +269,7 @@ fn vif0_normal_dma_unpacks_into_vu0() {
     system.bus.write32(VIF0_QWC, 2);
     system.bus.write32(VIF0_CHCR, CHCR_STR | CHCR_DIR);
     system.run(10).unwrap();
-    assert_eq!(system.bus.vu[0].read_qword(3), [1, 2, 3, 4]);
+    assert_eq!(system.bus.vu_memory(0).read_qword(3), [1, 2, 3, 4]);
 }
 
 #[test]
@@ -286,11 +286,11 @@ fn interrupt_bit_pauses_dma_until_fbrst_stc() {
     assert_ne!(system.bus.intc.stat() & (1 << Interrupt::Vif1 as u32), 0);
     assert_ne!(system.bus.read32(VIF1_STAT) & (1 << 11), 0, "STAT.INT");
     assert_ne!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "paused, not finished");
-    assert_eq!(system.bus.vu[1].read_qword(0), [0; 4]);
+    assert_eq!(system.bus.vu_memory(1).read_qword(0), [0; 4]);
 
     system.bus.write32(VIF1_FBRST, 8); // STC
     system.run(10).unwrap();
-    assert_eq!(system.bus.vu[1].read_qword(0), [5, 6, 7, 8]);
+    assert_eq!(system.bus.vu_memory(1).read_qword(0), [5, 6, 7, 8]);
     assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0);
 }
 
@@ -319,50 +319,58 @@ const VU_E_BIT: u32 = 1 << 30;
 
 #[test]
 fn vu1_microprogram_transforms_a_vertex_and_xgkicks_it() {
-    let mut system = system();
-    let xyzw = 0xf << 21;
-    // LQ vf1, 10(vi0); FTOI4 vf2, vf1; SQ.xy vf2, 6(vi0); XGKICK vi0 (E).
-    let lq = xyzw | (1 << 16) | 10;
-    let ftoi4 = xyzw | (2 << 16) | (1 << 11) | (5 << 6) | 0x3c | 1;
-    let sq_xy = (0x01 << 25) | (0xc << 21) | (2 << 11) | 6;
-    let xgkick = (0x40 << 25) | (27 << 6) | 0x3c;
-    let program = [
-        (VU_NOP_UPPER, lq),
-        (ftoi4, VU_NOP_LOWER),
-        (VU_NOP_UPPER, sq_xy),
-        (VU_NOP_UPPER | VU_E_BIT, xgkick),
-        (VU_NOP_UPPER, VU_NOP_LOWER),
-    ];
-    // The packet's first vertex is patched by the program; (4, 4) would
-    // draw elsewhere if the transform did not happen.
-    let mut packet = sprite_packet(0xff); // red
-    packet[6] = (4 * 16) | ((4 * 16) << 32);
+    // With VU1 and the GS inline and on their own thread.
+    for threaded in [false, true] {
+        let mut system = system();
+        system.bus.graphics.set_threaded(threaded);
+        let xyzw = 0xf << 21;
+        // LQ vf1, 10(vi0); FTOI4 vf2, vf1; SQ.xy vf2, 6(vi0); XGKICK vi0 (E).
+        let lq = xyzw | (1 << 16) | 10;
+        let ftoi4 = xyzw | (2 << 16) | (1 << 11) | (5 << 6) | 0x3c | 1;
+        let sq_xy = (0x01 << 25) | (0xc << 21) | (2 << 11) | 6;
+        let xgkick = (0x40 << 25) | (27 << 6) | 0x3c;
+        let program = [
+            (VU_NOP_UPPER, lq),
+            (ftoi4, VU_NOP_LOWER),
+            (VU_NOP_UPPER, sq_xy),
+            (VU_NOP_UPPER | VU_E_BIT, xgkick),
+            (VU_NOP_UPPER, VU_NOP_LOWER),
+        ];
+        // The packet's first vertex is patched by the program; (4, 4) would
+        // draw elsewhere if the transform did not happen.
+        let mut packet = sprite_packet(0xff); // red
+        packet[6] = (4 * 16) | ((4 * 16) << 32);
 
-    let mut stream = vec![(0x4a << 24) | ((program.len() as u32) << 16)]; // MPG at 0
-    for (upper, lower) in program {
-        stream.extend([lower, upper]);
-    }
-    stream.push(STCYCL_1_1);
-    stream.push(unpack_v4_32(packet.len() as u32, 0));
-    for q in &packet {
-        stream.extend((0..4).map(|k| (q >> (32 * k)) as u32));
-    }
-    stream.push(unpack_v4_32(1, 10));
-    stream.extend([8.0f32, 8.0, 0.0, 0.0].map(f32::to_bits));
-    stream.push(0x14 << 24); // MSCAL 0
-    while stream.len() % 4 != 0 {
-        stream.push(NOP);
-    }
-    let qwords: Vec<u128> = stream.chunks(4).map(|c| qword(c.try_into().unwrap())).collect();
-    store(&mut system, 0x60000, &qwords);
-    system.bus.write32(VIF1_MADR, 0x60000);
-    system.bus.write32(VIF1_QWC, qwords.len() as u32);
-    system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
-    system.run(10).unwrap();
+        let mut stream = vec![(0x4a << 24) | ((program.len() as u32) << 16)]; // MPG at 0
+        for (upper, lower) in program {
+            stream.extend([lower, upper]);
+        }
+        stream.push(STCYCL_1_1);
+        stream.push(unpack_v4_32(packet.len() as u32, 0));
+        for q in &packet {
+            stream.extend((0..4).map(|k| (q >> (32 * k)) as u32));
+        }
+        stream.push(unpack_v4_32(1, 10));
+        stream.extend([8.0f32, 8.0, 0.0, 0.0].map(f32::to_bits));
+        stream.push(0x14 << 24); // MSCAL 0
+        while stream.len() % 4 != 0 {
+            stream.push(NOP);
+        }
+        let qwords: Vec<u128> = stream.chunks(4).map(|c| qword(c.try_into().unwrap())).collect();
+        store(&mut system, 0x60000, &qwords);
+        system.bus.write32(VIF1_MADR, 0x60000);
+        system.bus.write32(VIF1_QWC, qwords.len() as u32);
+        system.bus.write32(VIF1_CHCR, CHCR_STR | CHCR_DIR);
+        system.run(10).unwrap();
 
-    assert!(!system.bus.vu_core[1].running());
-    assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff], "drawn from the transformed vertex");
-    assert_eq!(pixel(&mut system, 5, 5), [0, 0, 0, 0xff]);
+        assert!(!system.bus.vu(1).running());
+        assert_eq!(
+            pixel(&mut system, 9, 9),
+            [0xff, 0, 0, 0xff],
+            "drawn from the transformed vertex"
+        );
+        assert_eq!(pixel(&mut system, 5, 5), [0, 0, 0, 0xff]);
+    }
 }
 
 /// GIF A+D packet writing `(register, value)` pairs.
@@ -407,14 +415,18 @@ fn reversed_vif1_fifo_reads_gs_local_memory() {
 
 #[test]
 fn vif1_dma_to_memory_downloads_from_the_gs() {
-    let mut system = system();
-    let pixels = [9, 10, 11, 12, 13, 14, 15, 16];
-    start_download(&mut system, &pixels);
-    system.bus.write32(VIF1_MADR, 0x70000);
-    system.bus.write32(VIF1_QWC, 2);
-    system.bus.write32(VIF1_CHCR, CHCR_STR); // DIR = 0
-    system.run(10).unwrap();
-    assert_eq!(system.bus.read128(0x70000), qword([9, 10, 11, 12]));
-    assert_eq!(system.bus.read128(0x70010), qword([13, 14, 15, 16]));
-    assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
+    // With VU1 and the GS inline and on their own thread.
+    for threaded in [false, true] {
+        let mut system = system();
+        system.bus.graphics.set_threaded(threaded);
+        let pixels = [9, 10, 11, 12, 13, 14, 15, 16];
+        start_download(&mut system, &pixels);
+        system.bus.write32(VIF1_MADR, 0x70000);
+        system.bus.write32(VIF1_QWC, 2);
+        system.bus.write32(VIF1_CHCR, CHCR_STR); // DIR = 0
+        system.run(10).unwrap();
+        assert_eq!(system.bus.read128(0x70000), qword([9, 10, 11, 12]));
+        assert_eq!(system.bus.read128(0x70010), qword([13, 14, 15, 16]));
+        assert_eq!(system.bus.read32(VIF1_CHCR) & CHCR_STR, 0, "channel finished");
+    }
 }

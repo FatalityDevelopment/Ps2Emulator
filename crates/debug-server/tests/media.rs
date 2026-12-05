@@ -26,10 +26,10 @@ async fn a_screenshot_is_the_displayed_frame_also_while_paused() {
     let emulator = Emulator::start_with(false, |system| {
         // Circuit 1 on: 64x32 pixels of blank (transparent) memory over the
         // background colour.
-        system.bus.gs.write64(PMODE, 1);
-        system.bus.gs.write64(DISPFB1, 10 << 9);
-        system.bus.gs.write64(DISPLAY1, (63 << 32) | (31 << 44));
-        system.bus.gs.write64(BGCOLOR, 0x30_20_10);
+        system.bus.gs().write64(PMODE, 1);
+        system.bus.gs().write64(DISPFB1, 10 << 9);
+        system.bus.gs().write64(DISPLAY1, (63 << 32) | (31 << 44));
+        system.bus.gs().write64(BGCOLOR, 0x30_20_10);
     });
     let mut execution = ExecutionClient::connect(emulator.url()).await.unwrap();
     execution.pause(PauseRequest { client: 0 }).await.unwrap();

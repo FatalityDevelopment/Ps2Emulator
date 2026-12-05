@@ -261,7 +261,7 @@ impl System {
                     bus.intc.raise(Interrupt::VblankStart);
                     bus.iop_intc.raise(IopInterrupt::VblankStart);
                     bus.iop_lines_dirty = true;
-                    if bus.gs.vblank_start() {
+                    if bus.graphics.vblank_start() {
                         bus.intc.raise(Interrupt::Gs);
                     }
                     bus.scheduler.schedule(Event::VblankEnd, at + self.timing.vblank_cycles);
@@ -270,7 +270,7 @@ impl System {
                     bus.intc.raise(Interrupt::VblankEnd);
                     bus.iop_intc.raise(IopInterrupt::VblankEnd);
                     bus.iop_lines_dirty = true;
-                    bus.gs.vblank_end();
+                    bus.graphics.vblank_end();
                     let visible = self.timing.field_cycles - self.timing.vblank_cycles;
                     bus.scheduler.schedule(Event::VblankStart, at + visible);
                 }

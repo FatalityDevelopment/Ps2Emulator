@@ -13,6 +13,7 @@ pub mod elf;
 mod fast_boot;
 pub mod gif;
 mod gif_dma;
+pub mod graphics;
 pub mod intc;
 pub mod iop_access;
 pub mod iop_bus;
