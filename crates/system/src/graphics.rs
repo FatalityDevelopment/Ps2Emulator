@@ -31,7 +31,7 @@
 //! [`ps2_gs::threaded`]). With no worker, ops are applied as they come.
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::JoinHandle;
+use std::{thread::JoinHandle, time::Duration};
 
 use ps2_gs::{FrameSlot, GifPath, Gs, InterruptMask};
 use ps2_vu::{MICRO_BUDGET, Vu, VuMemory, VuOutput, VuWrites};
@@ -40,7 +40,10 @@ use ps2_vu::{MICRO_BUDGET, Vu, VuMemory, VuOutput, VuWrites};
 const BATCH: usize = 1024;
 /// Batches the worker may have waiting before the EE side waits for it:
 /// a worker slower than the EE must slow it down, not fill memory.
-const QUEUED_BATCHES: usize = 64;
+const QUEUED_BATCHES: usize = 512;
+/// Frames emulation may run ahead of the frames presented, with a worker
+/// ([`GraphicsPort::present`]).
+pub const FIELDS_IN_FLIGHT: u64 = 2;
 /// VU1 memory sizes ([`VuMemory::vu1`]).
 const VU1_DATA_QWORDS: usize = 1024;
 const VU1_MICRO_BYTES: usize = 16 * 1024;
@@ -173,6 +176,10 @@ enum Message {
 struct Worker {
     work: SyncSender<Message>,
     back: Receiver<Box<Graphics>>,
+    /// Emptied op vectors coming back to be filled again: a batch is
+    /// 32 KiB, and allocating and freeing one per batch on two threads
+    /// cost a few percent of each.
+    spare: Receiver<Vec<Op>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -180,6 +187,7 @@ impl Worker {
     fn start() -> Self {
         let (work, messages) = sync_channel::<Message>(QUEUED_BATCHES);
         let (send_back, back) = sync_channel(1);
+        let (send_spare, spare) = sync_channel(QUEUED_BATCHES);
         let thread = std::thread::Builder::new()
             .name("vu1-gs".into())
             .spawn(move || {
@@ -187,11 +195,13 @@ impl Worker {
                 for message in messages {
                     match message {
                         Message::Take(taken) => graphics = Some(taken),
-                        Message::Run(ops) => {
+                        Message::Run(mut ops) => {
                             let graphics = graphics.as_mut().expect("the worker has the state");
-                            for op in ops {
+                            for op in ops.drain(..) {
                                 graphics.apply(op);
                             }
+                            // Dropped instead if the EE side has enough.
+                            let _ = send_spare.try_send(ops);
                         }
                         Message::Return => {
                             let graphics = graphics.take().expect("the worker has the state");
@@ -203,7 +213,7 @@ impl Worker {
                 }
             })
             .expect("a thread for VU1 and the GS");
-        Self { work, back, thread: Some(thread) }
+        Self { work, back, spare, thread: Some(thread) }
     }
 }
 
@@ -222,6 +232,8 @@ pub struct GraphicsPort {
     interrupt_due: bool,
     /// Where the GS puts presented frames.
     frames: FrameSlot,
+    /// The number the last frame asked for will have there.
+    asked: u64,
 }
 
 impl std::fmt::Debug for GraphicsPort {
@@ -250,6 +262,7 @@ impl GraphicsPort {
             worker: None,
             mask,
             interrupt_due: false,
+            asked: frames.number(),
             frames,
         }
     }
@@ -365,9 +378,26 @@ impl GraphicsPort {
 
     /// Asks for the displayed frame without waiting ([`Gs::present`]);
     /// [`GraphicsPort::presented_after`] has it once it is ready.
+    ///
+    /// With a worker, emulation runs at most [`FIELDS_IN_FLIGHT`] frames
+    /// ahead of the frames presented: this waits until the one that many
+    /// requests back is out. The queues between the threads can hold far
+    /// more, which would show the player frames from long ago.
     pub fn present(&mut self) {
         self.push(Op::Present);
         self.send_now();
+        self.asked += 1;
+        let wanted = self.asked.saturating_sub(FIELDS_IN_FLIGHT);
+        while self.worker.is_some() && !self.frames.wait_for(wanted, Duration::from_millis(100)) {
+            if self
+                .worker
+                .as_ref()
+                .and_then(|w| w.thread.as_ref())
+                .is_none_or(JoinHandle::is_finished)
+            {
+                self.worker_failed();
+            }
+        }
     }
 
     /// The latest frame [`GraphicsPort::present`] asked for that is ready,
@@ -386,6 +416,7 @@ impl GraphicsPort {
     pub(crate) fn resync(&mut self) {
         let gs = &self.get().gs;
         let (mask, frames) = (gs.interrupt_mask(), gs.frame_slot());
+        self.asked = frames.number();
         (self.mask, self.frames) = (mask, frames);
     }
 
@@ -422,7 +453,9 @@ impl GraphicsPort {
         if let Some(graphics) = self.home.take() {
             self.tell(Message::Take(graphics));
         }
-        let ops = std::mem::replace(&mut self.ops, Vec::with_capacity(BATCH));
+        let spare = self.worker.as_ref().and_then(|worker| worker.spare.try_recv().ok());
+        let ops =
+            std::mem::replace(&mut self.ops, spare.unwrap_or_else(|| Vec::with_capacity(BATCH)));
         self.tell(Message::Run(ops));
     }
 
