@@ -1,4 +1,60 @@
-//! VU micro and data memories.
+//! VU micro and data memories, and [`VuWrites`]: what a VIF writes to
+//! them through.
+
+/// Where a VIF's writes to its VU's memories go: the memories themselves,
+/// or (VIF1 with VU1 on a thread of its own) a queue of writes applied
+/// there in order. A VIF only writes VU memory; the fields an unpack
+/// leaves alone (write mask 3) are left out of the write instead of read
+/// and written back.
+pub trait VuWrites {
+    /// Data memory size in quadwords (a power of two).
+    fn data_qwords(&self) -> usize;
+
+    /// Micro memory size in bytes (a power of two).
+    fn micro_bytes(&self) -> usize;
+
+    /// Writes the fields of data quadword `index` (wrapping) whose bits
+    /// are set in `fields` (bit k: field k, x first) from `words`.
+    fn write_fields(&mut self, index: usize, words: [u32; 4], fields: u8);
+
+    /// Writes one word of micro memory at byte address `addr` (wrapping).
+    fn write_micro_word(&mut self, addr: usize, word: u32);
+
+    /// Data quadword `index`, wrapped.
+    #[inline]
+    fn wrap_qword(&self, index: usize) -> usize {
+        index & (self.data_qwords() - 1)
+    }
+}
+
+impl VuWrites for VuMemory {
+    fn data_qwords(&self) -> usize {
+        VuMemory::data_qwords(self)
+    }
+
+    fn micro_bytes(&self) -> usize {
+        self.micro.len()
+    }
+
+    #[inline]
+    fn write_fields(&mut self, index: usize, words: [u32; 4], fields: u8) {
+        if fields == 0xf {
+            self.write_qword(index, words);
+        } else {
+            let mut qword = self.read_qword(index);
+            for (k, word) in qword.iter_mut().enumerate() {
+                if fields & (1 << k) != 0 {
+                    *word = words[k];
+                }
+            }
+            self.write_qword(index, qword);
+        }
+    }
+
+    fn write_micro_word(&mut self, addr: usize, word: u32) {
+        VuMemory::write_micro_word(self, addr, word);
+    }
+}
 
 /// One vector unit's memories: VU0 has 4 KiB of each, VU1 16 KiB.
 #[derive(Clone)]

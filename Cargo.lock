@@ -1415,6 +1415,7 @@ dependencies = [
  "ps2-debug-server",
  "ps2-dev9",
  "ps2-ee",
+ "ps2-sio2",
  "ps2-system",
  "rmcp",
  "schemars",
@@ -1451,6 +1452,7 @@ dependencies = [
 name = "ps2-sio2"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide 0.8.9",
  "ps2-state",
 ]
 

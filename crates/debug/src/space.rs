@@ -22,6 +22,8 @@ const PAGE: u64 = 4096;
 const FOUR_GIB: u64 = 1 << 32;
 /// Size of GS local memory.
 const GS_LOCAL_SIZE: u64 = 4 * 1024 * 1024;
+/// VU1 micro and data memory size (`VuMemory::vu1`), each.
+const VU1_MEMORY_SIZE: u64 = 16 * 1024;
 /// IOP RAM is mirrored across the IOP's first 8 MiB.
 const IOP_RAM_WINDOW: u64 = 0x0080_0000;
 /// Where the IOP sees its scratchpad.
@@ -97,17 +99,15 @@ impl AddressSpace {
 
     /// The space's size in bytes on `system`.
     pub fn size(self, system: &System) -> u64 {
-        let bus = &system.bus;
         match self {
             Self::EeVirtual => FOUR_GIB,
             Self::EeRam => RAM_SIZE as u64,
             Self::Scratchpad => system.ee.scratchpad().len() as u64,
             Self::Bios => BIOS_SIZE as u64,
             Self::IopRam => IOP_RAM_SIZE as u64,
-            Self::Vu0Code => bus.vu[0].micro().len() as u64,
-            Self::Vu0Data => bus.vu[0].data.len() as u64,
-            Self::Vu1Code => bus.vu[1].micro().len() as u64,
-            Self::Vu1Data => bus.vu[1].data.len() as u64,
+            Self::Vu0Code => system.bus.vu0_memory.micro().len() as u64,
+            Self::Vu0Data => system.bus.vu0_memory.data.len() as u64,
+            Self::Vu1Code | Self::Vu1Data => VU1_MEMORY_SIZE,
             Self::GsLocal => GS_LOCAL_SIZE,
             Self::IopBus => FOUR_GIB,
         }
@@ -155,21 +155,21 @@ pub fn read(
         return read_iop_bus(system, offset, buf);
     }
     if space == AddressSpace::GsLocal {
-        let words = system.bus.gs.memory().words();
+        let words = system.bus.gs().memory().words();
         return copy_out(offset, buf, words.len() as u64 * 4, |at| {
             words[at / 4].to_le_bytes()[at % 4]
         });
     }
-    let bus = &system.bus;
+    let bus = &mut system.bus;
     let memory: &[u8] = match space {
         AddressSpace::EeRam => bus.ram.as_slice(),
         AddressSpace::Scratchpad => system.ee.scratchpad(),
         AddressSpace::Bios => bus.bios(),
         AddressSpace::IopRam => bus.iop_ram.as_slice(),
-        AddressSpace::Vu0Code => bus.vu[0].micro(),
-        AddressSpace::Vu0Data => &bus.vu[0].data,
-        AddressSpace::Vu1Code => bus.vu[1].micro(),
-        AddressSpace::Vu1Data => &bus.vu[1].data,
+        AddressSpace::Vu0Code => bus.vu0_memory.micro(),
+        AddressSpace::Vu0Data => &bus.vu0_memory.data,
+        AddressSpace::Vu1Code => bus.vu_memory(1).micro(),
+        AddressSpace::Vu1Data => &bus.vu_memory(1).data,
         AddressSpace::EeVirtual | AddressSpace::GsLocal | AddressSpace::IopBus => {
             unreachable!("handled above")
         }
@@ -223,7 +223,7 @@ pub fn peek(
         let at = offset + done as u64;
         let page_end = ((at / PAGE + 1) * PAGE).min(offset + buf.len() as u64);
         let iop_now = system.iop.cycles() * EE_CYCLES_PER_IOP_CYCLE;
-        let device = |b: u64| match space {
+        let mut device = |b: u64| match space {
             AddressSpace::EeVirtual => {
                 system.ee.physical_address(b as u32).and_then(|p| system.bus.peek_io_byte(p))
             }
@@ -320,7 +320,8 @@ pub fn write(
             });
         }
         AddressSpace::Vu0Code | AddressSpace::Vu1Code => {
-            let micro = system.bus.vu[usize::from(space == AddressSpace::Vu1Code)].micro_mut();
+            let micro =
+                system.bus.vu_memory(usize::from(space == AddressSpace::Vu1Code)).micro_mut();
             let size = micro.len() as u64;
             return copy_in(offset, data, size, |at, byte| micro[at] = byte);
         }
@@ -330,8 +331,8 @@ pub fn write(
     let memory: &mut [u8] = match space {
         AddressSpace::Scratchpad => system.ee.scratchpad_mut(),
         AddressSpace::IopRam => bus.iop_ram.as_mut_slice(),
-        AddressSpace::Vu0Data => &mut bus.vu[0].data,
-        AddressSpace::Vu1Data => &mut bus.vu[1].data,
+        AddressSpace::Vu0Data => &mut bus.vu0_memory.data,
+        AddressSpace::Vu1Data => &mut bus.vu_memory(1).data,
         _ => unreachable!("handled above"),
     };
     let size = memory.len() as u64;

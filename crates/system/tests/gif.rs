@@ -74,7 +74,7 @@ fn store(system: &mut System, addr: u32, qwords: &[u128]) {
 }
 
 fn pixel(system: &mut System, x: usize, y: usize) -> [u8; 4] {
-    let frame = system.bus.gs.frame().expect("display enabled");
+    let frame = system.bus.gs().frame().expect("display enabled");
     frame.rgba[(y * frame.width as usize + x) * 4..][..4].try_into().unwrap()
 }
 
@@ -82,20 +82,25 @@ const RED: u128 = 0xff;
 
 #[test]
 fn gif_dma_normal_mode_draws_and_raises_finish() {
-    let mut system = system();
-    let packet = sprite_packet(RED);
-    store(&mut system, 0x10000, &packet);
-    system.bus.write32(D_CTRL, 1);
-    system.bus.write32(GIF_MADR, 0x10000);
-    system.bus.write32(GIF_QWC, packet.len() as u32);
-    system.bus.write32(GIF_CHCR, CHCR_STR);
-    system.run(10).unwrap();
+    // With the GS inline and on its own thread (where FINISH is predicted
+    // from IMR).
+    for threaded in [false, true] {
+        let mut system = system();
+        system.bus.graphics.set_threaded(threaded);
+        let packet = sprite_packet(RED);
+        store(&mut system, 0x10000, &packet);
+        system.bus.write32(D_CTRL, 1);
+        system.bus.write32(GIF_MADR, 0x10000);
+        system.bus.write32(GIF_QWC, packet.len() as u32);
+        system.bus.write32(GIF_CHCR, CHCR_STR);
+        system.run(10).unwrap();
 
-    assert_eq!(pixel(&mut system, 8, 8), [0xff, 0, 0, 0xff]);
-    assert_eq!(pixel(&mut system, 11, 9), [0xff, 0, 0, 0xff]);
-    assert_eq!(pixel(&mut system, 12, 9), [0, 0, 0, 0xff]);
-    assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
-    assert_ne!(system.bus.intc.stat() & (1 << Interrupt::Gs as u32), 0, "FINISH");
+        assert_eq!(pixel(&mut system, 8, 8), [0xff, 0, 0, 0xff]);
+        assert_eq!(pixel(&mut system, 11, 9), [0xff, 0, 0, 0xff]);
+        assert_eq!(pixel(&mut system, 12, 9), [0, 0, 0, 0xff]);
+        assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
+        assert_ne!(system.bus.intc.stat() & (1 << Interrupt::Gs as u32), 0, "FINISH");
+    }
 }
 
 #[test]
@@ -137,9 +142,14 @@ fn a_chain_started_with_a_count_and_an_ending_tag_sends_only_that_block() {
     assert_eq!(pixel(&mut system, 9, 9), [0, 0, 0xff, 0xff], "only the block was sent");
     assert_eq!(system.bus.read32(GIF_CHCR) & CHCR_STR, 0, "channel finished");
 
-    // With a tag that continues the chain (CNT in CHCR.TAG), TADR is followed.
+    // With a tag that continues the chain left in CHCR.TAG (CNT, the last
+    // tag read before the chain paused), TADR is followed. CHCR.TAG is
+    // read-only: the restart writes zeros there, as SOCOM II's VIF1
+    // restarts do, and the tag stays.
     let mut system = system_with(&packet, &red);
-    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN | (1 << 28));
+    system.bus.dmac.channels[2].chcr = 1 << 28;
+    system.bus.write32(GIF_CHCR, CHCR_STR | CHCR_CHAIN);
+    assert_eq!(system.bus.read32(GIF_CHCR) >> 16, 1 << 12, "the tag is kept");
     system.run(10).unwrap();
     assert_eq!(pixel(&mut system, 9, 9), [0xff, 0, 0, 0xff], "then the chain at TADR");
 }

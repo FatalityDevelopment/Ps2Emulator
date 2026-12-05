@@ -1,7 +1,7 @@
 """Sampling profiler for Windows (no admin rights, nothing to install).
 
-usage: python scripts/sample-profile.py [--lines N] [--filter TEXT] [--callers TEXT] -- <exe> <args...>
-       python scripts/sample-profile.py [--lines N] [--filter TEXT] --pid PID --seconds S --exe <exe>
+usage: python scripts/sample-profile.py [--lines N] [--filter TEXT] [--callers TEXT] [--thread NAME] -- <exe> <args...>
+       python scripts/sample-profile.py [--lines N] [--filter TEXT] [--thread NAME] --pid PID --seconds S --exe <exe>
 
 Starts the program (or attaches to a running one for S seconds), samples its main thread's instruction pointer about
 once a millisecond (SuspendThread/GetThreadContext) and resolves the
@@ -13,6 +13,10 @@ TEXT, the function the return address at the top of the stack lies in:
 the caller of a leaf function that keeps no frame (the C runtime's
 `memcpy`, which dbghelp may name after a nearby export such as
 `_NLG_Return2` when the runtime DLL has no symbols).
+
+`--thread NAME` samples the thread named NAME instead of the main one
+(the emulator names its threads: `emulator` with --window, `vu1-gs`, `gs`);
+it waits up to 10 s for that thread to appear.
 
 Inlined code is charged to the line of the outermost call that was not
 inlined, so to split a hot function mark its callees `#[inline(never)]`
@@ -58,6 +62,8 @@ class THREADENTRY32(ctypes.Structure):
 
 k32.Thread32First.argtypes = [wt.HANDLE, ctypes.POINTER(THREADENTRY32)]
 k32.Thread32Next.argtypes = [wt.HANDLE, ctypes.POINTER(THREADENTRY32)]
+k32.GetThreadDescription.argtypes = [wt.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)]
+k32.LocalFree.argtypes = [ctypes.c_void_p]
 
 
 class SYMBOL_INFO(ctypes.Structure):
@@ -110,7 +116,21 @@ CONTEXT_SIZE, CONTEXT_FLAGS_AT, RIP_AT, RSP_AT = 1232, 0x30, 0xF8, 0x98
 CONTEXT_CONTROL = 0x00100001
 
 
-def main_thread(pid):
+def thread_name(tid):
+    handle = k32.OpenThread(0x0800, False, tid)  # THREAD_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    text = ctypes.c_wchar_p()
+    name = None
+    if k32.GetThreadDescription(handle, ctypes.byref(text)) >= 0 and text.value is not None:
+        name = text.value
+        k32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+    k32.CloseHandle(handle)
+    return name
+
+
+def main_thread(pid, name=None):
+    """The process's first thread, or the one called `name`."""
     snapshot = k32.CreateToolhelp32Snapshot(0x4, 0)
     entry = THREADENTRY32()
     entry.dwSize = ctypes.sizeof(entry)
@@ -118,8 +138,9 @@ def main_thread(pid):
     ok = k32.Thread32First(snapshot, ctypes.byref(entry))
     while ok:
         if entry.th32OwnerProcessID == pid:
-            found = entry.th32ThreadID
-            break
+            if name is None or thread_name(entry.th32ThreadID) == name:
+                found = entry.th32ThreadID
+                break
         ok = k32.Thread32Next(snapshot, ctypes.byref(entry))
     k32.CloseHandle(snapshot)
     return found
@@ -127,7 +148,7 @@ def main_thread(pid):
 
 def main():
     args = sys.argv[1:]
-    lines, needle, pid, seconds, exe, callers_of = 45, None, None, 10.0, None, None
+    lines, needle, pid, seconds, exe, callers_of, wanted = 45, None, None, 10.0, None, None, None
     while args and args[0] != "--":
         if args[0] == "--lines":
             lines = int(args[1])
@@ -141,6 +162,8 @@ def main():
             exe = args[1]
         elif args[0] == "--callers":
             callers_of = args[1]
+        elif args[0] == "--thread":
+            wanted = args[1]
         else:
             raise SystemExit(__doc__)
         args = args[2:]
@@ -155,7 +178,14 @@ def main():
         deadline = time.monotonic() + seconds
         running = lambda: time.monotonic() < deadline
     handle = k32.OpenProcess(0x1F0FFF, False, pid)
-    thread = k32.OpenThread(0x1F03FF, False, main_thread(pid))
+    tid = main_thread(pid, wanted)
+    waited = time.monotonic()
+    while tid is None and time.monotonic() - waited < 10:
+        time.sleep(0.1)
+        tid = main_thread(pid, wanted)
+    if tid is None:
+        raise SystemExit(f"no thread named {wanted!r}")
+    thread = k32.OpenThread(0x1F03FF, False, tid)
     dbghelp.SymSetOptions(0x10 | 0x2)  # LOAD_LINES | UNDNAME
     # The .pdb is looked for beside the executable.
     folder = os.path.dirname(os.path.abspath(command[0]))

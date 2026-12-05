@@ -245,6 +245,8 @@ fn run(args: &Args) -> Result<(), String> {
     if args.interpreter {
         system.set_recompiler(false);
     }
+    // VU1 and the GS front end work beside the EE unless asked not to.
+    system.bus.graphics.set_threaded(!args.vu_inline);
     // The renderer works on a thread of its own unless asked not to.
     let threaded = |renderer: Box<dyn Renderer>| -> Box<dyn Renderer> {
         if args.gs_inline {
@@ -254,11 +256,13 @@ fn run(args: &Args) -> Result<(), String> {
         }
     };
     let mut on_gpu = false;
+    // How the GS draws, for the debug server's clients.
+    let mut renderer_label = String::from("CPU");
     if args.wants_gpu() {
         // Without a usable Vulkan device the software renderer stays.
         let (mut device, mut others) = (String::new(), Vec::new());
         let mut gpu_renderer = |system: &mut System, wanted: Option<&str>| {
-            system.bus.gs.set_renderer(|cpu| {
+            system.bus.gs().set_renderer(|cpu| {
                 ps2_gpu::GpuRenderer::on(cpu, wanted).map(|r| {
                     device = r.device().to_owned();
                     others = r.other_devices().to_vec();
@@ -277,6 +281,7 @@ fn run(args: &Args) -> Result<(), String> {
         match made {
             Ok(()) => {
                 println!("GS renderer: GPU ({device})");
+                renderer_label = format!("GPU · {device}");
                 if !others.is_empty() {
                     println!(
                         "  other Vulkan devices: {} (--gpu <part of a name> picks one)",
@@ -294,7 +299,7 @@ fn run(args: &Args) -> Result<(), String> {
     if !on_gpu && !args.gs_inline {
         let made = system
             .bus
-            .gs
+            .gs()
             .set_renderer(|cpu| Ok::<_, std::convert::Infallible>(threaded(Box::new(cpu))));
         let Ok(()) = made;
     }
@@ -355,11 +360,14 @@ fn run(args: &Args) -> Result<(), String> {
         Some(addr) => Some(debugging::start(addr, args.mcp_http, args.port_file.as_deref())?),
         None => None,
     };
-    // With a debug server, clients may swap memory cards: each card is saved
-    // to its own file on exit, not the slot-1 card to --memcard's.
+    if let Some(session) = &session {
+        debugging::set_renderer(session, renderer_label);
+    }
     if let (Some(session), Some(servers)) = (&session, &online) {
         debugging::set_online(session, std::sync::Arc::clone(servers));
     }
+    // With a debug server, clients may swap memory cards: each card is saved
+    // to its own file on exit, not the slot-1 card to --memcard's.
     let memcards = session.as_ref().map(debugging::memcard_paths);
     if let Some(paths) = &memcards {
         for (port, card) in [&args.memcard, &args.memcard2].into_iter().enumerate() {
@@ -392,9 +400,7 @@ fn run(args: &Args) -> Result<(), String> {
         }
     } else if let Some(mut session) = session {
         let started = Instant::now();
-        let start_cycles = system.ee.cycles();
-        let result = run_debugged(&mut system, args.steps, &mut session);
-        let executed = system.ee.cycles() - start_cycles;
+        let (executed, result) = run_debugged(&mut system, args.steps, &mut session);
         report(&mut system, executed, started.elapsed().as_secs_f64(), &VecDeque::new());
         if let Err(error) = result {
             println!("stopped: {error}");
@@ -523,7 +529,7 @@ fn bench_vu(runs: u64) {
 
 /// Writes the displayed frame as a binary PPM (P6) image.
 fn save_screenshot(system: &mut System, path: &Path) -> Result<(), String> {
-    let Some(frame) = system.bus.gs.frame() else {
+    let Some(frame) = system.bus.gs().frame() else {
         println!("no screenshot: the display is off or uses an unsupported format");
         return Ok(());
     };
@@ -648,20 +654,22 @@ fn execute(system: &mut System, args: &Args) {
 
 /// Runs field by field under a debug session for up to `steps` EE cycles,
 /// printing console text as it comes (and sending it to subscribers).
+/// Returns the cycles run: counted by field, as a save state loaded by a
+/// client moves the EE's clock.
 fn run_debugged(
     system: &mut System,
     steps: u64,
     session: &mut Session,
-) -> Result<(), ps2_ee::EeError> {
+) -> (u64, Result<(), ps2_ee::EeError>) {
     let field = system.timing().field_cycles;
-    let start = system.ee.cycles();
     let never = AtomicBool::new(false);
-    loop {
-        let executed = system.ee.cycles() - start;
-        if executed >= steps {
-            return Ok(());
+    let mut executed = 0;
+    while executed < steps {
+        let chunk = field.min(steps - executed);
+        if let Err(error) = session.run_field(system, chunk, &never) {
+            return (executed, Err(error));
         }
-        session.run_field(system, field.min(steps - executed), &never)?;
+        executed += chunk;
         let (ee, iop) = (system.bus.take_console_output(), system.bus.iop_console.take());
         if !ee.is_empty() || !iop.is_empty() {
             let mut out = std::io::stdout().lock();
@@ -671,6 +679,7 @@ fn run_debugged(
             session.console(&ee, &iop);
         }
     }
+    (executed, Ok(()))
 }
 
 /// Runs field by field, applying the `--press` script to controller port 1

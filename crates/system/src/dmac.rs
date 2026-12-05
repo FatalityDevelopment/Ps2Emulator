@@ -322,7 +322,11 @@ impl Dmac {
                         if value & CHCR_STR != 0 && channel.chcr & CHCR_STR == 0 {
                             self.starts[n] += 1;
                         }
-                        channel.chcr = value;
+                        // TAG (the upper half) is read-only: it keeps the
+                        // last tag the channel read. A chain restarted with
+                        // a count left (SOCOM II resumes VIF1 this way)
+                        // goes on or ends by that tag, not by zeros written.
+                        channel.chcr = (channel.chcr & 0xffff_0000) | (value & 0xffff);
                     }
                     0x10 => channel.madr = value,
                     0x20 => channel.qwc = value & 0xffff,
