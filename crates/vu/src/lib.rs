@@ -13,6 +13,6 @@ mod memory;
 mod micro;
 mod vif;
 
-pub use memory::VuMemory;
+pub use memory::{VuMemory, VuWrites};
 pub use micro::{MICRO_BUDGET, Vu, Vu1Request, VuOutput, control};
 pub use vif::{Vif, VifOutput, reg as vif_reg};

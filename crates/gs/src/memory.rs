@@ -273,6 +273,11 @@ static PAGE_4_TABLE: [[u16; 128]; 128] = {
     table
 };
 
+/// The index of the word holding pixel (`x`, `y`) of `buffer`.
+pub fn word_address(buffer: Buffer, x: u32, y: u32) -> usize {
+    Row::new(buffer, y).locate(x).0 & (WORDS - 1)
+}
+
 /// Word address of PSMCT32 pixel (`x`, `y`) in a buffer at block `base`
 /// (256-byte units) that is `width` × 64 pixels wide.
 #[inline(always)]

@@ -243,7 +243,7 @@ fn gs_dump(system: &mut System, argument: &str) -> Result<(), String> {
     let field = system.timing().field_cycles;
     let mut waited = 0;
     let start = loop {
-        if let Some(gs) = system.bus.gs.snapshot() {
+        if let Some(gs) = system.bus.gs().snapshot() {
             break gs;
         }
         if waited >= field {
@@ -252,9 +252,9 @@ fn gs_dump(system: &mut System, argument: &str) -> Result<(), String> {
         system.run(1000).map_err(|e| e.to_string())?;
         waited += 1000;
     };
-    system.bus.gs.start_recording();
+    system.bus.gs().start_recording();
     let result = system.run(fields * field);
-    let inputs = system.bus.gs.stop_recording();
+    let inputs = system.bus.gs().stop_recording();
     result.map_err(|e| e.to_string())?;
     let mut trace = ps2_gs::Trace { start, inputs };
     let bytes = trace.to_bytes();

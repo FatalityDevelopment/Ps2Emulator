@@ -12,6 +12,8 @@ use ps2_sio2::Sio2;
 use ps2_spu2::Spu2;
 use ps2_vu::{MICRO_BUDGET, Vif, VifOutput, Vu, Vu1Request, VuMemory, VuOutput, vif_reg};
 
+use crate::graphics::GraphicsPort;
+
 use crate::{
     bios::{BIOS_SIZE, Bios},
     dmac::Dmac,
@@ -96,18 +98,20 @@ pub struct SystemBus {
     pub timers: Timers,
     /// EE <-> IOP interface.
     pub sif: Sif,
-    /// Graphics Synthesizer.
-    pub gs: Gs,
-    /// VU0 and VU1 memories.
-    pub vu: [VuMemory; 2],
+    /// VU1, its memory and the GS: worked on inline or on a thread of
+    /// their own (see [`crate::graphics`]). [`SystemBus::gs`],
+    /// [`SystemBus::vu_memory`] and [`SystemBus::vu`] reach them.
+    pub graphics: GraphicsPort,
+    /// VU0 memory.
+    pub vu0_memory: VuMemory,
     /// Image processing unit (MPEG decoder).
     pub ipu: Ipu,
     /// IPU_TO (channel 4) progress: the current block is the last.
     pub(crate) ipu_to_last_block: Option<bool>,
     /// VIF0 and VIF1.
     pub vif: [Vif; 2],
-    /// VU0 and VU1 cores (micro mode).
-    pub vu_core: [Vu; 2],
+    /// VU0 (micro mode; VU1 is in `graphics`).
+    pub vu0: Vu,
     /// Scratch buffer for VU outputs.
     vu_output: Vec<VuOutput>,
     /// Scratch buffer for VIF outputs.
@@ -183,12 +187,12 @@ impl SystemBus {
             ssbus: Ssbus::default(),
             timers: Timers::default(),
             sif: Sif::default(),
-            gs: Gs::default(),
-            vu: [VuMemory::vu0(), VuMemory::vu1()],
+            graphics: GraphicsPort::default(),
+            vu0_memory: VuMemory::vu0(),
             ipu: Ipu::default(),
             ipu_to_last_block: None,
             vif: [Vif::new(0), Vif::new(1)],
-            vu_core: [Vu::default(), Vu::default()],
+            vu0: Vu::default(),
             vu_output: Vec::new(),
             vif_output: Vec::new(),
             vif_dma: Default::default(),
@@ -223,6 +227,22 @@ impl SystemBus {
     #[inline]
     pub(crate) fn mark_lines_dirty(&mut self) {
         self.scheduler.wake();
+    }
+
+    /// The Graphics Synthesizer, with everything sent to it so far done
+    /// (this waits for the graphics thread, if there is one).
+    pub fn gs(&mut self) -> &mut Gs {
+        &mut self.graphics.get().gs
+    }
+
+    /// VU `unit`'s memories (for VU1, as [`SystemBus::gs`] waits).
+    pub fn vu_memory(&mut self, unit: usize) -> &mut VuMemory {
+        if unit == 0 { &mut self.vu0_memory } else { &mut self.graphics.get().vu1_memory }
+    }
+
+    /// VU `unit` (for VU1, as [`SystemBus::gs`] waits).
+    pub fn vu(&mut self, unit: usize) -> &mut Vu {
+        if unit == 0 { &mut self.vu0 } else { &mut self.graphics.get().vu1 }
     }
 
     /// Takes the bytes written to the debug console since the last call.
@@ -277,7 +297,7 @@ impl SystemBus {
                 [byte; N]
             }
             VU_BASE..VU_END => {
-                let (memory, offset) = self.vu_memory(addr);
+                let (memory, offset) = self.vu_window(addr);
                 std::array::from_fn(|k| memory[(offset + k) & (memory.len() - 1)])
             }
             _ if in_window(addr, IOP_RAM_BASE, IOP_RAM_SIZE) => {
@@ -300,7 +320,7 @@ impl SystemBus {
             }
             CDVD_BASE..CDVD_END if N == 1 => self.cdvd_write_ee(addr, bytes[0]),
             VU_BASE..VU_END => {
-                let (memory, offset) = self.vu_memory_mut(addr);
+                let (memory, offset) = self.vu_window_mut(addr);
                 let mask = memory.len() - 1;
                 for (k, byte) in bytes.into_iter().enumerate() {
                     memory[(offset + k) & mask] = byte;
@@ -327,17 +347,17 @@ impl SystemBus {
     }
 
     /// The VU memory at `addr` and the offset into it.
-    fn vu_memory(&self, addr: u32) -> (&[u8], usize) {
+    fn vu_window(&mut self, addr: u32) -> (&[u8], usize) {
         let offset = (addr & 0x3fff) as usize;
-        let unit = &self.vu[((addr >> 15) & 1) as usize];
+        let unit = self.vu_memory(((addr >> 15) & 1) as usize);
         let memory = if addr & 0x4000 == 0 { unit.micro() } else { &unit.data };
         (memory, offset)
     }
 
-    /// [`Self::vu_memory`] for writing.
-    fn vu_memory_mut(&mut self, addr: u32) -> (&mut [u8], usize) {
+    /// [`Self::vu_window`] for writing.
+    fn vu_window_mut(&mut self, addr: u32) -> (&mut [u8], usize) {
         let offset = (addr & 0x3fff) as usize;
-        let unit = &mut self.vu[((addr >> 15) & 1) as usize];
+        let unit = self.vu_memory(((addr >> 15) & 1) as usize);
         let memory = if addr & 0x4000 == 0 { unit.micro_mut() } else { &mut unit.data };
         (memory, offset)
     }
@@ -345,7 +365,11 @@ impl SystemBus {
     /// Feeds words to VIF `unit` and carries out what it asks for.
     pub(crate) fn write_vif(&mut self, unit: usize, words: &[u32], from_dma: bool) {
         let mut output = std::mem::take(&mut self.vif_output);
-        self.vif[unit].write(words, &mut self.vu[unit], &mut output, from_dma);
+        if unit == 0 {
+            self.vif[0].write(words, &mut self.vu0_memory, &mut output, from_dma);
+        } else {
+            self.vif[1].write(words, &mut self.graphics.vu1_writes(), &mut output, from_dma);
+        }
         self.apply_vif_output(unit, &mut output);
         self.vif_output = output;
     }
@@ -353,7 +377,7 @@ impl SystemBus {
     fn apply_vif_output(&mut self, unit: usize, output: &mut Vec<VifOutput>) {
         for item in output.drain(..) {
             match item {
-                VifOutput::Gif(qword) => self.gs.write_gif(GifPath::Path2, qword),
+                VifOutput::Gif(qword) => self.graphics.write_gif(GifPath::Path2, qword),
                 VifOutput::Interrupt => {
                     let line = if unit == 0 { Interrupt::Vif0 } else { Interrupt::Vif1 };
                     self.intc.raise(line);
@@ -363,33 +387,31 @@ impl SystemBus {
                 VifOutput::MaskPath3(_) => {}
             }
         }
-        if self.gs.take_interrupt() {
+        if self.graphics.take_gs_interrupt() {
             self.intc.raise(Interrupt::Gs);
         }
         self.mark_lines_dirty();
     }
 
-    /// Runs a microprogram started by VIF `unit` to its end (VUs run
-    /// ahead of the EE, as PCSX2's instant VU1 does). `XGKICK` sends
-    /// packets from VU1 memory to the GIF as PATH1.
+    /// Starts a microprogram on VU `unit` with VIF `unit`'s `TOP`/`ITOP`.
+    /// VUs run ahead of the EE, as PCSX2's instant VU1 does: VU0's runs to
+    /// its end here, VU1's where [`crate::graphics`] works.
     fn run_microprogram(&mut self, unit: usize, pc: Option<u32>) {
         let vif = &self.vif[unit];
-        let core = &mut self.vu_core[unit];
-        core.top = vif.read(vif_reg::TOP);
-        core.itop = vif.read(vif_reg::ITOP);
+        let (top, itop) = (vif.read(vif_reg::TOP), vif.read(vif_reg::ITOP));
+        if unit == 1 {
+            self.graphics.start_microprogram(pc, top, itop);
+            return;
+        }
+        let core = &mut self.vu0;
+        core.top = top;
+        core.itop = itop;
         core.start(pc);
         let mut output = std::mem::take(&mut self.vu_output);
         let mut budget = MICRO_BUDGET;
-        // Each XGKICK's packet is read when it is due, before the program
-        // builds the next one over it.
-        let gs = &mut self.gs;
-        while self.vu_core[unit].running() && budget > 0 {
-            budget -= self.vu_core[unit].run_kicking(
-                &mut self.vu[unit],
-                budget,
-                &mut output,
-                |memory, addr| xgkick(gs, memory, addr),
-            );
+        // VU0 has no XGKICK.
+        while self.vu0.running() && budget > 0 {
+            budget -= self.vu0.run_kicking(&mut self.vu0_memory, budget, &mut output, |_, _| {});
         }
         self.vu_output = output;
     }
@@ -411,7 +433,11 @@ impl SystemBus {
 
     fn vif_register_write(&mut self, unit: usize, offset: u32, value: u32) {
         let mut output = std::mem::take(&mut self.vif_output);
-        self.vif[unit].write_register(offset, value, &mut self.vu[unit], &mut output);
+        if unit == 0 {
+            self.vif[0].write_register(offset, value, &mut self.vu0_memory, &mut output);
+        } else {
+            self.vif[1].write_register(offset, value, &mut self.graphics.vu1_writes(), &mut output);
+        }
         self.apply_vif_output(unit, &mut output);
         self.vif_output = output;
     }
@@ -431,7 +457,7 @@ impl SystemBus {
         let mut out = [0u8; N];
         // With its FIFO reversed, VIF1 hands out GS local→host data.
         if N == 16 && addr & !0xf == VIF1_FIFO {
-            let qword = if self.vif[1].fifo_reversed() { self.gs.read_download() } else { 0 };
+            let qword = if self.vif[1].fifo_reversed() { self.gs().read_download() } else { 0 };
             out.copy_from_slice(&qword.to_le_bytes()[..N]);
             return out;
         }
@@ -468,8 +494,8 @@ impl SystemBus {
                     self.sync_ipu();
                 }
                 GIF_FIFO => {
-                    self.gs.write_gif(GifPath::Path3, qword);
-                    if self.gs.take_interrupt() {
+                    self.graphics.write_gif(GifPath::Path3, qword);
+                    if self.graphics.take_gs_interrupt() {
                         self.intc.raise(Interrupt::Gs);
                     }
                     self.mark_lines_dirty();
@@ -509,7 +535,7 @@ impl SystemBus {
 
     /// A 32-bit device register as a read returns it, without the read's
     /// side effects (`None`: unhandled, or a register a read changes).
-    fn io_peek32(&self, addr: u32) -> Option<u32> {
+    fn io_peek32(&mut self, addr: u32) -> Option<u32> {
         match addr {
             TIMERS_BASE..TIMERS_END => Some(self.timers.read(addr, self.now)),
             IPU_BASE..IPU_END => {
@@ -527,7 +553,7 @@ impl SystemBus {
                 let mut value = self.vif[unit].read(addr & 0x3ff);
                 if unit == 1 && addr & 0x3ff == 0 && self.vif[1].fifo_reversed() {
                     // STAT.FQC counts GS data waiting to be read.
-                    let fqc = self.gs.download_qwords().min(16);
+                    let fqc = self.gs().download_qwords().min(16);
                     value = (value & !(0x1f << 24)) | (fqc << 24);
                 }
                 Some(value)
@@ -547,9 +573,11 @@ impl SystemBus {
     /// its value, read without side effects. 64 bits for the GS's
     /// privileged registers and the IPU's `CMD` and `TOP`, else 32.
     /// `None` for memory, FIFOs, and registers a read changes.
-    pub fn peek_io(&self, addr: u32) -> Option<u64> {
+    /// Takes `&mut self` because the GS may be working elsewhere (a
+    /// thread) and is asked to finish first.
+    pub fn peek_io(&mut self, addr: u32) -> Option<u64> {
         match addr {
-            GS_BASE..GS_END => Some(self.gs.read64(addr - GS_BASE)),
+            GS_BASE..GS_END => Some(self.gs().read64(addr - GS_BASE)),
             IPU_BASE..IPU_END if addr & 0xf == 0 => Some(self.ipu.read(addr & 0xf0)),
             VIF0_FIFO..FIFOS_END => None,
             IO_BASE..IO_END => self.io_peek32(addr).map(u64::from),
@@ -559,7 +587,7 @@ impl SystemBus {
 
     /// A byte of the EE device register holding physical `addr`, as
     /// [`SystemBus::peek_io`] reads it.
-    pub fn peek_io_byte(&self, addr: u32) -> Option<u8> {
+    pub fn peek_io_byte(&mut self, addr: u32) -> Option<u8> {
         let width = if (GS_BASE..GS_END).contains(&addr) { 8 } else { 4 };
         let base = addr & !(width - 1);
         Some((self.peek_io(base)? >> (8 * (addr - base))) as u8)
@@ -579,7 +607,7 @@ impl SystemBus {
             GIF_BASE..GIF_END => match self.gif.write(addr - GIF_BASE, value) {
                 GifWrite::Done => true,
                 GifWrite::Reset => {
-                    self.gs.reset_gif();
+                    self.graphics.reset_gif();
                     true
                 }
                 GifWrite::Unhandled => false,
@@ -620,11 +648,11 @@ impl SystemBus {
         match N {
             8 | 16 => {
                 for (k, chunk) in out.chunks_exact_mut(8).enumerate() {
-                    chunk.copy_from_slice(&self.gs.read64(offset + 8 * k as u32).to_le_bytes());
+                    chunk.copy_from_slice(&self.gs().read64(offset + 8 * k as u32).to_le_bytes());
                 }
             }
             _ => {
-                let word = self.gs.read32(offset & !3).to_le_bytes();
+                let word = self.gs().read32(offset & !3).to_le_bytes();
                 let start = (offset & 3) as usize;
                 out.copy_from_slice(&word[start..start + N]);
             }
@@ -638,10 +666,10 @@ impl SystemBus {
             8 | 16 => {
                 for (k, chunk) in bytes.chunks_exact(8).enumerate() {
                     let value = u64::from_le_bytes(chunk.try_into().unwrap());
-                    self.gs.write64(offset + 8 * k as u32, value);
+                    self.graphics.gs_write64(offset + 8 * k as u32, value);
                 }
             }
-            _ => self.gs.write32(offset & !3, low_word(&bytes) << ((offset & 3) * 8)),
+            _ => self.graphics.gs_write32(offset & !3, low_word(&bytes) << ((offset & 3) * 8)),
         }
     }
 }
@@ -711,28 +739,13 @@ impl Bus for SystemBus {
     }
 
     fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {
-        let [vu0, _] = &mut self.vu_core;
-        let [memory, _] = &mut self.vu;
-        Some((vu0, memory))
+        Some((&mut self.vu0, &mut self.vu0_memory))
     }
 
     fn vu1_request(&mut self, request: Vu1Request) {
         match request {
             Vu1Request::Start(pc) => self.run_microprogram(1, Some(pc)),
-            Vu1Request::Reset => self.vu_core[1] = Vu::default(),
-        }
-    }
-}
-
-/// `XGKICK`: streams one GIF packet from VU1 data memory at quadword
-/// `addr` (wrapping) until its `EOP` tag's data ends.
-fn xgkick(gs: &mut Gs, memory: &VuMemory, addr: u32) {
-    for n in 0..memory.data_qwords() {
-        let words = memory.read_qword(addr as usize + n);
-        let qword = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
-        gs.write_gif(GifPath::Path1, qword);
-        if gs.gif_end_of_packet(GifPath::Path1) {
-            break;
+            Vu1Request::Reset => self.graphics.reset_vu1(),
         }
     }
 }

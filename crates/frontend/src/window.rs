@@ -36,6 +36,7 @@ use std::{
 
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use ps2_ee::EeError;
+use ps2_gs::Frame;
 use ps2_system::System;
 
 use crate::{
@@ -64,8 +65,8 @@ mod state_request {
 
 /// What the worker reports after each field.
 struct Update {
-    /// The displayed frame as `0RGB` pixels, if the display is on.
-    frame: Option<Image>,
+    /// The displayed frame, if one is ready and the display is on.
+    frame: Option<Frame>,
     ee_pc: u32,
     /// Fields emulated so far.
     fields: u64,
@@ -196,7 +197,15 @@ fn show(
 
         if let Some(update) = receiver.try_iter().last() {
             if let Some(frame) = update.frame {
-                image = frame;
+                image = Image {
+                    width: frame.width as usize,
+                    height: frame.height as usize,
+                    pixels: frame
+                        .rgba
+                        .chunks_exact(4)
+                        .map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]]))
+                        .collect(),
+                };
             }
             let elapsed = last_title.elapsed();
             if elapsed >= TITLE_INTERVAL {
@@ -241,13 +250,16 @@ fn emulate(
 ) -> Outcome {
     let Worker { stop, pad, sender, console, .. } = worker;
     let field = system.timing().field_cycles;
-    let start = system.ee.cycles();
     let started = Instant::now();
+    // Cycles run are counted by field: loading a save state moves the
+    // EE's clock.
     let mut remaining = steps;
     let mut fields = 0;
     let mut result = Ok(());
     let field_time = Duration::from_secs_f64(1.0 / NTSC_FIELDS_PER_SECOND);
     let mut due = Instant::now();
+    // The number of the last frame sent to the window.
+    let mut shown = 0;
     while remaining > 0 && result.is_ok() && !stop.load(Ordering::Relaxed) {
         let chunk = field.min(remaining);
         match worker.request.swap(state_request::NONE, Ordering::Relaxed) {
@@ -271,20 +283,15 @@ fn emulate(
         remaining -= chunk;
         fields += 1;
         stream_console(&mut system, console, session.as_ref());
-        let update = Update {
-            frame: system.bus.gs.frame().map(|frame| Image {
-                width: frame.width as usize,
-                height: frame.height as usize,
-                pixels: frame
-                    .rgba
-                    .chunks_exact(4)
-                    .map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]]))
-                    .collect(),
-            }),
-            ee_pc: system.ee.pc(),
-            fields,
-            executed: system.ee.cycles() - start,
-        };
+        // Asked for without waiting: the GS renderer's thread (and the
+        // GPU) go on with this field while the next one is emulated, and
+        // the frame shows once they are done with it.
+        system.bus.graphics.present();
+        let frame = system.bus.graphics.presented_after(shown).and_then(|(number, frame)| {
+            shown = number;
+            frame
+        });
+        let update = Update { frame, ee_pc: system.ee.pc(), fields, executed: steps - remaining };
         // A full channel means the window has not shown the last frame
         // yet; drop this one rather than wait.
         let _ = sender.try_send(update);
@@ -296,7 +303,7 @@ fn emulate(
         }
     }
     Outcome {
-        executed: system.ee.cycles() - start,
+        executed: steps - remaining,
         seconds: started.elapsed().as_secs_f64(),
         system,
         result,

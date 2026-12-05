@@ -319,10 +319,10 @@ async fn media_tools() {
 
     // Circuit 1 on: 64x32 pixels of the background colour.
     let emulator = Emulator::start_setup(None, |system| {
-        system.bus.gs.write64(0x00, 1);
-        system.bus.gs.write64(0x70, 10 << 9);
-        system.bus.gs.write64(0x80, (63 << 32) | (31 << 44));
-        system.bus.gs.write64(0xe0, 0x30_20_10);
+        system.bus.gs().write64(0x00, 1);
+        system.bus.gs().write64(0x70, 10 << 9);
+        system.bus.gs().write64(0x80, (63 << 32) | (31 << 44));
+        system.bus.gs().write64(0xe0, 0x30_20_10);
     });
     let client = client(&emulator.addr, false).await;
     let (text, error) = call(&client, "ps2_console", json!({})).await;

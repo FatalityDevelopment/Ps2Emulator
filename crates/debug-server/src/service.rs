@@ -542,7 +542,7 @@ impl Media for Service {
         let image = self
             .host
             .call(move |system, _| {
-                system.bus.gs.frame().map(|frame| proto::FrameImage {
+                system.bus.gs().frame().map(|frame| proto::FrameImage {
                     width: frame.width,
                     height: frame.height,
                     rgba: frame.rgba,

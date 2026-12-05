@@ -32,6 +32,7 @@ mod ata;
 mod capture;
 mod dissect;
 mod eeprom;
+pub mod hddfs;
 mod smap;
 
 use std::{collections::VecDeque, fmt};

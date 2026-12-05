@@ -6,8 +6,10 @@ mod common;
 use common::Emulator;
 use ps2_debug_server::cdp_proto::{
     self as cdp, Address, AddressRange, delete_state_request, load_state_request,
-    memory_client::MemoryClient, save_state_request, state_client::StateClient,
+    memory_client::MemoryClient, save_state_request, session_client::SessionClient,
+    state_client::StateClient,
 };
+use std::time::{Duration, Instant};
 use tonic::{Code, transport::Channel};
 
 /// A word of EE RAM the test program never touches.
@@ -101,4 +103,43 @@ fn slots_files_and_inline_states_put_the_machine_back() {
         assert!(other.exists(), "a file that is not a state is left alone");
     });
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The emulator's field count, from `Session.Status`.
+async fn frame(session: &mut SessionClient<Channel>) -> u64 {
+    session.status(cdp::StatusRequest {}).await.unwrap().into_inner().frame
+}
+
+/// Waits until the field count passes `after` and says how long that took.
+async fn field_after(session: &mut SessionClient<Channel>, after: u64) -> Duration {
+    let started = Instant::now();
+    while frame(session).await <= after {
+        assert!(started.elapsed() < Duration::from_secs(60), "no field after {after}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    started.elapsed()
+}
+
+#[test]
+fn a_running_machine_goes_on_from_a_loaded_state_at_once() {
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let channel = tonic::transport::Endpoint::new(emulator.url()).unwrap().connect().await;
+        let channel = channel.unwrap();
+        let mut states = StateClient::new(channel.clone())
+            .max_decoding_message_size(64 << 20)
+            .max_encoding_message_size(64 << 20);
+        let mut session = SessionClient::new(channel);
+
+        states.save(save(save_state_request::Target::Slot(0))).await.unwrap();
+        // Many fields on, so going back to the state undoes a long stretch.
+        let saved_at = frame(&mut session).await;
+        let stretch = field_after(&mut session, saved_at + 20).await;
+        states.load(load(load_state_request::Source::Slot(0))).await.unwrap();
+        // The loaded machine's clock is the saved one's; fields go on being
+        // counted as they run, not after that stretch is run again.
+        let loaded_at = frame(&mut session).await;
+        let next = field_after(&mut session, loaded_at + 1).await;
+        assert!(next < stretch / 4, "next fields took {next:?}; the stretch took {stretch:?}");
+    });
 }

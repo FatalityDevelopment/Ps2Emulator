@@ -53,7 +53,7 @@ impl System {
             ring = None;
         }
         let finished = self.send_gif_chain(ring);
-        if self.bus.gs.take_interrupt() {
+        if self.bus.graphics.take_gs_interrupt() {
             self.bus.intc.raise(Interrupt::Gs);
             self.bus.mark_lines_dirty();
         }
@@ -67,7 +67,7 @@ impl System {
         for _ in 0..MAX_TAGS {
             while self.bus.dmac.channels[GIF].qwc > 0 {
                 let Some(qword) = self.next_chain_data(GIF, ring) else { return false };
-                self.bus.gs.write_gif(ps2_gs::GifPath::Path3, qword);
+                self.bus.graphics.write_gif(ps2_gs::GifPath::Path3, qword);
             }
             if self.bus.gif_dma.last_block || self.next_chain_tag(GIF, ring).is_none() {
                 return self.bus.gif_dma.last_block;

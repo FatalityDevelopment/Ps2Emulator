@@ -13,6 +13,12 @@
 //! The two sets never overlap: a CPU write pulls the pages it touches
 //! first, and the GPU only draws after a push.
 //!
+//! Inside a `gpu_dirty` page, `fresh` marks the 256-byte blocks both copies
+//! still agree on. Small uploads onto GPU pages (SOCOM II sends its
+//! palettes that way every frame) are written to both copies, so loading
+//! a CLUT from them needs no read back, and a page whose blocks are all
+//! fresh again is in step as a whole.
+//!
 //! Drawing is queued as primitives and run as one batch on the GPU when
 //! something needs the result or would disturb it: every other operation
 //! that touches memory checks the pages involved against the ones pending
@@ -30,6 +36,8 @@
 //! has no way to report it and there is nothing to continue with.
 
 use ps2_gs::{
+    Frame,
+    display::{self, Output},
     draw::{Draw, Primitive, Setup},
     memory::{Buffer, psm},
     renderer::{CpuRenderer, Renderer},
@@ -42,12 +50,31 @@ use crate::{Error, Gpu, Pages, Rect, WORDS, pages};
 const ALL: Pages = [!0; WORDS / 2048 / 64];
 /// No page.
 const NONE: Pages = [0; WORDS / 2048 / 64];
+/// Pages of local memory.
+const PAGES: usize = WORDS / 2048;
+/// Every block of a page is fresh.
+const ALL_BLOCKS: u32 = u32::MAX;
+/// Side of the pixel cells every format's blocks are made of.
+const CELL: u32 = 8;
+/// The largest upload onto GPU pages also written to the CPU copy, in
+/// bytes: palettes and small textures, which a CLUT load may read soon.
+const MIRRORED_UPLOAD: usize = 4096;
 /// Lines of a buffer a local→host transfer reads back ahead (the tallest
 /// usual frame).
 const FRAME_ROWS: u32 = 512;
 
 fn any(set: &Pages) -> bool {
     set.iter().any(|&word| word != 0)
+}
+
+/// Whether `page` is in `set`.
+fn has(set: &Pages, page: usize) -> bool {
+    set[page / 64] & (1 << (page % 64)) != 0
+}
+
+/// The pages in `set`.
+fn members(set: &Pages) -> impl Iterator<Item = usize> + '_ {
+    (0..PAGES).filter(|&page| has(set, page))
 }
 
 fn overlap(a: &Pages, b: &Pages) -> bool {
@@ -152,6 +179,8 @@ struct Upload {
     data: Vec<u8>,
     /// The pages it writes.
     pages: Pages,
+    /// Whether the CPU copy gets the data too.
+    mirrored: bool,
 }
 
 /// The GS renderer with local memory on a GPU.
@@ -161,6 +190,9 @@ pub struct GpuRenderer {
     gpu: Gpu,
     /// Pages the GPU wrote that the CPU copy lacks.
     gpu_dirty: Pages,
+    /// Per `gpu_dirty` page, the blocks (bit per 64 words) whose CPU copy
+    /// is current all the same; meaningless for other pages.
+    fresh: Box<[u32; PAGES]>,
     /// Pages the CPU wrote that the GPU copy lacks.
     cpu_dirty: Pages,
     registers: TransferRegisters,
@@ -205,6 +237,7 @@ impl GpuRenderer {
             cpu,
             gpu,
             gpu_dirty: NONE,
+            fresh: Box::new([0; PAGES]),
             cpu_dirty: NONE,
             registers: TransferRegisters::default(),
             transfer_pages: NONE,
@@ -377,7 +410,7 @@ impl GpuRenderer {
         if !copied {
             return false;
         }
-        add(&mut self.gpu_dirty, &written);
+        self.gpu_drew(&written);
         // The CPU renderer's transfer state is idle, as after a copy.
         self.cpu.start_transfer(3);
         true
@@ -437,6 +470,7 @@ impl GpuRenderer {
             wanted,
             data: Vec::with_capacity(wanted),
             pages: touched,
+            mirrored: wanted <= MIRRORED_UPLOAD,
         })
     }
 
@@ -455,11 +489,95 @@ impl GpuRenderer {
         self.gpu
             .write_pixels(upload.buffer, upload.rect, 0, upload.bits, &upload.data, count as u32)
             .expect("GPU upload");
-        add(&mut self.gpu_dirty, &upload.pages);
+        if upload.mirrored {
+            // Both copies took the same pixels: pages in step stay so, and
+            // blocks written whole are in step now.
+            let whole = if count == upload.rect.pixels() {
+                Self::whole_blocks(&upload)
+            } else {
+                Vec::new()
+            };
+            for block in whole {
+                self.fresh[block / 32] |= 1 << (block % 32);
+            }
+            self.settle(&upload.pages);
+        } else {
+            for page in members(&upload.pages) {
+                if !has(&self.gpu_dirty, page) {
+                    self.fresh[page] = 0;
+                }
+            }
+            add(&mut self.gpu_dirty, &upload.pages);
+        }
         if upload.data.len() < upload.wanted {
             self.transfer_pages = upload.pages;
             self.cpu_write(&upload.pages);
         }
+    }
+
+    /// Marks the pages in `set` as drawn on the GPU: the CPU copy is stale
+    /// in every block of them.
+    fn gpu_drew(&mut self, set: &Pages) {
+        for page in members(set) {
+            self.fresh[page] = 0;
+        }
+        add(&mut self.gpu_dirty, set);
+    }
+
+    /// Takes the pages of `set` whose blocks are all fresh out of
+    /// `gpu_dirty`: both copies agree on them.
+    fn settle(&mut self, set: &Pages) {
+        for page in members(set) {
+            if self.fresh[page] == ALL_BLOCKS {
+                self.gpu_dirty[page / 64] &= !(1 << (page % 64));
+            }
+        }
+    }
+
+    /// The blocks a complete upload writes every bit of: a format whose
+    /// pixels fill their words, and every pixel of the block inside the
+    /// rectangle (no two pixels share an address, [`Self::gpu_upload`]).
+    fn whole_blocks(upload: &Upload) -> Vec<usize> {
+        let full =
+            [psm::CT32, psm::CT16, psm::CT16S, psm::T8, psm::T4, psm::Z32, psm::Z16, psm::Z16S];
+        if !full.contains(&upload.buffer.psm) {
+            return Vec::new();
+        }
+        // Blocks are 8×8-pixel cells or whole multiples of them, aligned, so
+        // a block is written whole when all its cells are: 2048 bits make
+        // 32 / bits_per_pixel cells.
+        let Rect { x, y, columns, rows } = upload.rect;
+        let (left, top) = (x.next_multiple_of(CELL), y.next_multiple_of(CELL));
+        let (right, bottom) = ((x + columns) / CELL * CELL, (y + rows) / CELL * CELL);
+        let mut blocks: Vec<usize> = Vec::new();
+        for row in (top..bottom).step_by(CELL as usize) {
+            for column in (left..right).step_by(CELL as usize) {
+                blocks.push(ps2_gs::memory::word_address(upload.buffer, column, row) / 64);
+            }
+        }
+        blocks.sort_unstable();
+        let cells = 32 / upload.bits as usize;
+        blocks.chunk_by(|a, b| a == b).filter(|run| run.len() == cells).map(|run| run[0]).collect()
+    }
+
+    /// Whether every block of `rect` of `buffer` (a CLUT load) is current
+    /// in the CPU copy.
+    fn clut_current(&self, buffer: Buffer, rect: Rect, set: &Pages) -> bool {
+        if !overlap(set, &self.gpu_dirty) {
+            return true;
+        }
+        // One pixel of each aligned 8×8 cell the rectangle touches: a cell
+        // lies inside one block.
+        let Rect { x, y, columns, rows } = rect;
+        let (left, top) = (x / CELL * CELL, y / CELL * CELL);
+        (top..y + rows).step_by(CELL as usize).all(|row| {
+            (left..x + columns).step_by(CELL as usize).all(|column| {
+                let at = (column.max(x), row.max(y));
+                let block = ps2_gs::memory::word_address(buffer, at.0, at.1) / 64;
+                let page = block / 32;
+                !has(&self.gpu_dirty, page) || self.fresh[page] & (1 << (block % 32)) != 0
+            })
+        })
     }
 
     /// The pages a primitive writes, and the pages its texture reads.
@@ -509,7 +627,8 @@ impl GpuRenderer {
         self.pending.clear();
         self.palettes.clear();
         self.palette_generation = None;
-        add(&mut self.gpu_dirty, &self.written);
+        let written = self.written;
+        self.gpu_drew(&written);
         self.written = NONE;
         self.sampled = NONE;
         self.layouts.clear();
@@ -599,8 +718,7 @@ impl Renderer for GpuRenderer {
         // While a transfer is in progress, draws and the transfer's data
         // interleave exactly as on the CPU.
         // What the CPU renderer will touch if it has to draw this.
-        let (mut reads, mut writes) = (ALL, Self::draw_pages(draw));
-        match draw.setup() {
+        let (reads, writes) = match draw.setup() {
             Setup::Nothing => return true,
             Setup::Primitive(primitive) => {
                 if self.cpu.transfers_quiet() && self.queue(primitive) {
@@ -608,13 +726,17 @@ impl Renderer for GpuRenderer {
                 }
                 // Depth the test only reads must be current too.
                 let footprint = Self::footprint(&primitive);
-                writes = footprint.written();
-                reads = writes;
+                let writes = footprint.written();
+                let mut reads = writes;
                 add(&mut reads, &footprint.depth);
                 add(&mut reads, &footprint.read);
+                (reads, writes)
             }
-            Setup::Unsupported => {}
-        }
+            Setup::Unsupported => (ALL, Self::draw_pages(draw)),
+        };
+        // Pending draws that sample or depth-test the pages the CPU writes
+        // must run first: they would see its pixels otherwise.
+        self.flush_if_busy(&writes);
         self.cpu_read(&reads);
         let drawn = self.cpu.draw(draw);
         if drawn {
@@ -627,7 +749,14 @@ impl Renderer for GpuRenderer {
         self.finish_upload();
         // A CLUT load reads a few pixels.
         if let Some((buffer, x, y, columns, rows)) = self.cpu.clut_load_region(tex0, texclut) {
-            self.cpu_read(&rect_pages(buffer, Rect { x, y, columns, rows }));
+            let rect = Rect { x, y, columns, rows };
+            let set = rect_pages(buffer, rect);
+            if overlap(&set, &self.written) {
+                self.flush_draws();
+            }
+            if !self.clut_current(buffer, rect, &set) {
+                self.cpu_read(&set);
+            }
         }
         self.cpu.write_tex0(tex0, texclut);
     }
@@ -694,9 +823,14 @@ impl Renderer for GpuRenderer {
             let room = upload.wanted - upload.data.len();
             upload.data.extend_from_slice(&bytes[..bytes.len().min(room)]);
             let complete = upload.data.len() == upload.wanted;
-            // The pixels go to the GPU; the CPU copy of these pages is stale
-            // from `finish_upload` on, so only the transfer's state moves.
-            self.cpu.skip_transfer(bytes);
+            // The pixels go to the GPU. A mirrored upload writes the CPU
+            // copy too; otherwise it is stale on these pages from
+            // `finish_upload` on, so only the transfer's state moves.
+            if upload.mirrored {
+                self.cpu.write_transfer(bytes);
+            } else {
+                self.cpu.skip_transfer(bytes);
+            }
             if complete {
                 self.finish_upload();
             }
@@ -731,6 +865,20 @@ impl Renderer for GpuRenderer {
         self.finish_upload();
         self.cpu_write(&ALL);
         self.cpu.memory_mut()
+    }
+
+    /// Reads back only the pages the read circuits show, not all of
+    /// memory: games display one buffer while they draw the next, so this
+    /// rarely waits for the draws queued.
+    fn frame(&mut self, output: &Output) -> Option<Frame> {
+        self.finish_upload();
+        let mut shown = NONE;
+        for area in output.areas() {
+            let rect = Rect { x: area.x, y: area.y, columns: area.width, rows: area.lines };
+            add(&mut shown, &rect_pages(area.buffer, rect));
+        }
+        self.cpu_read(&shown);
+        display::output(Renderer::memory(&mut self.cpu), *output)
     }
 
     fn reset(&mut self) {
@@ -1246,6 +1394,57 @@ mod tests {
     }
 
     #[test]
+    fn palettes_uploaded_onto_gpu_pages_load_without_a_read_back() {
+        use ps2_gs::draw::reg;
+        let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
+        let mut cpu = CpuRenderer::default();
+        // As if the GPU had drawn all of memory.
+        renderer.gpu_dirty = ALL;
+        // A 16×16 CT32 palette at block 0x100, one unit wide.
+        let palette = pattern(16 * 16 * 4, 9);
+        let tex0 = Tex0::new((u64::from(psm::T8) << 20) | (0x100 << 37) | (1 << 61));
+        for r in [&mut renderer as &mut dyn Renderer, &mut cpu] {
+            r.set_transfer_register(reg::BITBLTBUF, (1 << 48) | (0x100 << 32));
+            r.set_transfer_register(reg::TRXPOS, 0);
+            r.set_transfer_register(reg::TRXREG, (16 << 32) | 16);
+            r.start_transfer(0);
+            r.write_transfer(&palette);
+            r.write_tex0(tex0, 0);
+        }
+        assert_eq!(renderer.read_backs(), 0);
+        assert_eq!(renderer.cpu.palette(tex0, 0).1, cpu.palette(tex0, 0).1);
+        // The rest of the page is still the GPU's.
+        let page = rect_pages(
+            Buffer { base: 0x100, width: 1, psm: psm::CT32 },
+            Rect { x: 0, y: 0, columns: 1, rows: 1 },
+        );
+        assert!(overlap(&renderer.gpu_dirty, &page));
+        // Once the GPU draws there, the palette is read back.
+        renderer.gpu_drew(&page);
+        renderer.write_tex0(tex0, 0);
+        assert_eq!(renderer.read_backs(), 1);
+    }
+
+    #[test]
+    fn a_page_uploaded_whole_is_in_step_again() {
+        use ps2_gs::draw::reg;
+        let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
+        renderer.gpu_dirty = ALL;
+        // Two CT32 uploads of 32×32 at blocks 0x100 and 0x110 write all of
+        // a page's 32 blocks (a page is 64×32).
+        for base in [0x100, 0x110] {
+            renderer.set_transfer_register(reg::BITBLTBUF, (1 << 48) | (base << 32));
+            renderer.set_transfer_register(reg::TRXPOS, 0);
+            renderer.set_transfer_register(reg::TRXREG, (32 << 32) | 32);
+            renderer.start_transfer(0);
+            renderer.write_transfer(&pattern(32 * 32 * 4, base as u8));
+        }
+        renderer.finish_upload();
+        assert!(!has(&renderer.gpu_dirty, 0x100 / 32), "page 8 is in step");
+        assert!(has(&renderer.gpu_dirty, 0x100 / 32 + 1), "page 9 was not written");
+    }
+
+    #[test]
     fn reads_of_a_few_pixels_fetch_the_frame_at_once() {
         let Ok(mut renderer) = GpuRenderer::new(CpuRenderer::default()) else { return };
         // As if the GPU had drawn the whole of a 640×448 frame at block
@@ -1406,6 +1605,39 @@ mod tests {
             sprite(gs, 0xff00, 50);
             begin(gs, 64 * 32, 4, psm::Z32, (0, 0), (32, 32));
             send(gs, &[0; 32 * 32 * 4]);
+        });
+    }
+
+    #[test]
+    fn primitives_the_cpu_draws_wait_for_draws_sampling_their_pages() {
+        same_memory(|gs| {
+            gs.write_register(reg::SCISSOR_1, 255 << 16 | 255 << 48);
+            gs.write_register(reg::PRMODECONT, 1);
+            // A 16×16 texture at page 64.
+            begin(gs, 64 * 32, 1, psm::CT32, (0, 0), (16, 16));
+            send(gs, &pattern(16 * 16 * 4, 7));
+            // A pending GPU sprite on the frame at page 0 samples it
+            // (decal, UV given).
+            gs.write_register(reg::FRAME_1, 4 << 16);
+            gs.write_register(reg::ZBUF_1, 128 | 1 << 32);
+            gs.write_register(reg::TEST_1, 1 << 16 | 1 << 17);
+            let tex0 = (64 * 32) | 1 << 14 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35;
+            gs.write_register(reg::TEX0_1, tex0);
+            gs.write_register(reg::PRIM, 6 | 1 << 4 | 1 << 8);
+            gs.write_register(reg::UV, 0);
+            gs.write_register(reg::XYZ2, 0);
+            gs.write_register(reg::UV, (16 << 4) | (16 << 4) << 16);
+            gs.write_register(reg::XYZ2, (16 << 4) | (16 << 4) << 16);
+            // Then a sprite onto the texture's page whose depth buffer is
+            // on that page too: the CPU draws it, and the pending sprite
+            // must still sample the texture as it was.
+            gs.write_register(reg::FRAME_1, 64 | 1 << 16);
+            gs.write_register(reg::ZBUF_1, 64);
+            gs.write_register(reg::TEST_1, 1 << 16 | 2 << 17);
+            gs.write_register(reg::PRIM, 6);
+            gs.write_register(reg::RGBAQ, 0x8000_ff00);
+            gs.write_register(reg::XYZ2, 0xffff_ffff << 32);
+            gs.write_register(reg::XYZ2, (16 << 4) | (16 << 4) << 16 | 0xffff_ffff << 32);
         });
     }
 

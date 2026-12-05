@@ -16,6 +16,8 @@
 //! circuits are placed at the top left of the output: the display area
 //! offsets (`DISPLAYn.DX`/`DY`) are not modelled.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use crate::memory::{Buffer, LocalMemory, psm};
 
 /// A captured frame.
@@ -30,8 +32,8 @@ pub struct Frame {
 }
 
 /// The registers the output depends on.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Output {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Output {
     pub(crate) pmode: u64,
     /// `DISPFB1`, `DISPLAY1`.
     pub(crate) circuit1: (u64, u64),
@@ -40,6 +42,63 @@ pub(crate) struct Output {
     pub(crate) bgcolor: u64,
     /// Interlaced field mode (`SMODE2.INT` and `FFMD`).
     pub(crate) field_mode: bool,
+}
+
+/// The part of local memory one read circuit shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    /// The frame buffer.
+    pub buffer: Buffer,
+    /// Left column.
+    pub x: u32,
+    /// Top line.
+    pub y: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Lines read from memory (half the displayed height in field mode).
+    pub lines: u32,
+    /// Displayed height in pixels.
+    height: u32,
+}
+
+impl Output {
+    /// The areas of local memory the enabled read circuits show: all
+    /// [`output`] reads.
+    pub fn areas(&self) -> impl Iterator<Item = Area> {
+        let enabled = [
+            (self.pmode & pmode::EN1 != 0).then_some(self.circuit1),
+            (self.pmode & pmode::EN2 != 0).then_some(self.circuit2),
+        ];
+        let field_mode = self.field_mode;
+        enabled
+            .into_iter()
+            .flatten()
+            .filter_map(move |(dispfb, display)| area(dispfb, display, field_mode))
+    }
+}
+
+/// Where displayed frames go when they are asked for without waiting
+/// ([`crate::Gs::present`]): a renderer working on another thread puts
+/// each frame here once everything submitted before the request is done.
+/// Frames are numbered from 1 so that several readers can each tell a new
+/// one from one they have seen.
+#[derive(Debug, Clone, Default)]
+pub struct FrameSlot(Arc<Mutex<(u64, Option<Frame>)>>);
+
+impl FrameSlot {
+    /// Puts the frame for a request (`None`: no circuit shows anything),
+    /// replacing the one before.
+    pub fn put(&self, frame: Option<Frame>) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = (slot.0 + 1, frame);
+    }
+
+    /// The latest frame put and its number, if its number is above
+    /// `seen`.
+    pub fn after(&self, seen: u64) -> Option<(u64, Option<Frame>)> {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (slot.0 > seen).then(|| slot.clone())
+    }
 }
 
 /// `PMODE` fields.
@@ -55,8 +114,10 @@ mod pmode {
 
 /// Merges the enabled read circuits into the displayed frame, or `None`
 /// if neither is enabled with a supported format and a sensible size.
-pub(crate) fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
-    let read = |(dispfb, display): (u64, u64)| capture(memory, dispfb, display, output.field_mode);
+pub fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
+    let read = |(dispfb, display): (u64, u64)| {
+        area(dispfb, display, output.field_mode).map(|area| capture(memory, area))
+    };
     let first = (output.pmode & pmode::EN1 != 0).then(|| read(output.circuit1)).flatten();
     let second = (output.pmode & pmode::EN2 != 0).then(|| read(output.circuit2)).flatten();
     let (width, height) = match (&first, &second) {
@@ -101,19 +162,17 @@ fn blend(source: u8, target: u8, alpha: u16) -> u8 {
     ((u32::from(mixed) + 127) / 255) as u8
 }
 
-/// Reads read circuit `DISPFB`/`DISPLAY` values as an image whose alpha
-/// bytes are the pixels' own (`0x80` for formats without alpha), or `None`
-/// if the format is unsupported or the size is degenerate.
+/// The area read circuit `DISPFB`/`DISPLAY` values show, or `None` if
+/// the format is unsupported or the size is degenerate.
 ///
 /// In interlaced field mode (`field_mode`) the CRTC reads one line of
 /// memory per field line: half the display height (rounded up, as PCSX2
-/// does). Each line read is shown on both fields, so it is doubled here
-/// and the frame keeps the display's size and aspect.
-fn capture(memory: &LocalMemory, dispfb: u64, display: u64, field_mode: bool) -> Option<Frame> {
+/// does).
+fn area(dispfb: u64, display: u64, field_mode: bool) -> Option<Area> {
     let field = |value: u64, shift: u32, mask: u64| ((value >> shift) & mask) as u32;
     let (base, width_64, format) =
         (field(dispfb, 0, 0x1ff) * 32, field(dispfb, 9, 0x3f), field(dispfb, 15, 0x1f) as u8);
-    let (x0, y0) = (field(dispfb, 32, 0x7ff), field(dispfb, 43, 0x7ff));
+    let (x, y) = (field(dispfb, 32, 0x7ff), field(dispfb, 43, 0x7ff));
     let (magh, magv) = (field(display, 23, 0xf) + 1, field(display, 27, 0x3) + 1);
     let width = (field(display, 32, 0xfff) + 1) / magh;
     let height = (field(display, 44, 0x7ff) + 1) / magv;
@@ -121,7 +180,18 @@ fn capture(memory: &LocalMemory, dispfb: u64, display: u64, field_mode: bool) ->
     if !supported || width == 0 || height == 0 || width > 2048 {
         return None;
     }
+    let lines = if field_mode { height.div_ceil(2) } else { height };
     let buffer = Buffer { base, width: width_64, psm: format };
+    Some(Area { buffer, x, y, width, lines, height })
+}
+
+/// Reads an [`Area`] as an image whose alpha bytes are the pixels' own
+/// (`0x80` for formats without alpha). In field mode each line read is
+/// shown on both fields, so it is doubled here and the frame keeps the
+/// display's size and aspect.
+fn capture(memory: &LocalMemory, area: Area) -> Frame {
+    let Area { buffer, x: x0, y: y0, width, lines, height } = area;
+    let field_mode = lines != height;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     let row_bytes = (width * 4) as usize;
     for y in 0..height {
@@ -133,7 +203,7 @@ fn capture(memory: &LocalMemory, dispfb: u64, display: u64, field_mode: bool) ->
         let line = if field_mode { y / 2 } else { y };
         for x in 0..width {
             let value = memory.read(buffer, x0 + x, y0 + line);
-            rgba.extend_from_slice(&match format {
+            rgba.extend_from_slice(&match buffer.psm {
                 psm::CT32 => value.to_le_bytes(),
                 psm::CT24 => {
                     let [r, g, b, _] = value.to_le_bytes();
@@ -143,7 +213,7 @@ fn capture(memory: &LocalMemory, dispfb: u64, display: u64, field_mode: bool) ->
             });
         }
     }
-    Some(Frame { width, height, rgba })
+    Frame { width, height, rgba }
 }
 
 /// Expands 5:5:5:1 colour the way the CRTC does (low bits zero; the
@@ -236,7 +306,7 @@ mod tests {
         let buffer = Buffer { base: 0, width: 1, psm: psm::CT16 };
         memory.write(buffer, 1, 0, 0x8000 | 0x7c00 | (0x10 << 5) | 0x1f, 0);
         let dispfb = (1 << 9) | (u64::from(psm::CT16) << 15);
-        let frame = capture(&memory, dispfb, display(4, 2), false).unwrap();
+        let frame = capture(&memory, area(dispfb, display(4, 2), false).unwrap());
         assert_eq!(&frame.rgba[4..8], &[0xf8, 0x80, 0xf8, 0x80]);
     }
 
@@ -250,11 +320,11 @@ mod tests {
         let dispfb = (1 << 9) | (u64::from(psm::CT32) << 15);
         let display = display(1, 4);
         let red = |frame: &Frame| frame.rgba.chunks(4).map(|p| p[0]).collect::<Vec<_>>();
-        let frame = capture(&memory, dispfb, display, true).unwrap();
+        let frame = capture(&memory, area(dispfb, display, true).unwrap());
         assert_eq!((frame.width, frame.height), (1, 4));
         assert_eq!(red(&frame), [0x10, 0x10, 0x20, 0x20], "lines 0 and 1, doubled");
         assert_eq!(
-            red(&capture(&memory, dispfb, display, false).unwrap()),
+            red(&capture(&memory, area(dispfb, display, false).unwrap())),
             [0x10, 0x20, 0x30, 0x40]
         );
     }

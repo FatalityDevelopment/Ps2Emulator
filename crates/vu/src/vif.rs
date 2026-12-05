@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use crate::VuMemory;
+use crate::VuWrites;
 
 /// Register offsets from the VIF's base (`0x1000_3800` / `0x1000_3c00`).
 pub mod reg {
@@ -303,7 +303,7 @@ impl Vif {
     pub fn write(
         &mut self,
         words: &[u32],
-        vu: &mut VuMemory,
+        vu: &mut impl VuWrites,
         out: &mut Vec<VifOutput>,
         from_dma: bool,
     ) {
@@ -321,7 +321,7 @@ impl Vif {
     }
 
     /// Processes the words held back (after a stall).
-    fn process_held(&mut self, vu: &mut VuMemory, out: &mut Vec<VifOutput>, from_dma: bool) {
+    fn process_held(&mut self, vu: &mut impl VuWrites, out: &mut Vec<VifOutput>, from_dma: bool) {
         let held = Vec::from(std::mem::take(&mut self.held));
         let used = self.process(&held, vu, out, from_dma);
         self.held.extend(&held[used..]);
@@ -332,7 +332,7 @@ impl Vif {
     fn process(
         &mut self,
         input: &[u32],
-        vu: &mut VuMemory,
+        vu: &mut impl VuWrites,
         out: &mut Vec<VifOutput>,
         from_dma: bool,
     ) -> usize {
@@ -410,7 +410,7 @@ impl Vif {
     }
 
     /// Decodes a VIFcode; commands without data complete here.
-    fn start(&mut self, code: u32, vu: &mut VuMemory, out: &mut Vec<VifOutput>) {
+    fn start(&mut self, code: u32, vu: &mut impl VuWrites, out: &mut Vec<VifOutput>) {
         self.code = code;
         self.data.clear();
         if self.err & err::MII == 0 && code & (1 << 31) != 0 {
@@ -467,7 +467,7 @@ impl Vif {
             cmd::STCOL => Some((Pending::StCol, 4)),
             cmd::MPG => {
                 self.num = if num == 0 { 256 } else { num };
-                let addr = (immediate as usize * 8) & (vu.micro().len() - 1);
+                let addr = (immediate as usize * 8) & (vu.micro_bytes() - 1);
                 Some((Pending::Mpg { addr }, self.num as usize * 2))
             }
             cmd::DIRECT | cmd::DIRECTHL if vif1 => {
@@ -511,7 +511,7 @@ impl Vif {
         &mut self,
         command: u8,
         code: u32,
-        vu: &mut VuMemory,
+        vu: &mut impl VuWrites,
     ) -> Option<(Pending, usize)> {
         let num = match (code >> 16) & 0xff {
             0 => 256,
@@ -547,7 +547,7 @@ impl Vif {
     }
 
     /// Handles a data word as it arrives for streaming commands.
-    fn stream(&mut self, command: Pending, vu: &mut VuMemory, out: &mut Vec<VifOutput>) {
+    fn stream(&mut self, command: Pending, vu: &mut impl VuWrites, out: &mut Vec<VifOutput>) {
         match command {
             Pending::Mpg { addr } => {
                 let word = self.data.pop().expect("just pushed");
@@ -564,7 +564,7 @@ impl Vif {
     }
 
     /// Completes a command once all its data words have arrived.
-    fn finish(&mut self, command: Pending, vu: &mut VuMemory) {
+    fn finish(&mut self, command: Pending, vu: &mut impl VuWrites) {
         self.pending = None;
         match command {
             Pending::StMask => self.mask = self.data[0],
@@ -578,7 +578,7 @@ impl Vif {
     }
 
     /// Writes `unpack.num` vectors from the collected data.
-    fn unpack(&mut self, unpack: Unpack, vu: &mut VuMemory) {
+    fn unpack(&mut self, unpack: Unpack, vu: &mut impl VuWrites) {
         let data = std::mem::take(&mut self.data);
         let size = if unpack.vl == 3 { 2 } else { 4 >> unpack.vl };
         // Element `index` of the vector at byte `at`; reads past the end
@@ -616,14 +616,18 @@ impl Vif {
                 _ => std::array::from_fn(|k| element(at, k)),
             };
             let row = cycle.min(3);
-            let dest = if !unpack.masked && mode == 0 {
+            let (dest, fields) = if !unpack.masked && mode == 0 {
                 // The common case: the vector as it is.
-                values
+                (values, 0xf)
             } else {
-                let mut dest = vu.read_qword(addr);
+                // Fields with write mask 3 keep what memory holds.
+                let (mut dest, mut fields) = ([0; 4], 0);
                 for (k, slot) in dest.iter_mut().enumerate() {
                     let m =
                         if unpack.masked { (self.mask >> (row * 8 + k as u32 * 2)) & 3 } else { 0 };
+                    if m != 3 {
+                        fields |= 1 << k;
+                    }
                     match m {
                         0 => {
                             *slot = match mode {
@@ -644,9 +648,9 @@ impl Vif {
                         _ => {}
                     }
                 }
-                dest
+                (dest, fields)
             };
-            vu.write_qword(addr, dest);
+            vu.write_fields(addr, dest, fields);
             addr = vu.wrap_qword(addr + 1);
             cycle += 1;
             if fill {
@@ -701,7 +705,7 @@ impl Vif {
         &mut self,
         offset: u32,
         value: u32,
-        vu: &mut VuMemory,
+        vu: &mut impl VuWrites,
         out: &mut Vec<VifOutput>,
     ) -> bool {
         match offset {
@@ -725,7 +729,12 @@ impl Vif {
 
     /// `FBRST`: reset (keeping `ROW`/`COL`), force break, stop, or cancel
     /// a stall.
-    fn write_fbrst(&mut self, value: u32, vu: &mut VuMemory, out: &mut Vec<VifOutput>) -> bool {
+    fn write_fbrst(
+        &mut self,
+        value: u32,
+        vu: &mut impl VuWrites,
+        out: &mut Vec<VifOutput>,
+    ) -> bool {
         if value & 1 != 0 {
             let (row, col) = (self.row, self.col);
             *self = Self { row, col, microprograms: self.microprograms, ..Self::new(self.unit) };
@@ -755,6 +764,7 @@ impl Vif {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::VuMemory;
 
     /// The unpacking as first written, byte by byte: the reference for
     /// [`Vif::unpack`].
