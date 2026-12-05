@@ -61,7 +61,10 @@ impl Session {
     ) -> Result<(), EeError> {
         let short = (cycles / SLICES_PER_FIELD).max(1);
         self.server.field_start(system);
-        let end = system.ee.cycles().saturating_add(cycles);
+        // The field is counted in cycles run, not up to a cycle count: a
+        // save state loaded between slices moves the EE's clock (back, to
+        // when it was saved), and the field must still end on time.
+        let mut left = cycles;
         loop {
             self.server.serve(system, &mut self.debugger);
             if stop.load(Ordering::Relaxed) {
@@ -71,12 +74,13 @@ impl Session {
                 self.server.serve_waiting(system, &mut self.debugger, PAUSED_WAIT);
                 continue;
             }
-            let now = system.ee.cycles();
-            if now >= end {
+            if left == 0 {
                 break;
             }
-            let slice = if self.server.active(ACTIVE_WINDOW) { short } else { end - now };
-            let result = self.debugger.run(system, slice.min(end - now));
+            let slice = if self.server.active(ACTIVE_WINDOW) { short } else { left };
+            let before = system.ee.cycles();
+            let result = self.debugger.run(system, slice.min(left));
+            left -= system.ee.cycles().saturating_sub(before).min(left);
             if let Err(error) = result {
                 self.server.publish_events(&mut self.debugger);
                 return Err(error);

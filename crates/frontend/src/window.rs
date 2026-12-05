@@ -241,8 +241,9 @@ fn emulate(
 ) -> Outcome {
     let Worker { stop, pad, sender, console, .. } = worker;
     let field = system.timing().field_cycles;
-    let start = system.ee.cycles();
     let started = Instant::now();
+    // Cycles run are counted by field: loading a save state moves the
+    // EE's clock.
     let mut remaining = steps;
     let mut fields = 0;
     let mut result = Ok(());
@@ -283,7 +284,7 @@ fn emulate(
             }),
             ee_pc: system.ee.pc(),
             fields,
-            executed: system.ee.cycles() - start,
+            executed: steps - remaining,
         };
         // A full channel means the window has not shown the last frame
         // yet; drop this one rather than wait.
@@ -296,7 +297,7 @@ fn emulate(
         }
     }
     Outcome {
-        executed: system.ee.cycles() - start,
+        executed: steps - remaining,
         seconds: started.elapsed().as_secs_f64(),
         system,
         result,
