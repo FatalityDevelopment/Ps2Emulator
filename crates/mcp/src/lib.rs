@@ -56,8 +56,10 @@ const MAX_LINES: u32 = 512;
 /// How long tools that run the emulator wait for it to stop by default.
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Tools left out with `readonly`.
-const WRITE_TOOLS: [&str; 8] = [
+const WRITE_TOOLS: [&str; 10] = [
     "ps2_cds_apply",
+    "ps2_card_import",
+    "ps2_card_delete",
     "ps2_write_memory",
     "ps2_set_register",
     "ps2_set_patch",
@@ -158,6 +160,7 @@ mod cds;
 mod devices;
 mod media;
 mod search;
+mod storage;
 mod trace;
 
 /// Something a tool call can fail with.
@@ -194,7 +197,8 @@ impl Ps2Tools {
             + Self::trace_router()
             + Self::devices_router()
             + Self::media_router()
-            + Self::cds_router();
+            + Self::cds_router()
+            + Self::storage_router();
         if readonly {
             for name in WRITE_TOOLS {
                 tool_router.remove_route(name);
@@ -1166,7 +1170,9 @@ impl ServerHandler for Ps2Tools {
             .with_instructions(format!(
                 "Debugger tools for a running PS2 emulator (`ps2 ... --debug-server`). \
                  Addresses are text: 0x hex or decimal. {SPACES}. Breakpoints and \
-                 watchpoints slow emulation while they exist; remove them when done."
+                 watchpoints slow emulation while they exist; remove them when done. \
+                 Memory cards and hard disk images (ps2_card_*, ps2_hdd_*) are read from \
+                 their files, so those tools work without an emulator."
             ))
     }
 }
