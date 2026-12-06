@@ -365,6 +365,42 @@ fn native_operands_computed_in_the_block_match_the_interpreter() {
     assert_eq!((vu.mac, vu.status, vu.clip), (reference.mac, reference.status, reference.clip));
 }
 
+/// A jump to a register leaves native code through the dispatch table
+/// for the block at its target and the pipeline it leaves, with FMAC
+/// results still in flight on both sides of the call and the return.
+#[test]
+fn native_register_jumps_match_the_interpreter() {
+    let (mut vu, mut memory) = setup();
+    vu.vf[2] = [1.5, -2.0, 0.25, 3.0].map(bits);
+    vu.vf[3] = [1.0, 2.0, 3.0, 4.0].map(bits);
+    let program = [
+        (NOP_UPPER, lo(0x08, 0, 1, 0, 20)),   // IADDIU vi1 = 20
+        (NOP_UPPER, lo(0x21, 0, 15, 0, 6)),   // loop: BAL vi15 → pair 8
+        (up(0x28, XYZW, 2, 3, 3), NOP_LOWER), // delay slot: ADD vf3 += vf2
+        (up(0x28, XYZW, 3, 4, 4), lo(0x40, 0, 1, 1, (0x1f << 6) | 0x32)), // ADD vf4 += vf3; vi1 -= 1
+        (NOP_UPPER, lo(0x29, 0, 0, 1, (-4i32) as u32)),                   // IBNE vi1, vi0 → loop
+        (NOP_UPPER, NOP_LOWER),                                           // delay slot
+        (NOP_UPPER, lo(0x20, 0, 0, 0, 4)), // B → pair 11 (the E-bit pair)
+        (NOP_UPPER, NOP_LOWER),            // delay slot
+        (up(0x2a, XYZW, 2, 3, 5), lo(0x40, 0, 2, 2, (1 << 6) | 0x32)), // pair 8: MUL vf5; vi2 += 1
+        (NOP_UPPER, lo(0x24, 0, 0, 15, 0)), // JR vi15
+        (up(0x28, XYZW, 5, 6, 6), NOP_LOWER), // delay slot: ADD vf6 += vf5
+    ];
+    let (mut reference, mut reference_memory) = (vu.clone(), memory.clone());
+    reference.set_native(false);
+    for _ in 0..2 {
+        run(&mut vu, &mut memory, &program);
+        run(&mut reference, &mut reference_memory, &program);
+    }
+    assert_eq!(vu.vi, reference.vi);
+    // (IBNE reads vi1 from before the decrement: 21 calls a run.)
+    assert_eq!(vu.vi[2], 42);
+    for register in 0..32 {
+        assert_eq!(vu.vf[register], reference.vf[register], "vf{register}");
+    }
+    assert_eq!((vu.mac, vu.status, vu.clip), (reference.mac, reference.status, reference.clip));
+}
+
 #[test]
 fn integer_ops_flags_random_efu_and_xgkick() {
     let (mut vu, mut memory) = setup();

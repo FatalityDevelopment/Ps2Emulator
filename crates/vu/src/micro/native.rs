@@ -37,7 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ps2_jit::{Arena, BlockId, LaneShiftKind, Lanes, Layout, LinkId, Op, Region, Temp, Vector};
 
-use super::pipeline::{OpInfo, PairTiming, Pipe, Pipeline};
+use std::collections::HashMap;
+
+use super::pipeline::{OpInfo, PairTiming, Pipe, Pipeline, TimingKey};
 use super::{Decoded, Vu, field_mask};
 use crate::VuMemory;
 
@@ -115,6 +117,13 @@ pub(super) mod slot {
     }
 }
 
+/// Timing keys [`Native::dispatch_key`] numbers: the number goes above
+/// the program counter in a dispatch key below 2^32 (higher keys would
+/// read as a link exit's when a dispatch misses and returns its key).
+const MAX_TIMINGS: u32 = 1 << 18;
+/// Bits of a micro memory byte address (16 KiB at most).
+const PC_BITS: u32 = 14;
+
 /// Native code kept per unit before all of it is dropped.
 const ARENA_SIZE: usize = 8 << 20;
 
@@ -139,6 +148,10 @@ pub(super) struct Native {
     /// against micro memory, so every link goes when it changes.
     linked: Vec<LinkId>,
     linked_generation: u64,
+    /// Numbers for the timing keys blocks were compiled for, so a jump to
+    /// a register can find the block for its target and the pipeline it
+    /// leaves in the arena's dispatch table ([`Native::dispatch_key`]).
+    timings: HashMap<TimingKey, u32>,
 }
 
 /// What [`Native::run`] did.
@@ -162,6 +175,7 @@ impl Default for Native {
             live: None,
             linked: Vec::new(),
             linked_generation: 0,
+            timings: HashMap::new(),
         }
     }
 }
@@ -288,16 +302,44 @@ impl Native {
         vu.pipeline = Pipeline::from_slots(&shape, &state[..]);
     }
 
-    /// Drops every link if micro memory changed since they were made.
+    /// Drops every link (and the dispatch table) if micro memory changed
+    /// since they were made.
     pub(super) fn check_links(&mut self, generation: u64) {
         if generation != self.linked_generation {
-            if let Some(arena) = &mut self.arena {
-                for link in self.linked.drain(..) {
-                    arena.unlink(link);
-                }
-            }
+            self.drop_links();
             self.linked_generation = generation;
         }
+    }
+
+    /// Drops every link and the dispatch table: the blocks they lead to
+    /// may be stale, or their indices void ([`Blocks`](super::block)
+    /// emptied its list).
+    pub(super) fn drop_links(&mut self) {
+        if let Some(arena) = &mut self.arena {
+            for link in self.linked.drain(..) {
+                arena.unlink(link);
+            }
+            arena.clear_dispatch();
+        }
+    }
+
+    /// The dispatch table key of the block at byte address `pc` entered
+    /// with a pipeline of timing `key` (numbering the key if it is new),
+    /// or `None` if there are too many keys to number: the number above
+    /// the address, and mixed into the address bits the table's index
+    /// takes, so blocks at one address with different timings rarely
+    /// share an entry.
+    fn dispatch_key(timings: &mut HashMap<TimingKey, u32>, pc: u32, key: TimingKey) -> Option<u64> {
+        let number = Self::timing_number(timings, key)?;
+        (pc < 1 << PC_BITS).then(|| dispatch_bits(number) ^ u64::from(pc))
+    }
+
+    /// The number of timing `key` (numbering it if it is new), or `None`
+    /// if there are too many to number.
+    fn timing_number(timings: &mut HashMap<TimingKey, u32>, key: TimingKey) -> Option<u32> {
+        let next = timings.len() as u32;
+        let number = *timings.entry(key).or_insert(next);
+        (number < MAX_TIMINGS).then_some(number)
     }
 
     /// Runs block `code` (block `index` of `Blocks`, compiling it first if
@@ -386,7 +428,12 @@ impl Native {
         pipeline: &Pipeline,
         data: usize,
     ) -> Code {
-        let Some((ops, exits)) = lower(pairs, pc, index, pipeline) else {
+        let dispatch =
+            pipeline.key().and_then(|key| Self::dispatch_key(&mut self.timings, pc, key));
+        let Some((ops, exits)) = lower(pairs, pc, index, pipeline, &mut self.timings) else {
+            if let (Some(arena), Some(dispatch)) = (&mut self.arena, dispatch) {
+                arena.set_dispatch(dispatch, None);
+            }
             return Code::Unsupported;
         };
         if self.arena.is_none() && !self.no_backend {
@@ -409,8 +456,20 @@ impl Native {
             }
             Err(_) => return Code::Unsupported,
         };
+        // Jumps to a register find it.
+        if let Some(dispatch) = dispatch {
+            arena.set_dispatch(dispatch, Some(id));
+        }
         Code::Compiled(Compiled { id, generation: self.generation, exits: exits.into() })
     }
+}
+
+/// What a dispatch key adds to a byte address for timing number `number`
+/// ([`Native::dispatch_key`]): the number above the address bits, and its
+/// low bits over the address's (whose low three are always clear).
+fn dispatch_bits(number: u32) -> u64 {
+    let number = u64::from(number);
+    number << PC_BITS | (number << 3 & ((1 << PC_BITS) - 1))
 }
 
 fn pack(low: u32, high: u32) -> u64 {
@@ -544,6 +603,7 @@ fn lower(
     pc: u32,
     index: usize,
     pipeline: &Pipeline,
+    timings: &mut HashMap<TimingKey, u32>,
 ) -> Option<(Vec<Op>, Vec<Exit>)> {
     let last = pairs.last()?;
     if !pairs.iter().all(|(decoded, _)| supported(decoded)) || last.0.branches() {
@@ -656,8 +716,25 @@ fn lower(
                             Op::Link(at + 8),
                         ]);
                     }
-                    // A jump to a register.
-                    (None, None) => {}
+                    // A jump to a register: the block for its target and
+                    // the pipeline left here, if the dispatch table has
+                    // it (else this returns with the key, no link).
+                    (None, None) => {
+                        if let Some(number) =
+                            simulation.key().and_then(|key| Native::timing_number(timings, key))
+                        {
+                            // (Micro memory sizes divide 2^PC_BITS: the
+                            // interpreter wraps the target the same way.)
+                            b.ops.extend([
+                                Op::Load(A, slot::NEXT_PC),
+                                Op::Const(B, (1 << PC_BITS) - 1),
+                                Op::And(A, B),
+                                Op::Const(B, dispatch_bits(number)),
+                                Op::Xor(A, B),
+                                Op::Dispatch(A),
+                            ]);
+                        }
+                    }
                 }
                 b.ops.push(Op::Label(leave));
             }

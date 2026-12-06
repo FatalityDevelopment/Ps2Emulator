@@ -169,6 +169,12 @@ impl Blocks {
         Some(index)
     }
 
+    /// Counts the times the list was emptied: indices from before a
+    /// change are void.
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Block `index`.
     pub(super) fn get(&self, index: usize) -> &Block {
         &self.list[index]
