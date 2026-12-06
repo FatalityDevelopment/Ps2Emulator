@@ -296,7 +296,9 @@ async fn patch_and_pad_tools() {
     let (text, _) = call(&client, "ps2_hold", json!({ "buttons": ["cross", "R1"] })).await;
     assert_eq!(text, "port 0: r1 + cross");
     let (text, _) = call(&client, "ps2_press", json!({ "buttons": ["start"], "fields": 3 })).await;
-    assert_eq!(text, "port 0: start for 3 more fields");
+    // The emulator runs on: a field may end before the answer is made.
+    let left = text.strip_prefix("port 0: start for ").and_then(|rest| rest.split(' ').next());
+    assert!(matches!(left, Some("1" | "2" | "3")), "{text}");
     let (text, _) = call(&client, "ps2_release", json!({})).await;
     assert_eq!(text, "port 0: nothing held");
     let (text, error) = call(&client, "ps2_press", json!({ "buttons": ["turbo"] })).await;
