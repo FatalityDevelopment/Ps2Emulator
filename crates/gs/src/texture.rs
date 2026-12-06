@@ -7,7 +7,7 @@
 //! Colours are packed RGBA words (red in the low byte) and filtering is
 //! integer arithmetic with 8 fractional bits: this runs per pixel.
 
-use crate::memory::{Buffer, LocalMemory, Texels, Words, psm};
+use crate::memory::{Buffer, HalfRow, LocalMemory, Row, Scanline, Texels, WordRow, Words, psm};
 
 /// How a texture's texels are read and become colours. The common formats
 /// have their own implementation, so that the pixel loops compiled for
@@ -286,6 +286,17 @@ impl Clut {
 
     fn load(&mut self, tex0: Tex0, texclut: u64, memory: &LocalMemory) {
         self.palette_key = None;
+        // The format is chosen once a load, each line's addressing once a
+        // line.
+        match tex0.cpsm() {
+            psm::CT32 | psm::CT24 => self.load_as::<WordRow>(tex0, texclut, memory.as_words()),
+            psm::CT16 | psm::CT16S => self.load_as::<HalfRow>(tex0, texclut, memory.as_words()),
+            _ => self.load_as::<Row>(tex0, texclut, memory.as_words()),
+        }
+    }
+
+    /// [`Clut::load`] through scanlines of type `R`.
+    fn load_as<R: Scanline>(&mut self, tex0: Tex0, texclut: u64, words: &Words) {
         let count = if tex0.eight_bit() { 256 } else { 16 };
         let offset = if tex0.clut_32() { (tex0.csa() & 15) * 16 } else { tex0.csa() * 16 };
         // CSM1 stores 8-bit CLUTs as 16×16 pixels with index bits 3 and 4
@@ -296,23 +307,38 @@ impl Clut {
         let (cou, cov) = (((texclut >> 6) & 0x3f) as u32 * 16, ((texclut >> 12) & 0x3ff) as u32);
         // An 8-bit CSM1 load with a CSA offset skips the groups below it.
         let first = if tex0.eight_bit() && !csm2 { offset } else { 0 };
-        for i in first..count {
-            let (x, y) = if csm2 {
-                (cou + i, cov)
-            } else if tex0.eight_bit() {
-                let swapped = (i & !0x18) | ((i & 8) << 1) | ((i & 0x10) >> 1);
-                (swapped & 15, swapped >> 4)
-            } else {
-                (i & 7, i >> 3)
-            };
-            let colour = memory.read(buffer, x, y);
-            let entry = if tex0.eight_bit() && !csm2 { i } else { offset + i };
-            if tex0.clut_32() {
-                let entry = (entry & 0xff) as usize;
-                self.ram[entry] = colour as u16;
-                self.ram[entry + 256] = (colour >> 16) as u16;
-            } else {
-                self.ram[(entry & 0x1ff) as usize] = colour as u16;
+        // The index stored at pixel (x, y) of the CLUT's area, from its
+        // top left (swapping bits 3 and 4 is its own inverse).
+        let (columns, rows, x0, y0) = if csm2 {
+            (count, 1, cou, cov)
+        } else if tex0.eight_bit() {
+            (16, 16, 0, 0)
+        } else {
+            (8, 2, 0, 0)
+        };
+        for y in 0..rows {
+            let row = R::new(buffer, y0 + y);
+            for x in 0..columns {
+                let i = if csm2 {
+                    x
+                } else if tex0.eight_bit() {
+                    let at = y * 16 + x;
+                    (at & !0x18) | ((at & 8) << 1) | ((at & 0x10) >> 1)
+                } else {
+                    y * 8 + x
+                };
+                if i < first {
+                    continue;
+                }
+                let colour = row.read(words, x0 + x);
+                let entry = if tex0.eight_bit() && !csm2 { i } else { offset + i };
+                if tex0.clut_32() {
+                    let entry = (entry & 0xff) as usize;
+                    self.ram[entry] = colour as u16;
+                    self.ram[entry + 256] = (colour >> 16) as u16;
+                } else {
+                    self.ram[(entry & 0x1ff) as usize] = colour as u16;
+                }
             }
         }
     }
@@ -952,6 +978,71 @@ mod tests {
         table.write_tex0(Tex0(base | (1 << 61) | (3 << 56)), 0, &memory);
         assert_eq!(table.lookup(Tex0(base | (3 << 56)), 1), 0x2222);
         assert_eq!(table.lookup(Tex0(base), 1), 0x1111, "palette 0 untouched");
+    }
+
+    /// The CLUT `tex0` loads, worked out a pixel at a time.
+    fn reference_load(tex0: Tex0, texclut: u64, memory: &LocalMemory, ram: &mut [u16; 512]) {
+        let count = if tex0.eight_bit() { 256 } else { 16 };
+        let offset = if tex0.clut_32() { (tex0.csa() & 15) * 16 } else { tex0.csa() * 16 };
+        let csm2 = tex0.csm2();
+        let width = if csm2 { (texclut & 0x3f) as u32 } else { 1 };
+        let buffer = Buffer { base: tex0.cbp(), width, psm: tex0.cpsm() };
+        let (cou, cov) = (((texclut >> 6) & 0x3f) as u32 * 16, ((texclut >> 12) & 0x3ff) as u32);
+        let first = if tex0.eight_bit() && !csm2 { offset } else { 0 };
+        for i in first..count {
+            let (x, y) = if csm2 {
+                (cou + i, cov)
+            } else if tex0.eight_bit() {
+                let swapped = (i & !0x18) | ((i & 8) << 1) | ((i & 0x10) >> 1);
+                (swapped & 15, swapped >> 4)
+            } else {
+                (i & 7, i >> 3)
+            };
+            let colour = memory.read(buffer, x, y);
+            let entry = if tex0.eight_bit() && !csm2 { i } else { offset + i };
+            if tex0.clut_32() {
+                let entry = (entry & 0xff) as usize;
+                ram[entry] = colour as u16;
+                ram[entry + 256] = (colour >> 16) as u16;
+            } else {
+                ram[(entry & 0x1ff) as usize] = colour as u16;
+            }
+        }
+    }
+
+    #[test]
+    fn clut_loads_match_reading_each_pixel() {
+        let mut memory = LocalMemory::default();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for word in memory.raw_words_mut() {
+            *word = next() as u32;
+        }
+        for case in 0..2000 {
+            let psm = [psm::T8, psm::T4, psm::T8H, psm::T4HL, psm::T4HH][case % 5];
+            let cpsm = [psm::CT32, psm::CT16, psm::CT16S, psm::CT24][(case / 5) % 4];
+            let bits = next();
+            let tex0 = Tex0(
+                (u64::from(psm) << 20)
+                    | ((bits & 0x3fff) << 37)
+                    | (u64::from(cpsm) << 51)
+                    | (((bits >> 14) & 1) << 55)
+                    | (((bits >> 15) & 0x1f) << 56)
+                    | (1 << 61),
+            );
+            let texclut = next() & 0x3f_ffff;
+            let mut clut = Clut::default();
+            clut.ram.iter_mut().for_each(|entry| *entry = next() as u16);
+            let mut expected = *clut.ram;
+            reference_load(tex0, texclut, &memory, &mut expected);
+            clut.write_tex0(tex0, texclut, &memory);
+            assert!(*clut.ram == expected, "TEX0 {:#x}, TEXCLUT {texclut:#x}", tex0.0);
+        }
     }
 
     #[test]
