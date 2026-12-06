@@ -188,22 +188,25 @@ impl Transfers {
         if let Some(memory) = memory.as_deref_mut().filter(|_| {
             upload.buffer.psm == psm::T8 && upload.pending_bits == 0 && upload.width_px != 0
         }) {
-            // Most uploads are T8: one pixel per byte, written a line at a
-            // time.
+            // Most uploads are T8: one pixel per byte, written a run of a
+            // line at a time.
             let words = memory.words_mut();
-            let mut row = ByteRow::new(upload.buffer, upload.y);
-            for &byte in bytes {
+            let mut bytes = bytes;
+            while !bytes.is_empty() {
                 if upload.y >= end_y {
                     self.upload = None;
                     return;
                 }
-                row.write(words, upload.x, byte);
-                upload.x += 1;
-                if upload.x >= upload.x0 + upload.width_px {
+                let line_end = upload.x0 + upload.width_px;
+                let count = bytes.len().min((line_end - upload.x) as usize);
+                let (run, rest) = bytes.split_at(count);
+                ByteRow::new(upload.buffer, upload.y).write_run(words, upload.x, run);
+                upload.x += count as u32;
+                if upload.x >= line_end {
                     upload.x = upload.x0;
                     upload.y += 1;
-                    row = ByteRow::new(upload.buffer, upload.y);
                 }
+                bytes = rest;
             }
             if upload.y >= end_y {
                 self.upload = None;
