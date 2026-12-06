@@ -518,7 +518,7 @@ impl ByteRow {
     }
 
     /// The word and bit shift of pixel `x`: where `Row` puts it.
-    #[inline(always)]
+    #[cfg(test)]
     fn locate(&self, x: u32) -> (usize, u32) {
         let page = (x >> 7) * 32 * 256;
         let byte = (self.base + page + u32::from(self.offsets[(x & 127) as usize])) as usize
@@ -526,12 +526,33 @@ impl ByteRow {
         (byte >> 2, (byte as u32 & 3) * 8)
     }
 
-    /// Writes pixel `x`.
-    #[inline(always)]
+    /// Writes pixel `x` (one at a time: the reference for
+    /// [`ByteRow::write_run`]).
+    #[cfg(test)]
     pub(crate) fn write(&self, words: &mut Words, x: u32, value: u8) {
         let (word, shift) = self.locate(x);
         let word = &mut words[word];
         *word = (*word & !(0xff << shift)) | (u32::from(value) << shift);
+    }
+
+    /// Writes `values` to the pixels from `x` on: a page's worth of the
+    /// line at a time, the page's address worked out once.
+    pub(crate) fn write_run(&self, words: &mut Words, x: u32, values: &[u8]) {
+        let (mut x, mut values) = (x, values);
+        while !values.is_empty() {
+            let page = self.base + (x >> 7) * 32 * 256;
+            let start = (x & 127) as usize;
+            let count = values.len().min(128 - start);
+            let (now, rest) = values.split_at(count);
+            for (&offset, &value) in self.offsets[start..start + count].iter().zip(now) {
+                let byte = (page + u32::from(offset)) as usize & (WORDS * 4 - 1);
+                let (word, shift) = (byte >> 2, (byte as u32 & 3) * 8);
+                let word = &mut words[word];
+                *word = (*word & !(0xff << shift)) | (u32::from(value) << shift);
+            }
+            x += count as u32;
+            values = rest;
+        }
     }
 }
 
@@ -907,6 +928,26 @@ mod tests {
                     assert_eq!(fields, expected, "format {psm:#x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn runs_of_a_byte_row_write_where_its_pixels_do() {
+        for (base, width) in [(0, 2), (0x1234, 4), (0x3fc0, 10), (77, 1)] {
+            let buffer = Buffer { base, width, psm: psm::T8 };
+            let (mut a, mut b) = (LocalMemory::default(), LocalMemory::default());
+            for y in (0..300).step_by(7) {
+                let row = ByteRow::new(buffer, y);
+                // Runs starting anywhere in a page and crossing pages.
+                for (x, length) in [(0, 1), (3, 125), (127, 2), (200, 300), (511, 129)] {
+                    let values: Vec<u8> = (0..length).map(|k| (k * 7 + y * 13) as u8).collect();
+                    row.write_run(a.words_mut(), x, &values);
+                    for (k, &value) in values.iter().enumerate() {
+                        row.write(b.words_mut(), x + k as u32, value);
+                    }
+                }
+            }
+            assert!(a.words() == b.words(), "base {base:#x}, width {width}");
         }
     }
 

@@ -455,6 +455,35 @@ After it the renderer thread idles ~25%; the EE thread (~86% busy:
 recompiled code, the step loop, VIF unpack, GIF DMA) and `vu1-gs` (~82%:
 native VU code 37%, `Gs::write_gif`, `Graphics::apply`) are the limits.
 
+Third round (same state and method): ~20 s → ~15.6 s (median of 4
+interleaved runs; this laptop swings 15–20 s on one build, so
+compare medians of interleaved runs only). Timers showed the EE still
+blocked ~2.2 s per 2 G cycles on a full queue to `vu1-gs`, though
+every thread was idle 20–30% of the time.
+
+- **Microprograms batched while the worker is busy.** Every `MSCAL`
+  sent its batch at once, so a field's ~500 programs filled the
+  512-batch queue with tiny batches and the EE could not go on to the
+  next field's logic. Now a program is sent at once only while fewer
+  than `SHORT_QUEUE` (4) batches wait; otherwise it rides in a full
+  1024-op batch. The renderer's batches grew from 64 to 256 commands
+  for the same reason. EE blocked on the queue 2.2 s → ~1 ms. This
+  change gave nearly all of this round's gain.
+- **Cheaper renderer-thread CPU work** (no gain alone, because the
+  renderer was not then the bottleneck, but now it idles more):
+  `T8` uploads a page-run at a time (`ByteRow::write_run`), CLUT loads
+  through scanlines, frame output read a line at a time straight into
+  the merged frame, tile binning testing each primitive/tile pair once,
+  `floor_div` in 64 bits when the operands fit, 4 draw staging slots and
+  2 page-push buffers (push waits 0.9 s → 0.01 s).
+- **The per-field `CSR` read is not the limit.** It still drains the
+  worker (~2 s of waiting per 2 G cycles), but answering it from an
+  EE-side mirror (inexact for `FINISH`/`SIGNAL`) measured no faster: the
+  wait just moves.
+- **GPU:** the draw staging waits (~1.6 s) stayed with 4 slots as with
+  2, and the GPU's 3D engine averaged ~55% busy (GTX 1050 Ti): it
+  works in bursts.
+
 ## Profiling
 
 On Windows (no admin rights, nothing to install) there is a sampling

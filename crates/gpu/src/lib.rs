@@ -37,6 +37,11 @@ const PIXELS_BYTES: u32 = 17 * 4;
 const QUEUED_UPLOADS: usize = 64;
 /// Upload buffers used in turn (each as big as local memory).
 const UPLOAD_BUFFERS: usize = 4;
+/// Host slots for batch inputs ([`Gpu::draw`]) and for pushed pages
+/// ([`Gpu::write_pages`]), used in turn: the CPU fills one while the GPU
+/// still copies from the ones before.
+const BATCH_SLOTS: usize = 4;
+const PUSH_BUFFERS: usize = 2;
 
 /// A set of 8 KiB pages of local memory, one bit each.
 pub type Pages = [u64; WORDS / PAGE_WORDS / 64];
@@ -92,6 +97,11 @@ pub struct Gpu {
     /// and kept apart from `staging`, so an upload waits neither for the
     /// ones before it nor for a push.
     uploads: [vk::Buffer; UPLOAD_BUFFERS],
+    /// Host-visible copies of the pages [`Gpu::write_pages`] sends, used
+    /// in turn (each as big as memory), so a push waits for neither a
+    /// read back nor the push before it.
+    pushes: [vk::Buffer; PUSH_BUFFERS],
+    push_slot: usize,
     /// The upload buffer queued uploads use, and its bytes in use.
     upload_slot: usize,
     upload_used: usize,
@@ -111,9 +121,9 @@ pub struct Gpu {
     palettes: vk::Buffer,
     /// Per-tile primitive lists for the draw shader.
     bins: vk::Buffer,
-    /// Two host slots for batch inputs, used in turn so one can be filled
-    /// while the GPU copies from the other.
-    batch_staging: [vk::Buffer; 2],
+    /// Host slots for batch inputs, used in turn so one can be filled
+    /// while the GPU copies from the others.
+    batch_staging: [vk::Buffer; BATCH_SLOTS],
     /// The slot the next batch uses.
     slot: usize,
     /// Scratch vectors of `draw`, kept to avoid allocating per batch.
@@ -121,6 +131,8 @@ pub struct Gpu {
     offsets: Vec<u32>,
     lists: Vec<u32>,
     fill: Vec<u32>,
+    /// (tile, primitive) pairs of a batch.
+    hits: Vec<(u32, u32)>,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -145,11 +157,7 @@ impl Gpu {
         let mut staging = vulkan.buffer(bytes, Memory::Readback)?;
         let scratch = vulkan.buffer(bytes, Memory::Device)?;
         let shown = vulkan.buffer(bytes, Memory::Readback)?;
-        let uploads: Vec<vk::Buffer> = (0..UPLOAD_BUFFERS)
-            .map(|_| vulkan.buffer(bytes, Memory::Host))
-            .collect::<Result<_, _>>()?;
-        let uploads: [vk::Buffer; UPLOAD_BUFFERS] =
-            uploads.try_into().unwrap_or_else(|_| unreachable!("UPLOAD_BUFFERS buffers"));
+        let uploads = buffers(&mut vulkan, bytes, Memory::Host)?;
         let mut table_starts = [0; Table::ALL.len()];
         let mut offsets = Vec::new();
         for table in Table::ALL {
@@ -171,8 +179,8 @@ impl Gpu {
         let primitives = vulkan.buffer(bytes, Memory::Device)?;
         let bins = vulkan.buffer(bytes, Memory::Device)?;
         let slot_bytes = draw::SLOT_BYTES as u64;
-        let batch_staging =
-            [vulkan.buffer(slot_bytes, Memory::Host)?, vulkan.buffer(slot_bytes, Memory::Host)?];
+        let batch_staging = buffers(&mut vulkan, slot_bytes, Memory::Host)?;
+        let pushes = buffers(&mut vulkan, bytes, Memory::Host)?;
         let palettes = vulkan.buffer((draw::PALETTES * 1024) as u64, Memory::Device)?;
         let table_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
         staging.write(0, &table_bytes);
@@ -199,6 +207,8 @@ impl Gpu {
             scratch,
             shown,
             uploads,
+            pushes,
+            push_slot: 0,
             upload_slot: 0,
             upload_used: 0,
             queued: Vec::new(),
@@ -216,6 +226,7 @@ impl Gpu {
             offsets: Vec::new(),
             lists: Vec::new(),
             fill: Vec::new(),
+            hits: Vec::new(),
         })
     }
 
@@ -275,20 +286,23 @@ impl Gpu {
     pub fn write_pages(&mut self, words: &[u32], set: &Pages) -> Result<(), Error> {
         assert_eq!(words.len(), WORDS, "all of local memory");
         self.submit_uploads()?;
-        let mut steps = Vec::new();
-        if set.iter().any(|&word| word != 0) {
-            self.vulkan.wait_free(&self.staging)?;
+        if set.iter().all(|&word| word == 0) {
+            return Ok(());
         }
+        let slot = self.push_slot;
+        self.push_slot = (slot + 1) % PUSH_BUFFERS;
+        self.vulkan.wait_free(&self.pushes[slot])?;
+        let mut steps = Vec::new();
         for (first, count) in runs(set) {
             let (start, end) = (first * PAGE_WORDS, (first + count) * PAGE_WORDS);
             let bytes: Vec<u8> = words[start..end].iter().flat_map(|w| w.to_le_bytes()).collect();
-            self.staging.write(start * 4, &bytes);
+            self.pushes[slot].write(start * 4, &bytes);
             steps.push((start as u64 * 4, bytes.len() as u64));
         }
         let steps: Vec<Step> = steps
             .iter()
             .map(|&(offset, size)| Step::Copy {
-                from: &self.staging,
+                from: &self.pushes[slot],
                 from_offset: offset,
                 to: &self.memory,
                 to_offset: offset,
@@ -608,6 +622,17 @@ fn pages(buffer: Buffer, rect: Rect) -> Pages {
         y = (y / page_height + 1) * page_height;
     }
     set
+}
+
+/// `N` buffers of `bytes` each.
+fn buffers<const N: usize>(
+    vulkan: &mut Vulkan,
+    bytes: u64,
+    memory: Memory,
+) -> Result<[vk::Buffer; N], Error> {
+    let buffers: Vec<vk::Buffer> =
+        (0..N).map(|_| vulkan.buffer(bytes, memory)).collect::<Result<_, _>>()?;
+    Ok(buffers.try_into().unwrap_or_else(|_| unreachable!("{N} buffers")))
 }
 
 #[cfg(test)]

@@ -30,7 +30,11 @@
 //! side gets it back when it needs to look (the scheme of
 //! [`ps2_gs::threaded`]). With no worker, ops are applied as they come.
 
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc::{Receiver, SyncSender, sync_channel},
+};
 use std::{thread::JoinHandle, time::Duration};
 
 use ps2_gs::{FrameSlot, GifPath, Gs, InterruptMask};
@@ -41,6 +45,9 @@ const BATCH: usize = 1024;
 /// Batches the worker may have waiting before the EE side waits for it:
 /// a worker slower than the EE must slow it down, not fill memory.
 const QUEUED_BATCHES: usize = 512;
+/// Batches queued below which a microprogram is sent at once
+/// ([`GraphicsPort::start_microprogram`]).
+const SHORT_QUEUE: usize = 4;
 /// Frames emulation may run ahead of the frames presented, with a worker
 /// ([`GraphicsPort::present`]).
 pub const FIELDS_IN_FLIGHT: u64 = 2;
@@ -180,6 +187,8 @@ struct Worker {
     /// 32 KiB, and allocating and freeing one per batch on two threads
     /// cost a few percent of each.
     spare: Receiver<Vec<Op>>,
+    /// Batches sent and not yet applied.
+    queued: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -188,6 +197,8 @@ impl Worker {
         let (work, messages) = sync_channel::<Message>(QUEUED_BATCHES);
         let (send_back, back) = sync_channel(1);
         let (send_spare, spare) = sync_channel(QUEUED_BATCHES);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let applied = queued.clone();
         let thread = std::thread::Builder::new()
             .name("vu1-gs".into())
             .spawn(move || {
@@ -200,6 +211,7 @@ impl Worker {
                             for op in ops.drain(..) {
                                 graphics.apply(op);
                             }
+                            applied.fetch_sub(1, Ordering::Release);
                             // Dropped instead if the EE side has enough.
                             let _ = send_spare.try_send(ops);
                         }
@@ -213,7 +225,7 @@ impl Worker {
                 }
             })
             .expect("a thread for VU1 and the GS");
-        Self { work, back, spare, thread: Some(thread) }
+        Self { work, back, spare, queued, thread: Some(thread) }
     }
 }
 
@@ -335,8 +347,13 @@ impl GraphicsPort {
     pub fn start_microprogram(&mut self, pc: Option<u32>, top: u32, itop: u32) {
         self.push(Op::Microprogram { pc, top, itop });
         self.note_gif();
-        // A program is a lot of work: the worker starts on it at once.
-        self.send_now();
+        // A program is a lot of work: a worker with little to do starts on
+        // it at once. One with a queue gets it in a full batch: a batch per
+        // program would fill the queue within a frame, holding the EE back
+        // from the next.
+        if self.worker.as_ref().is_some_and(|w| w.queued.load(Ordering::Acquire) < SHORT_QUEUE) {
+            self.send_now();
+        }
     }
 
     /// VU0's `FBRST` resets VU1.
@@ -456,6 +473,9 @@ impl GraphicsPort {
         let spare = self.worker.as_ref().and_then(|worker| worker.spare.try_recv().ok());
         let ops =
             std::mem::replace(&mut self.ops, spare.unwrap_or_else(|| Vec::with_capacity(BATCH)));
+        if let Some(worker) = &self.worker {
+            worker.queued.fetch_add(1, Ordering::Release);
+        }
         self.tell(Message::Run(ops));
     }
 
