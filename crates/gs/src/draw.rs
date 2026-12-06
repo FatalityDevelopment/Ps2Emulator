@@ -219,8 +219,17 @@ impl Plane {
 
 /// `numerator / denominator` rounded down, as `i64` (saturating; only
 /// degenerate slivers come near the limits).
+///
+/// Most operands fit 64 bits, whose division is far cheaper than a
+/// 128-bit one (a library call); the result is the same.
+#[inline]
 fn floor_div(numerator: i128, denominator: i128) -> i64 {
-    numerator.div_euclid(denominator).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    match (i64::try_from(numerator), i64::try_from(denominator)) {
+        // `i64::MIN / -1` is the one quotient of two `i64` that is not one.
+        (Ok(n), Ok(d)) if n != i64::MIN => n.div_euclid(d),
+        _ => numerator.div_euclid(denominator).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+            as i64,
+    }
 }
 
 /// The integer part of a fixed-point attribute, clamped to `0..=max`.
@@ -2141,6 +2150,34 @@ fn round(fixed: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_division_matches_the_wide_one() {
+        let wide = |n: i128, d: i128| {
+            n.div_euclid(d).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        };
+        let values = [
+            0,
+            1,
+            -1,
+            7,
+            -7,
+            1 << 40,
+            -(1 << 40),
+            i128::from(i64::MAX),
+            i128::from(i64::MIN),
+            i128::from(i64::MIN) + 1,
+            i128::from(i64::MAX) + 1,
+            i128::from(i64::MIN) - 1,
+            1 << 100,
+            -(1 << 100),
+        ];
+        for n in values {
+            for d in values.iter().copied().filter(|&d| d != 0).chain([-1, 3, -3]) {
+                assert_eq!(floor_div(n, d), wide(n, d), "{n} / {d}");
+            }
+        }
+    }
 
     thread_local! {
         /// Makes every primitive use the general pixel loop, the reference

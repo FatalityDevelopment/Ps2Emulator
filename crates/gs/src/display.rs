@@ -64,6 +64,15 @@ pub struct Area {
     height: u32,
 }
 
+impl Area {
+    /// The line of memory (counted from the area's top) output line `y`
+    /// shows: in field mode both lines of a pair show the line the field
+    /// read.
+    fn line(&self, y: u32) -> u32 {
+        if self.lines != self.height { y / 2 } else { y }
+    }
+}
+
 impl Output {
     /// The areas of local memory the enabled read circuits show: all
     /// [`output`] reads.
@@ -137,10 +146,11 @@ mod pmode {
 
 /// Merges the enabled read circuits into the displayed frame, or `None`
 /// if neither is enabled with a supported format and a sensible size.
+///
+/// Each line of memory is read once, straight into the output (a frame
+/// is read for every field shown, so this is on the renderer's path).
 pub fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
-    let read = |(dispfb, display): (u64, u64)| {
-        area(dispfb, display, output.field_mode).map(|area| capture(memory, area))
-    };
+    let read = |(dispfb, display): (u64, u64)| area(dispfb, display, output.field_mode);
     let first = (output.pmode & pmode::EN1 != 0).then(|| read(output.circuit1)).flatten();
     let second = (output.pmode & pmode::EN2 != 0).then(|| read(output.circuit2)).flatten();
     let (width, height) = match (&first, &second) {
@@ -150,36 +160,58 @@ pub fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
     };
     let [r, g, b, ..] = output.bgcolor.to_le_bytes();
     let mut rgba = [r, g, b, 0xff].repeat((width * height) as usize);
+    let words = memory.as_words();
     if let Some(second) = second.filter(|_| output.pmode & pmode::SLBG == 0) {
-        covered(&second, width, &mut rgba, |pixel, target| {
-            target[..3].copy_from_slice(&pixel[..3]);
+        merge(words, second, width, &mut rgba, |pixel, target| {
+            *target = pixel | 0xff00_0000;
         });
     }
     if let Some(first) = first {
         let fixed = (output.pmode & pmode::MMOD != 0)
             .then_some(((output.pmode >> pmode::ALP_SHIFT) & 0xff) as u16);
-        covered(&first, width, &mut rgba, |pixel, target| {
-            let alpha = fixed.unwrap_or_else(|| (u16::from(pixel[3]) * 2).min(255));
+        merge(words, first, width, &mut rgba, |pixel, target| {
+            let alpha = fixed.unwrap_or_else(|| ((pixel >> 24) as u16 * 2).min(255));
             if alpha == 255 {
                 // Opaque (the usual case): the blend is a copy.
-                target[..3].copy_from_slice(&pixel[..3]);
+                *target = pixel | 0xff00_0000;
                 return;
             }
-            for (target, &source) in target[..3].iter_mut().zip(&pixel[..3]) {
-                *target = blend(source, *target, alpha);
-            }
+            let [sr, sg, sb, _] = pixel.to_le_bytes();
+            let [tr, tg, tb, _] = target.to_le_bytes();
+            *target = u32::from_le_bytes([
+                blend(sr, tr, alpha),
+                blend(sg, tg, alpha),
+                blend(sb, tb, alpha),
+                0xff,
+            ]);
         });
     }
     Some(Frame { width, height, rgba })
 }
 
-/// Calls `apply` with each pixel of `image` and the pixel of the
-/// `width`-pixel-wide output `rgba` it covers (both at the top left).
-fn covered(image: &Frame, width: u32, rgba: &mut [u8], mut apply: impl FnMut(&[u8], &mut [u8])) {
-    let (row, out_row) = (4 * image.width as usize, 4 * width as usize);
-    for (line, out) in image.rgba.chunks_exact(row).zip(rgba.chunks_exact_mut(out_row)) {
-        for (pixel, target) in line.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-            apply(pixel, target);
+/// Calls `apply` with each pixel `area` shows (RGBA, its own alpha) and
+/// the pixel of the `width`-pixel-wide output `rgba` it covers (both at
+/// the top left), as RGBA words.
+fn merge(
+    words: &Words,
+    area: Area,
+    width: u32,
+    rgba: &mut [u8],
+    mut apply: impl FnMut(u32, &mut u32),
+) {
+    let mut line = Vec::with_capacity(area.width as usize);
+    let mut read = None;
+    let out_row = 4 * width as usize;
+    for (y, out) in (0..area.height).zip(rgba.chunks_exact_mut(out_row)) {
+        let source = area.line(y);
+        if read != Some(source) {
+            read_line(words, area, source, &mut line);
+            read = Some(source);
+        }
+        for (&pixel, target) in line.iter().zip(out.chunks_exact_mut(4)) {
+            let mut value = u32::from_le_bytes([target[0], target[1], target[2], target[3]]);
+            apply(pixel, &mut value);
+            target.copy_from_slice(&value.to_le_bytes());
         }
     }
 }
@@ -217,41 +249,50 @@ fn area(dispfb: u64, display: u64, field_mode: bool) -> Option<Area> {
 /// (`0x80` for formats without alpha). In field mode each line read is
 /// shown on both fields, so it is doubled here and the frame keeps the
 /// display's size and aspect.
+#[cfg(test)]
 fn capture(memory: &LocalMemory, area: Area) -> Frame {
-    // The format is chosen once a frame, each line's addressing once a line.
+    let mut line = Vec::new();
+    let mut rgba = Vec::with_capacity((area.width * area.height * 4) as usize);
+    for y in 0..area.height {
+        read_line(memory.as_words(), area, area.line(y), &mut line);
+        rgba.extend(line.iter().flat_map(|pixel| pixel.to_le_bytes()));
+    }
+    Frame { width: area.width, height: area.height, rgba }
+}
+
+/// Line `line` of `area` (counted from its top) as RGBA words whose alpha
+/// bytes are the pixels' own (`0x80` for formats without alpha), into
+/// `out`. The format is chosen once a line, the line's addressing too.
+fn read_line(words: &Words, area: Area, line: u32, out: &mut Vec<u32>) {
     match area.buffer.psm {
-        psm::CT32 => capture_as::<WordRow>(memory.as_words(), area, u32::to_le_bytes),
-        psm::CT24 => capture_as::<WordRow>(memory.as_words(), area, |value| {
-            let [r, g, b, _] = value.to_le_bytes();
-            [r, g, b, 0x80]
-        }),
-        _ => capture_as::<HalfRow>(memory.as_words(), area, rgba_from_16),
+        psm::CT32 => read_as::<WordRow>(words, area, line, out, |value| value),
+        psm::CT24 => {
+            read_as::<WordRow>(words, area, line, out, |value| value & 0xff_ffff | 0x8000_0000);
+        }
+        _ => read_as::<HalfRow>(words, area, line, out, rgba_from_16),
     }
 }
 
-/// [`capture`] through scanlines of type `R`, each pixel made RGBA by
+/// [`read_line`] through scanlines of type `R`, each pixel made RGBA by
 /// `colour`.
-fn capture_as<R: Scanline>(words: &Words, area: Area, colour: impl Fn(u32) -> [u8; 4]) -> Frame {
-    let Area { buffer, x: x0, y: y0, width, lines, height } = area;
-    let field_mode = lines != height;
-    let row_bytes = (width * 4) as usize;
-    let mut rgba = vec![0; row_bytes * height as usize];
-    for (y, out) in rgba.chunks_exact_mut(row_bytes).enumerate() {
-        // In field mode both lines of a pair show the line the field read.
-        let line = if field_mode { y as u32 / 2 } else { y as u32 };
-        let row = R::new(buffer, y0 + line);
-        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
-            pixel.copy_from_slice(&colour(row.read(words, x)));
-        }
-    }
-    Frame { width, height, rgba }
+#[inline(always)]
+fn read_as<R: Scanline>(
+    words: &Words,
+    area: Area,
+    line: u32,
+    out: &mut Vec<u32>,
+    colour: impl Fn(u32) -> u32,
+) {
+    let row = R::new(area.buffer, area.y + line);
+    out.clear();
+    out.extend((area.x..area.x + area.width).map(|x| colour(row.read(words, x))));
 }
 
 /// Expands 5:5:5:1 colour the way the CRTC does (low bits zero; the
-/// alpha bit becomes 0x80).
-fn rgba_from_16(value: u32) -> [u8; 4] {
-    let channel = |shift: u32| (((value >> shift) & 0x1f) << 3) as u8;
-    [channel(0), channel(5), channel(10), if value & 0x8000 != 0 { 0x80 } else { 0 }]
+/// alpha bit becomes 0x80), as an RGBA word.
+fn rgba_from_16(value: u32) -> u32 {
+    let channel = |shift: u32| ((value >> shift) & 0x1f) << 3;
+    channel(0) | channel(5) << 8 | channel(10) << 16 | (value & 0x8000) << 16
 }
 
 #[cfg(test)]
@@ -386,7 +427,11 @@ mod tests {
                                 let [r, g, b, _] = value.to_le_bytes();
                                 [r, g, b, 0x80]
                             }
-                            _ => rgba_from_16(value),
+                            _ => {
+                                let channel = |shift: u32| (((value >> shift) & 0x1f) << 3) as u8;
+                                let alpha = if value & 0x8000 != 0 { 0x80 } else { 0 };
+                                [channel(0), channel(5), channel(10), alpha]
+                            }
                         };
                         let at = ((y * 150 + x) * 4) as usize;
                         assert_eq!(frame.rgba[at..at + 4], expected, "{psm:#x} ({x}, {y})");

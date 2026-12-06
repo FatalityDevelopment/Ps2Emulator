@@ -8,7 +8,7 @@ use ps2_gs::{
     texture::{FilterSetup, TextureSource},
 };
 
-use crate::{Error, Gpu, WORDS, vk::Step};
+use crate::{BATCH_SLOTS, Error, Gpu, WORDS, vk::Step};
 
 /// Words of a primitive record.
 pub(crate) const STRIDE: usize = 136;
@@ -345,7 +345,7 @@ impl Gpu {
         let tiles_x = ((right - left) / TILE + 1) as u32;
         let tiles_y = ((bottom - top) / TILE + 1) as u32;
         let slot = self.slot;
-        self.slot ^= 1;
+        self.slot = (slot + 1) % BATCH_SLOTS;
         if self.batch_staging[slot].is_busy() {
             self.vulkan.wait_free(&self.batch_staging[slot])?;
         }
@@ -371,12 +371,18 @@ impl Gpu {
             let rows = (t.max(top) - top) / TILE..=(b - top) / TILE;
             (columns, rows)
         };
-        for (primitive, _) in batch {
+        // Which tiles each primitive touches, worked out once: (tile,
+        // primitive) in primitive order, so each list keeps the order.
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        for (n, (primitive, _)) in batch.iter().enumerate() {
             let (columns, rows) = tile_range(primitive);
             for row in rows {
                 for column in columns.clone() {
                     if touches(primitive, left + column * TILE, top + row * TILE) {
-                        offsets[row as usize * tiles_x as usize + column as usize + 1] += 1;
+                        let tile = row as u32 * tiles_x + column as u32;
+                        offsets[tile as usize + 1] += 1;
+                        hits.push((tile, n as u32));
                     }
                 }
             }
@@ -390,18 +396,11 @@ impl Gpu {
         let mut fill = std::mem::take(&mut self.fill);
         fill.clear();
         fill.extend_from_slice(&offsets);
-        for (n, (primitive, _)) in batch.iter().enumerate() {
-            let (columns, rows) = tile_range(primitive);
-            for row in rows {
-                for column in columns.clone() {
-                    if touches(primitive, left + column * TILE, top + row * TILE) {
-                        let tile = row as usize * tiles_x as usize + column as usize;
-                        lists[fill[tile] as usize] = n as u32;
-                        fill[tile] += 1;
-                    }
-                }
-            }
+        for &(tile, n) in &hits {
+            lists[fill[tile as usize] as usize] = n;
+            fill[tile as usize] += 1;
         }
+        self.hits = hits;
         bytes.clear();
         bytes.extend(offsets.iter().chain(&lists).flat_map(|word| word.to_le_bytes()));
         let bins = bytes.len();

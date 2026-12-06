@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// Commands collected before they are sent to the worker.
-const BATCH: usize = 64;
+const BATCH: usize = 256;
 /// Batches the worker may have waiting before the caller waits for it: a
 /// renderer slower than the emulation must slow it down, not fill memory.
 const QUEUED_BATCHES: usize = 512;
