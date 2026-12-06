@@ -388,6 +388,7 @@ impl Vu {
         if let Some(code) = native.as_deref_mut() {
             code.check_links(memory.micro_generation());
         }
+        let mut epoch = blocks.epoch();
         while self.running && executed < budget && deliver(memory, out) {
             let pc = self.pc & mask;
             let pipeline = match &native {
@@ -398,6 +399,13 @@ impl Vu {
                 Some(from) => blocks.successor(from, pc, pipeline, memory, &mut cache),
                 None => blocks.find(pc, pipeline, memory, &mut cache),
             };
+            if blocks.epoch() != epoch {
+                // Native code may still name blocks by their old indices.
+                epoch = blocks.epoch();
+                if let Some(code) = native.as_deref_mut() {
+                    code.drop_links();
+                }
+            }
             if let (Some(index), Some(code)) = (index, native.as_deref_mut()) {
                 let block = blocks.get_mut(index);
                 let left = budget - executed;
