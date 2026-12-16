@@ -322,7 +322,7 @@ async fn client<H: Handler>(
     let name = handler.name();
     let _connection = probe.connected();
     let _ = socket.set_nodelay(true);
-    let (mut reader, mut writer) = socket.into_split();
+    let (mut reader, mut writer) = tokio::io::split(shared.tapped(socket, address));
     let (out, mut queue) = mpsc::unbounded_channel();
     let peer = Arc::new(Peer {
         id: NEXT_PEER.fetch_add(1, Ordering::Relaxed),

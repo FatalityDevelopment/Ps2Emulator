@@ -1,0 +1,28 @@
+[package]
+name = "ps2-online-server"
+description = "ps2-online: the private online servers (DNS, DNAS, patch, Medius) as a program of their own, with a gRPC control channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ps2-online"
+path = "src/main.rs"
+
+[dependencies]
+ps2-dev9 = { path = "../dev9" }
+ps2-online = { path = "../online" }
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[lints]
+workspace = true

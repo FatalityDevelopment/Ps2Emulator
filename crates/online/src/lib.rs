@@ -1,13 +1,15 @@
-//! Private online servers for PS2 games, in-process: DNS, the DNAS
-//! gateway, the patch HTTP server and the Medius servers (MUIS, MAS, MLS,
-//! NAT and DME), ported from Code Designer's `CodeDesigner.Ps2.Multiplayer`.
+//! Private online servers for PS2 games: DNS, the DNAS gateway, the patch
+//! HTTP server and the Medius servers (MUIS, MAS, MLS, NAT and DME),
+//! ported from Code Designer's `CodeDesigner.Ps2.Multiplayer`. The
+//! `ps2-online` program (`crates/online-server`) runs them; the emulator
+//! reaches it with `--online-server`.
 //!
 //! [`Online::start`] runs them on a small Tokio runtime of their own. In
-//! [`Mode::Emulator`] every server listens on a loopback port and
-//! [`Online::services`] tells the emulator's NAT gateway (`ps2-net`) which
-//! names to answer and which ports lead where, so the emulated console
-//! reaches them as it reached Sony's servers. In [`Mode::Standalone`] they
-//! listen on their usual ports for real consoles on the network.
+//! [`Mode::Standalone`] they listen on their usual ports for consoles on
+//! the network. In [`Mode::Emulator`] every server listens on a free
+//! loopback port and [`Online::services`] tells a NAT gateway (`ps2-net`)
+//! which names to answer and which ports lead where (the tests use it).
+//! A [`Tap`] given to [`Online::start_tapped`] sees every payload.
 //!
 //! Every server writes to one [`Log`] (the "PS2 Online" output channel)
 //! and keeps a [`Probe`] of its state and traffic (the status screen).
@@ -24,6 +26,7 @@ mod patch;
 pub mod status;
 #[cfg(test)]
 mod tests;
+pub mod traffic;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -36,6 +39,7 @@ use tokio::{net::TcpListener, runtime::Runtime};
 pub use config::{Config, Mode};
 pub use log::{Entry, Level, Log};
 pub use status::{Activity, Probe, ServerStatus, State};
+pub use traffic::Tap;
 
 /// What every server shares.
 pub(crate) struct Shared {
@@ -47,6 +51,8 @@ pub(crate) struct Shared {
     pub(crate) dnas_logins: dnas::Logins,
     pub(crate) store: medius::store::Store,
     pub(crate) worlds: medius::world::Worlds,
+    /// Who sees the traffic, if anyone.
+    pub(crate) tap: traffic::MaybeTap,
 }
 
 /// The running servers.
@@ -55,6 +61,8 @@ pub struct Online {
     shared: Arc<Shared>,
     probes: Vec<Arc<Probe>>,
     mode: Mode,
+    /// Why each server that could not bind its port failed.
+    bind_errors: Vec<String>,
 }
 
 impl std::fmt::Debug for Online {
@@ -71,6 +79,16 @@ impl Online {
     /// Starts every enabled server. A server that cannot start is marked
     /// failed (with why) and the others run on.
     pub fn start(config: Config, mode: Mode) -> Result<Self, String> {
+        Self::start_tapped(config, mode, None)
+    }
+
+    /// Starts every enabled server, as [`start`](Self::start), with `tap`
+    /// seeing every connection and payload of the console-facing servers.
+    pub fn start_tapped(
+        config: Config,
+        mode: Mode,
+        tap: Option<Arc<dyn Tap>>,
+    ) -> Result<Self, String> {
         let level = Level::parse(&config.log_level).unwrap_or(Level::Info);
         let log = Arc::new(Log::new(level));
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -93,6 +111,7 @@ impl Online {
             dnas_logins: dnas::Logins::default(),
             store,
             worlds: medius::world::Worlds::default(),
+            tap,
         });
         {
             let data = shared.store.lock();
@@ -103,7 +122,8 @@ impl Online {
                 format!("{accounts} accounts and {clans} clans in {}", shared.data_dir.display()),
             );
         }
-        let mut online = Self { runtime, shared, probes: Vec::new(), mode };
+        let mut online =
+            Self { runtime, shared, probes: Vec::new(), mode, bind_errors: Vec::new() };
         let shared = Arc::clone(&online.shared);
         online.start_dns();
         online.start_dnas();
@@ -167,7 +187,7 @@ impl Online {
     }
 
     /// Binds a TCP listener for `probe`, or marks it failed.
-    fn listen(&self, probe: &Probe) -> Option<TcpListener> {
+    fn listen(&mut self, probe: &Probe) -> Option<TcpListener> {
         let address = self.bind_address(probe.port);
         let bound = self.runtime.block_on(TcpListener::bind(address)).and_then(|listener| {
             let local = listener.local_addr()?;
@@ -184,6 +204,7 @@ impl Online {
             Err(error) => {
                 let text = format!("cannot listen on {address}: {error}");
                 self.shared.log.error(probe.name, text.clone());
+                self.bind_errors.push(format!("{}: {text}", probe.name));
                 probe.set_state(State::Failed(text));
                 None
             }
@@ -191,7 +212,7 @@ impl Online {
     }
 
     /// Binds a UDP socket for `probe`, or marks it failed.
-    fn listen_udp(&self, probe: &Probe) -> Option<tokio::net::UdpSocket> {
+    fn listen_udp(&mut self, probe: &Probe) -> Option<tokio::net::UdpSocket> {
         let address = self.bind_address(probe.port);
         let bound =
             self.runtime.block_on(tokio::net::UdpSocket::bind(address)).and_then(|socket| {
@@ -209,6 +230,7 @@ impl Online {
             Err(error) => {
                 let text = format!("cannot listen on {address}: {error}");
                 self.shared.log.error(probe.name, text.clone());
+                self.bind_errors.push(format!("{}: {text}", probe.name));
                 probe.set_state(State::Failed(text));
                 None
             }
@@ -343,6 +365,7 @@ impl Online {
             Err(error) => {
                 let text = format!("cannot listen on {address}: {error}");
                 shared.log.error(debug_api::NAME, text.clone());
+                self.bind_errors.push(format!("{}: {text}", debug_api::NAME));
                 probe.set_state(State::Failed(text));
             }
         }
@@ -366,6 +389,39 @@ impl Online {
     /// The address consoles are told to use.
     pub fn server_ip(&self) -> Ipv4Addr {
         self.shared.server_ip
+    }
+
+    /// Why each server that could not bind its port failed, as
+    /// `"NAME: cannot listen on ADDRESS: ERROR"`.
+    pub fn bind_errors(&self) -> &[String] {
+        &self.bind_errors
+    }
+}
+
+impl Shared {
+    /// Reports a datagram on `socket` to the tap, if one is set.
+    pub(crate) fn record_datagram(
+        &self,
+        socket: &tokio::net::UdpSocket,
+        client: SocketAddr,
+        direction: traffic::Direction,
+        data: &[u8],
+    ) {
+        if self.tap.is_some()
+            && let Ok(local) = socket.local_addr()
+        {
+            let server = traffic::server_address(local, self.server_ip);
+            traffic::datagram(&self.tap, server, client, direction, data);
+        }
+    }
+
+    /// Wraps an accepted connection from `client` so the tap sees it.
+    pub(crate) fn tapped(
+        &self,
+        stream: tokio::net::TcpStream,
+        client: SocketAddr,
+    ) -> traffic::Tapped<tokio::net::TcpStream> {
+        traffic::Tapped::accepted(stream, client, self.server_ip, self.tap.clone())
     }
 }
 
@@ -407,6 +463,9 @@ impl Online {
 
 impl Drop for Online {
     fn drop(&mut self) {
+        if let Err(error) = self.shared.store.save_if_dirty() {
+            self.shared.log.error("Store", error);
+        }
         self.shared.log.info("Online", "servers stopped");
     }
 }

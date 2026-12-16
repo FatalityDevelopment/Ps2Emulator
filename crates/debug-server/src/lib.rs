@@ -25,7 +25,6 @@ mod devices;
 mod hints;
 mod host;
 mod network;
-mod online;
 mod search;
 mod server;
 mod service;
