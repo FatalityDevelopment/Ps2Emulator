@@ -26,7 +26,12 @@ struct Ps2 {
 
 impl Ps2 {
     fn new() -> Self {
-        Self { backend: Sockets::start(Config::default()).unwrap(), config: Config::default() }
+        Self::with(Services::default())
+    }
+
+    fn with(services: Services) -> Self {
+        let config = Config::default();
+        Self { backend: Sockets::start_with(config, services).unwrap(), config }
     }
 
     fn ip(&self) -> Ipv4Addr {
@@ -169,6 +174,28 @@ fn udp_is_forwarded_and_answered() {
     assert_eq!(source, gateway, "loopback appears as the gateway");
     assert_eq!((datagram.source_port, datagram.destination_port), (port, 5000));
     assert_eq!(datagram.data, b"pong");
+}
+
+#[test]
+fn the_gateway_stands_for_the_online_server() {
+    // 127.0.0.2 is loopback too, so a server there stands in for another host.
+    let Ok(server) = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)) else { return };
+    let port = server.local_addr().unwrap().port();
+    let services =
+        Services { online_server: Some(Ipv4Addr::new(127, 0, 0, 2)), ..Services::default() };
+    let mut ps2 = Ps2::with(services);
+    let gateway = ps2.gateway();
+    let ip = ps2.ip();
+    ps2.send_ip(gateway, PROTO_UDP, &udp((ip, 5002), (gateway, port), b"ping"));
+    let mut buffer = [0; 16];
+    server.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let (length, from) = server.recv_from(&mut buffer).unwrap();
+    assert_eq!(&buffer[..length], b"ping");
+    server.send_to(b"pong", from).unwrap();
+    let (source, datagram) = ps2.expect_ip(PROTO_UDP);
+    let datagram = Udp::parse(&datagram).unwrap();
+    assert_eq!(source, gateway, "the reply comes from where the PS2 sent");
+    assert_eq!((datagram.source_port, datagram.data), (port, &b"pong"[..]));
 }
 
 #[test]

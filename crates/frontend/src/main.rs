@@ -9,7 +9,6 @@ mod controller;
 mod debugging;
 mod hardware_map;
 mod input;
-mod online;
 mod repl;
 mod save_state;
 mod window;
@@ -213,9 +212,6 @@ fn run(args: &Args) -> Result<(), String> {
     if let Command::Mcp { attach, readonly } = &args.command {
         return debugging::run_mcp(attach, *readonly);
     }
-    if let Command::Online { settings } = &args.command {
-        return online::run_standalone(settings.as_deref());
-    }
     let mut system = match &args.command {
         Command::Bios { path } => System::new(load_bios(path)?),
         Command::Elf { path, bios } => {
@@ -237,8 +233,7 @@ fn run(args: &Args) -> Result<(), String> {
         | Command::Mcp { .. }
         | Command::Asm { .. }
         | Command::Disasm { .. }
-        | Command::Cds { .. }
-        | Command::Online { .. } => {
+        | Command::Cds { .. } => {
             unreachable!("handled above")
         }
     };
@@ -311,22 +306,18 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(path) = &args.nvram {
         load_nvram(&mut system, path)?;
     }
-    let mut online = None;
     if args.network {
         let config = ps2_net::Config::default();
-        let services = if args.online {
-            let (servers, services) =
-                online::start_in_emulator(args.online_settings.as_deref(), config.gateway)?;
-            online = Some(servers);
-            services
-        } else {
-            ps2_net::Services::default()
-        };
+        let services =
+            ps2_net::Services { online_server: args.online_server, ..ps2_net::Services::default() };
         let backend = ps2_net::Sockets::start_with(config, services)
             .map_err(|e| format!("cannot start the network: {e}"))?;
         system.bus.dev9.attach(Box::new(backend));
         let mac = system.bus.dev9.mac().map(|b| format!("{b:02x}")).join(":");
         println!("network: adapter {mac}, NAT gateway {} (PS2 {})", config.gateway, config.ps2);
+        if let Some(server) = args.online_server {
+            println!("network: DNS and the gateway's ports lead to the online servers at {server}");
+        }
     }
     if let Some(path) = &args.hdd {
         let ata = ps2_dev9::Ata::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -363,9 +354,6 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(session) = &session {
         debugging::set_renderer(session, renderer_label);
     }
-    if let (Some(session), Some(servers)) = (&session, &online) {
-        debugging::set_online(session, std::sync::Arc::clone(servers));
-    }
     // With a debug server, clients may swap memory cards: each card is saved
     // to its own file on exit, not the slot-1 card to --memcard's.
     let memcards = session.as_ref().map(debugging::memcard_paths);
@@ -387,8 +375,7 @@ fn run(args: &Args) -> Result<(), String> {
             | Command::Mcp { .. }
             | Command::Asm { .. }
             | Command::Disasm { .. }
-            | Command::Cds { .. }
-            | Command::Online { .. } => None,
+            | Command::Cds { .. } => None,
         };
         let name = name.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let state = save_state::window_path(args.state.as_deref(), args.load_state.as_deref());

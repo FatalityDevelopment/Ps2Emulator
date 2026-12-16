@@ -211,6 +211,7 @@ pub(crate) async fn serve(
         tokio::spawn(async move {
             let _connection = probe.connected();
             let _permit = permit;
+            let socket = shared.tapped(socket, peer);
             let work = connection(socket, peer, &gateway, &shared, &probe);
             if timeout(CONNECTION_TIMEOUT, work).await.is_err() {
                 shared.log.warn(NAME, format!("{peer}: timed out"));
@@ -220,13 +221,13 @@ pub(crate) async fn serve(
 }
 
 async fn connection(
-    socket: tokio::net::TcpStream,
+    socket: crate::traffic::Tapped<tokio::net::TcpStream>,
     peer: SocketAddr,
     gateway: &Gateway,
     shared: &Shared,
     probe: &Probe,
 ) {
-    let _ = socket.set_nodelay(true);
+    let _ = socket.get_ref().set_nodelay(true);
     let (mut tls, hello) = match tls::accept(socket, &gateway.identity).await {
         Ok(established) => established,
         Err(error) => {

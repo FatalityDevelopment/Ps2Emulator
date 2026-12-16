@@ -1,13 +1,17 @@
 //! The DNS server: answers `A` queries with the host's resolver, or with
-//! the address a [`Services`] rule gives the name.
+//! the address a [`Services`] rule gives the name. With
+//! [`Services::online_server`] it asks that server's DNS first (a
+//! standalone `ps2-online`), answering its loopback addresses with the
+//! gateway's, and the host's resolver only when it does not answer.
 //!
 //! Resolving can block, so it runs on a thread per query; the NAT sends
 //! the reply when [`Resolver::finished`] returns it.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
     sync::mpsc::{self, Receiver, Sender},
     thread,
+    time::Duration,
 };
 
 use crate::Services;
@@ -20,6 +24,8 @@ const FLAGS_ANSWER: u16 = 0x8180;
 /// Rcode 3: no such name.
 const NO_SUCH_NAME: u16 = 3;
 const FORMAT_ERROR: u16 = 1;
+/// How long the online server's DNS has to answer.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A question: the name, its wire form, type and class.
 struct Question {
@@ -82,6 +88,56 @@ fn response(query: &[u8], question: &Question, addresses: Option<&[Ipv4Addr]>) -
     reply
 }
 
+/// Where a name in a message at `at` ends (labels, or a pointer).
+fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let length = *message.get(at)?;
+        match length {
+            0 => return Some(at + 1),
+            _ if length & 0xc0 == 0xc0 => return Some(at + 2),
+            _ => at += 1 + usize::from(length),
+        }
+    }
+}
+
+/// The `A` records of a DNS reply, or `None` when it says the name does
+/// not exist (or is not a reply).
+fn reply_addresses(reply: &[u8]) -> Option<Vec<Ipv4Addr>> {
+    let be16 = |at: usize| Some(u16::from_be_bytes([*reply.get(at)?, *reply.get(at + 1)?]));
+    if reply.len() < 12 || reply[2] & 0x80 == 0 || u16::from(reply[3] & 0x0f) == NO_SUCH_NAME {
+        return None;
+    }
+    let mut at = 12;
+    for _ in 0..be16(4)? {
+        at = skip_name(reply, at)? + 4;
+    }
+    let mut addresses = Vec::new();
+    for _ in 0..be16(6)? {
+        at = skip_name(reply, at)?;
+        let (kind, length) = (be16(at)?, usize::from(be16(at + 8)?));
+        let data = reply.get(at + 10..at + 10 + length)?;
+        if kind == TYPE_A && length == 4 {
+            addresses.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+        at += 10 + length;
+    }
+    Some(addresses)
+}
+
+/// Asks `server`'s DNS (port 53) `query`; `None` if it does not answer.
+fn forward(query: &[u8], server: Ipv4Addr) -> Option<Vec<u8>> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.set_read_timeout(Some(FORWARD_TIMEOUT)).ok()?;
+    socket.send_to(query, (server, 53)).ok()?;
+    let mut buffer = [0u8; 1500];
+    loop {
+        let (length, _) = socket.recv_from(&mut buffer).ok()?;
+        if length >= 2 && buffer[..2] == query[..2] {
+            return Some(buffer[..length].to_vec());
+        }
+    }
+}
+
 /// The IPv4 addresses of `name`, or `None` if it does not resolve.
 fn resolve(name: &str) -> Option<Vec<Ipv4Addr>> {
     let addresses: Vec<Ipv4Addr> = (name, 0)
@@ -102,11 +158,12 @@ pub(crate) struct Answer {
 }
 
 /// Queries being resolved.
-#[derive(Default)]
 pub(crate) struct Resolver {
     channel: Channel,
     /// Names answered without asking the host.
     services: Services,
+    /// The gateway: what the online server's loopback answers become.
+    gateway: Ipv4Addr,
 }
 
 /// The finished queries.
@@ -123,9 +180,10 @@ impl Default for Channel {
 }
 
 impl Resolver {
-    /// A resolver that answers the names `services` covers itself.
-    pub(crate) fn new(services: Services) -> Self {
-        Self { channel: Channel::default(), services }
+    /// A resolver that answers the names `services` covers itself, on
+    /// the network whose gateway is `gateway`.
+    pub(crate) fn new(services: Services, gateway: Ipv4Addr) -> Self {
+        Self { channel: Channel::default(), services, gateway }
     }
 
     /// Starts answering `query` from `client`. A query that is not one
@@ -149,7 +207,16 @@ impl Resolver {
         }
         let query = query.to_vec();
         let sender = self.channel.sender.clone();
+        let (online_server, gateway) = (self.services.online_server, self.gateway);
         let lookup = move || {
+            if let Some(reply) = online_server.and_then(|server| forward(&query, server)) {
+                let gateway = |a: Ipv4Addr| if a.is_loopback() { gateway } else { a };
+                let addresses = reply_addresses(&reply)
+                    .map(|addresses| addresses.into_iter().map(gateway).collect::<Vec<_>>());
+                let reply = response(&query, &question, addresses.as_deref());
+                let _ = sender.send(Answer { client, reply });
+                return;
+            }
             let addresses = if question.kind == TYPE_A && question.class == CLASS_IN {
                 resolve(&question.name)
             } else {
@@ -206,7 +273,7 @@ pub(crate) mod tests {
             names: vec![("dnas.playstation.org".into(), Ipv4Addr::new(192, 0, 2, 1))],
             ..Services::default()
         };
-        let resolver = Resolver::new(services);
+        let resolver = Resolver::new(services, Ipv4Addr::new(192, 0, 2, 1));
         resolver.query(&query("gate1.us.dnas.playstation.org", TYPE_A), (Ipv4Addr::LOCALHOST, 9));
         let answer = resolver.finished().expect("answered at once");
         assert_eq!(&answer.reply[answer.reply.len() - 4..], &[192, 0, 2, 1]);
@@ -214,7 +281,7 @@ pub(crate) mod tests {
 
     #[test]
     fn localhost_resolves_on_a_thread() {
-        let resolver = Resolver::default();
+        let resolver = Resolver::new(Services::default(), Ipv4Addr::new(192, 0, 2, 1));
         resolver.query(&query("localhost", TYPE_A), (Ipv4Addr::new(192, 0, 2, 100), 5000));
         let answer = loop {
             if let Some(answer) = resolver.finished() {
@@ -223,6 +290,45 @@ pub(crate) mod tests {
             thread::yield_now();
         };
         assert_eq!(answer.client.1, 5000);
+        assert_eq!(&answer.reply[answer.reply.len() - 4..], &[127, 0, 0, 1]);
+    }
+
+    #[test]
+    fn replies_give_their_a_records() {
+        let q = query("mls.pdonline.scea.com", TYPE_A);
+        let parsed = question(&q).unwrap();
+        let both = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 0, 5)];
+        assert_eq!(reply_addresses(&response(&q, &parsed, Some(&both))), Some(both.to_vec()));
+        assert_eq!(reply_addresses(&response(&q, &parsed, None)), None);
+        assert_eq!(reply_addresses(&q), None, "a query is not a reply");
+    }
+
+    #[test]
+    fn names_in_replies_may_be_pointers_or_labels() {
+        // A CNAME (its name a pointer, its data labels) before the A record.
+        let mut reply = query("a.test", TYPE_A);
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        reply[7] = 2;
+        reply.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 8]);
+        reply.extend_from_slice(&[1, b'b', 4, b't', b'e', b's', b't', 0]);
+        reply.extend_from_slice(&[1, b'b', 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 9, 8, 7, 6]);
+        assert_eq!(reply_addresses(&reply), Some(vec![Ipv4Addr::new(9, 8, 7, 6)]));
+    }
+
+    #[test]
+    fn without_an_answer_from_the_online_server_the_host_resolves() {
+        // Nothing listens on port 53 of this loopback address.
+        let services =
+            Services { online_server: Some(Ipv4Addr::new(127, 0, 0, 77)), ..Services::default() };
+        let resolver = Resolver::new(services, Ipv4Addr::new(192, 0, 2, 1));
+        resolver.query(&query("localhost", TYPE_A), (Ipv4Addr::new(192, 0, 2, 100), 5000));
+        let answer = loop {
+            if let Some(answer) = resolver.finished() {
+                break answer;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(&answer.reply[answer.reply.len() - 4..], &[127, 0, 0, 1]);
     }
 }

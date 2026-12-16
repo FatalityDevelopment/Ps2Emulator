@@ -9,7 +9,7 @@ use std::{
 
 use tokio::net::UdpSocket;
 
-use crate::{Shared, status::Probe};
+use crate::{Shared, status::Probe, traffic::Direction};
 
 const NAME: &str = "NAT";
 
@@ -37,6 +37,7 @@ pub(crate) async fn serve(socket: UdpSocket, shared: Arc<Shared>, probe: Arc<Pro
             }
         };
         probe.received(n);
+        shared.record_datagram(&socket, from, Direction::ToServer, &buffer[..n]);
         // Short datagrams and the console's own 0xD4-terminated probes get no answer.
         if n < 4 || buffer[n - 1] == 0xD4 {
             continue;
@@ -45,7 +46,10 @@ pub(crate) async fn serve(socket: UdpSocket, shared: Arc<Shared>, probe: Arc<Pro
         let answer = reply(from);
         shared.log.debug(NAME, || format!("echo to {from}"));
         match socket.send_to(&answer, from).await {
-            Ok(sent) => probe.sent(sent),
+            Ok(sent) => {
+                probe.sent(sent);
+                shared.record_datagram(&socket, from, Direction::ToClient, &answer[..sent]);
+            }
             Err(error) => shared.log.warn(NAME, format!("send to {from} failed: {error}")),
         }
     }
