@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Activity, Shared, status::Probe};
+use crate::{Activity, Shared, status::Probe, traffic::Tapped};
 
 const NAME: &str = "Patch";
 const PATCH_NAME: &str = "APACHE00.ZDB";
@@ -42,6 +42,7 @@ pub(crate) async fn serve(
     }
     loop {
         let Ok((socket, peer)) = listener.accept().await else { continue };
+        let socket = shared.tapped(socket, peer);
         let (shared, probe, stats, path) =
             (Arc::clone(&shared), Arc::clone(&probe), Arc::clone(&stats), path.clone());
         tokio::spawn(async move {
@@ -54,7 +55,7 @@ pub(crate) async fn serve(
     }
 }
 
-async fn status(socket: &mut TcpStream, code: u16, reason: &str) {
+async fn status(socket: &mut Tapped<TcpStream>, code: u16, reason: &str) {
     let body = format!("{code} {reason}");
     let message = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -77,13 +78,13 @@ fn stats_json(activity: &Activity, shared: &Shared) -> String {
 }
 
 async fn client(
-    mut socket: TcpStream,
+    mut socket: Tapped<TcpStream>,
     shared: &Shared,
     probe: &Probe,
     stats: &Stats,
     path: PathBuf,
 ) {
-    let peer = socket.peer_addr().map_or_else(|_| "?".into(), |a| a.to_string());
+    let peer = socket.get_ref().peer_addr().map_or_else(|_| "?".into(), |a| a.to_string());
     let mut head = Vec::new();
     let mut buffer = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < MAX_HEAD {

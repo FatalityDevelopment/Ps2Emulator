@@ -11,9 +11,10 @@
 //!   internet without privileges or a TAP device. Traffic to the gateway
 //!   itself goes to the host's loopback interface.
 //!
-//! [`Services`] puts servers behind the gateway: names it answers itself
-//! and gateway ports that lead to a host address (the private online
-//! servers of `ps2-online`, listening on loopback ports of their own).
+//! [`Services`] puts servers behind the gateway: names it answers itself,
+//! gateway ports that lead to a host address, and a standalone online
+//! server (`ps2-online`) whose DNS answers first and which stands behind
+//! the gateway's own address.
 //!
 //! The NAT runs on its own thread; the emulator only exchanges frames
 //! with it through channels.
@@ -75,6 +76,10 @@ pub struct Services {
     pub tcp: HashMap<u16, SocketAddr>,
     /// Gateway UDP ports and the host addresses they lead to.
     pub udp: HashMap<u16, SocketAddr>,
+    /// A standalone online server (`ps2-online`): DNS asks its port 53
+    /// first (its loopback answers become the gateway), and traffic to the
+    /// gateway's own address goes to it instead of the host's loopback.
+    pub online_server: Option<Ipv4Addr>,
 }
 
 impl Services {

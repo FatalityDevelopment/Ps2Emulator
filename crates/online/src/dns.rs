@@ -11,7 +11,7 @@ use std::{
 
 use tokio::{net::UdpSocket, time::timeout};
 
-use crate::{Shared, status::Probe};
+use crate::{Shared, status::Probe, traffic::Direction};
 
 const NAME: &str = "DNS";
 const UPSTREAM: &str = "8.8.8.8:53";
@@ -85,6 +85,7 @@ pub(crate) async fn serve(
     loop {
         let Ok((n, client)) = socket.recv_from(&mut buffer).await else { continue };
         probe.received(n);
+        shared.record_datagram(&socket, client, Direction::ToServer, &buffer[..n]);
         let query = buffer[..n].to_vec();
         let (socket, shared, probe, rules) =
             (Arc::clone(&socket), Arc::clone(&shared), Arc::clone(&probe), Arc::clone(&rules));
@@ -121,6 +122,7 @@ async fn respond(
     };
     if let Ok(sent) = socket.send_to(&reply, client).await {
         probe.sent(sent);
+        shared.record_datagram(socket, client, Direction::ToClient, &reply[..sent]);
     }
 }
 
