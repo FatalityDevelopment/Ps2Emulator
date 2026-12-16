@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 /// Where the servers run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Inside the emulator: every server listens on a loopback port of its
-    /// own and the emulator's NAT gateway leads the console there.
+    /// Behind a NAT gateway on this machine: every server listens on a
+    /// free loopback port and the gateway leads the console there (the
+    /// tests run this way).
     Emulator,
     /// For real consoles: the servers listen on their usual ports on
     /// [`Config::bind_address`] and announce [`Config::server_ip`].

@@ -1525,11 +1525,15 @@ message InjectReply {
   bool accepted = 1;
 }
 
-// The private online servers (DNS, DNAS, patch, MUIS, MAS, MLS, NAT, DME)
-// the emulator runs with --online. Code Designer Studio shows their log as
-// the "PS2 Online" output channel and their state on its status screen.
+// The private online servers (DNS, DNAS, patch, MUIS, MAS, MLS, NAT, DME),
+// served by the standalone `ps2-online` program on its control channel
+// (the emulator reaches them with --online-server). Code Designer Studio
+// shows their log as the "PS2 Online" output channel and their state on
+// its status screen. The program's control channel also serves Network
+// (Status, SetCapture, SetFilter, TakeCaptured) for the servers' own
+// traffic, as frames between the console and each server.
 service Online {
-  // The servers' state; running is false without --online.
+  // The servers' state.
   rpc Status(Empty) returns (OnlineStatus);
   // The servers' log: with backlog, the lines kept so far, then each new
   // line as it is written.
@@ -1542,7 +1546,7 @@ message OnlineServer {
   string description = 2;
   // TCP or UDP.
   string protocol = 3;
-  // The port consoles use (inside the emulator, the gateway's port).
+  // The port consoles use.
   uint32 port = 4;
   // online, starting, disabled, external or failed.
   string state = 5;

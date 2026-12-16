@@ -17,8 +17,6 @@ ps2-gs = { path = "../gs" }
 ps2-gpu = { path = "../gpu" }
 ps2-dev9 = { path = "../dev9" }
 ps2-net = { path = "../net" }
-ps2-online = { path = "../online" }
-tokio = { version = "1", features = ["sync"] }
 ps2-vu = { path = "../vu" }
 ps2-sio2 = { path = "../sio2" }
 ps2-system = { path = "../system" }
