@@ -30,6 +30,9 @@ const NAME: &str = "MLS";
 /// Players a default (server-hosted) game holds.
 const DEFAULT_GAME_MAX_PLAYERS: i32 = 24;
 
+/// How far above its briefing room the room's co-op twin's world id is.
+const COOP_ROOM_OFFSET: i32 = 0x1000;
+
 /// SOCOM: Combined Assault's default games: a name, the game level (its
 /// game type table id: the medleys are 100..=106, and a level its table
 /// lacks, or a co-op one, keeps the game out of a multiplayer room's list),
@@ -271,6 +274,29 @@ impl Mls {
                 channel.clone()
             })
             .collect()
+    }
+
+    /// The rooms a newer (v111) console lists: every briefing room, then a
+    /// co-op twin of each, [`COOP_ROOM_OFFSET`] above it with generic field
+    /// level 1. SOCOM: Combined Assault puts a room with a non-zero level on
+    /// its co-op briefing screen and one with level 0 on the multiplayer one
+    /// (EE 0x005CC014); both screens send the same list request.
+    fn rooms_v111(&self, app_id: i32) -> Vec<Channel> {
+        let rooms = self.rooms(app_id);
+        let mut data = self.shared.store.lock();
+        let coop: Vec<Channel> = rooms
+            .iter()
+            .map(|room| {
+                let id = room.channel_id + COOP_ROOM_OFFSET;
+                let channel = data.channel_or_create(id, &room.name, app_id, room.max_players);
+                channel.security_level = room.security_level;
+                channel.password.clone_from(&room.password);
+                channel.generic_fields = room.generic_fields;
+                channel.generic_field_level = 1;
+                channel.clone()
+            })
+            .collect();
+        rooms.into_iter().chain(coop).collect()
     }
 
     fn room_players(&self, room: i32) -> i32 {
@@ -701,24 +727,24 @@ impl Mls {
 
     /// ChannelList_ExtraInfo for SOCOM: Combined Assault (lobby ext 0x1F,
     /// `[message ID:21][pad:1][page:2][page size:2]`): one lobby 0xED per
-    /// briefing room, the 132 bytes its callback (EE 0x005CBBD0) copies:
-    /// `[...status][world:4][players:2][max:2][0:2][pad:2][generic
-    /// fields:4x4][security level:4][generic field level:4][name:64][end of
-    /// list:1][pad:3]`.
+    /// room of [`Self::rooms_v111`], the 132 bytes its callback (EE
+    /// 0x005CBBD0) copies: `[...status][world:4][players:2][max:2][security
+    /// level:2][pad:2][generic fields:4x4][generic field level:4][0:4]
+    /// [name:64][end of list:1][pad:3]`.
     fn channel_list_v111(&self, conn: &mut Conn, body: &[u8]) {
         conn.state.community_reached = true;
-        let rooms = self.rooms(conn.state.app_id);
+        let rooms = self.rooms_v111(conn.state.app_id);
         for (i, room) in rooms.iter().enumerate() {
             let last = u8::from(i == rooms.len() - 1);
             let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
             w.i32(room.channel_id)
                 .u16(self.room_players(room.channel_id) as u16)
                 .u16(room.max_players as u16)
-                .u16(0)
+                .u16(room.security_level as u16)
                 .pad(2);
             let [a, b, c] = room.generic_fields;
             w.i32(a).i32(b).i32(c).i32(0);
-            w.i32(room.security_level).i32(0);
+            w.i32(room.generic_field_level).i32(0);
             w.string(&room.name, 64).u8(last).pad(3);
             Self::send(conn, lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE, &mut w);
         }
@@ -780,6 +806,10 @@ impl Mls {
         let Some(channel) = self.shared.store.lock().channels.get(&room).cloned() else {
             return Vec::new();
         };
+        if channel.generic_field_level != 0 {
+            // A co-op room: the medleys are multiplayer games.
+            return Vec::new();
+        }
         CA_DEFAULT_GAMES
             .iter()
             .enumerate()

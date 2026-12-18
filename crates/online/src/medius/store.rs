@@ -217,6 +217,9 @@ pub(crate) struct Channel {
     pub(crate) password: String,
     pub(crate) security_level: i32,
     pub(crate) generic_fields: [i32; 3],
+    /// `MediusGenericFieldLevel`: SOCOM: Combined Assault shows a room
+    /// with a non-zero level on its co-op briefing screen.
+    pub(crate) generic_field_level: i32,
     pub(crate) players: Vec<i32>,
 }
 
