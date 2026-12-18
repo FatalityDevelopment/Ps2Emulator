@@ -14,7 +14,7 @@ use crate::{
     medius::{
         io::{Reader, Writer, width},
         scert::{self, Packet, context, rc4, rsa},
-        types::{class, lobby, rt, status},
+        types::{class, lobby, lobby_ext, rt, status},
     },
 };
 
@@ -115,6 +115,65 @@ impl Console {
         assert_eq!(packet.payload[1], kind, "reply type");
         packet.payload[2..].to_vec()
     }
+}
+
+/// SOCOM: Combined Assault (v111): hello, a connect in the clear with no
+/// key exchange, and the universe without anti-cheat rounds.
+#[test]
+fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
+    let dir = std::env::temp_dir().join(format!("ps2-online-v111-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = Config {
+        data_directory: dir.display().to_string(),
+        dnas_enabled: false,
+        universe_name: "Test Universe".into(),
+        allowed_app_ids: vec![21834],
+        ..Config::default()
+    };
+    let mas_port = config.mas_port;
+    let online = Online::start(config, Mode::Emulator).unwrap();
+    let muis = online.status().into_iter().find(|s| s.name == "MUIS").and_then(|s| s.address);
+    let socket = TcpStream::connect(muis.unwrap()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut console = Console { socket, key: [0; 64], pending: Vec::new() };
+
+    console.write(&Packet::new(rt::CLIENT_HELLO, vec![0x6E, 0x00, 111, 0x00]));
+    console.expect(rt::SERVER_HELLO);
+    let mut connect = Writer::new();
+    connect.u32(1).i32(21834).pad(64);
+    console.write(&Packet::new(rt::CLIENT_CONNECT_TCP, connect.finish()));
+    let require = console.expect(rt::SERVER_CONNECT_REQUIRE);
+    assert_eq!(require.hash, None, "no session key, so in the clear");
+    console.write(&Packet::new(rt::CLIENT_CONNECT_READY_REQUIRE, Vec::new()));
+    let accept = console.expect(rt::SERVER_CONNECT_ACCEPT_TCP);
+    assert_eq!(accept.payload.len(), 12, "[player:2][scert id:4][count:2][ip:4]");
+    console.write(&Packet::new(rt::CLIENT_CONNECT_READY_TCP, Vec::new()));
+    console.expect(rt::SERVER_CONNECT_COMPLETE);
+    console.expect(rt::SERVER_ECHO);
+
+    // GetUniverseInformation: [message ID:21][pad:3][filter: ID | NAME | DNS].
+    let id = [9u8; width::MESSAGE_ID];
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GET_UNIVERSE_EXTRA_INFO];
+    request.extend_from_slice(&id);
+    request.extend_from_slice(&[0, 0, 0]);
+    request.extend_from_slice(&0b111u32.to_le_bytes());
+    console.write(&Packet::new(rt::CLIENT_APP_TOSERVER, request));
+    let reply = console.expect(rt::SERVER_APP);
+    assert_eq!(reply.payload[1], lobby_ext::UNIVERSE_STATUS_LIST_EXTRA_INFO_RESPONSE);
+    let entry = &reply.payload[2..];
+    assert_eq!(entry.len(), 24 + 4 + 4 + 128 + 128 + 4 + 4, "{entry:02X?}");
+    assert_eq!(&entry[..21], &id, "the message ID is echoed");
+    let mut r = Reader::new(&entry[24..]);
+    assert_eq!(r.i32(), 0, "success");
+    assert_eq!(r.i32(), 1, "universe ID");
+    assert_eq!(r.string(128), "Test Universe");
+    assert!(!r.string(128).is_empty(), "MAS's address");
+    assert_eq!(r.i32(), i32::from(mas_port));
+    assert_eq!(r.bytes(1), [1], "end of list");
+    console.reply(lobby::UNIVERSE_NEWS_RESPONSE);
+
+    drop(online);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
