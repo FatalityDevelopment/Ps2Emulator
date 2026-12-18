@@ -34,7 +34,10 @@ impl Handler for Mas {
                 self.session_begin(conn, body, true);
             }
             (class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::EXTENDED_SESSION_BEGIN_REQUEST) => {
-                self.session_begin(conn, body, false);
+                // SOCOM: Combined Assault (v111) reads the padded 48-byte reply
+                // (EE 0x0086A198: status at 24, key at 28).
+                let padded = conn.state.medius_version > 108;
+                self.session_begin(conn, body, padded);
             }
             (class::MESSAGE_CLASS_LOBBY, lobby::ACCOUNT_LOGIN) => self.account_login(conn, body),
             (class::MESSAGE_CLASS_LOBBY, lobby::ANONYMOUS_LOGIN) => {
@@ -48,6 +51,15 @@ impl Handler for Mas {
             (class::MESSAGE_CLASS_LOBBY, lobby::VERSION_SERVER) => version_server(conn, body),
             (class::MESSAGE_CLASS_LOBBY, lobby::GET_WORLD_SECURITY_LEVEL) => {
                 let mut w = status_reply(body, status::MEDIUS_SUCCESS);
+                if conn.state.medius_version > 108 {
+                    // [world:4][app type:4] from the request (after the
+                    // padded message ID and session key), then the level:
+                    // the 40 bytes SOCOM: Combined Assault reads.
+                    let mut r = Reader::new(body);
+                    r.skip(24 + width::SESSION_KEY + 3);
+                    let (world, app_type) = (r.i32(), r.i32());
+                    w.i32(world).i32(app_type);
+                }
                 w.i32(0); // no security
                 conn.peer.send_app_plain(
                     class::MESSAGE_CLASS_LOBBY,
