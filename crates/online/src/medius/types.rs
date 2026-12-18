@@ -228,6 +228,12 @@ pub(crate) mod lobby_ext {
     pub(crate) const CHANNEL_LIST_EXTRA_INFO: u8 = 0x1F;
     pub(crate) const GENERIC_CHAT_MESSAGE: u8 = 0x23;
     pub(crate) const EXTENDED_SESSION_BEGIN_REQUEST: u8 = 0x27;
+    /// GetServerTime: `[message ID:21]`.
+    pub(crate) const GET_SERVER_TIME: u8 = 0x2A;
+    pub(crate) const GET_SERVER_TIME_RESPONSE: u8 = 0x2B;
+    /// GetAccessLevelInfo: `[message ID:21]`.
+    pub(crate) const GET_ACCESS_LEVEL_INFO: u8 = 0x41;
+    pub(crate) const GET_ACCESS_LEVEL_INFO_RESPONSE: u8 = 0x42;
     pub(crate) const VOTE_TO_BAN_PLAYER_REQUEST: u8 = 0x2C;
     pub(crate) const CREATE_GAME: u8 = 0x2F;
     pub(crate) const WORLD_REPORT: u8 = 0x30;

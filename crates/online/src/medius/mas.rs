@@ -79,6 +79,7 @@ impl Handler for Mas {
             (class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::DNAS_SIGNATURE_POST) => {
                 self.dnas_signature(conn, body);
             }
+            (class::MESSAGE_CLASS_LOBBY_EXT, kind) if lobby_ext_info(conn, kind, body) => {}
             _ => self.shared.log.info(
                 NAME,
                 format!("unhandled message class {message_class} type {kind:#04X}: {}", hex(body)),
@@ -92,6 +93,31 @@ pub(crate) fn status_reply(body: &[u8], code: i32) -> Writer {
     let mut w = Writer::new();
     w.bytes(&message_id(body)).pad(3).i32(code);
     w
+}
+
+/// Lobby-ext requests both MAS and MLS answer (SOCOM: Combined Assault
+/// asks them right after logging in); `false` if `kind` is not one.
+/// GetAccessLevelInfo gets `[...status][access level:4]` (32 bytes; 0 is an
+/// ordinary player), GetServerTime `[...status][GMT seconds:4][time
+/// zone:4]` (36 bytes; zone 0 is GMT): the sizes its client consumes.
+pub(crate) fn lobby_ext_info(conn: &mut Conn, kind: u8, body: &[u8]) -> bool {
+    let mut w = status_reply(body, status::MEDIUS_SUCCESS);
+    let reply = match kind {
+        lobby_ext::GET_ACCESS_LEVEL_INFO => {
+            w.i32(0);
+            lobby_ext::GET_ACCESS_LEVEL_INFO_RESPONSE
+        }
+        lobby_ext::GET_SERVER_TIME => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i32);
+            w.i32(now).i32(0);
+            lobby_ext::GET_SERVER_TIME_RESPONSE
+        }
+        _ => return false,
+    };
+    conn.peer.send_app_plain(class::MESSAGE_CLASS_LOBBY_EXT, reply, &w.finish());
+    true
 }
 
 /// VersionServerResponse: `[message ID:21][version:56]`, no status.
