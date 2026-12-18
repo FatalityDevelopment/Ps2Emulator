@@ -30,16 +30,59 @@ const NAME: &str = "MLS";
 /// Players a default (server-hosted) game holds.
 const DEFAULT_GAME_MAX_PLAYERS: i32 = 24;
 
-/// SOCOM: Combined Assault's default games: a name and the stats its
-/// WorldReport carries for it (a header, then 8-byte map entries).
-/// Suppression Medley as the console made it (with Harvester added).
-const CA_DEFAULT_GAMES: &[(&str, &str)] = &[(
-    "Suppression Medley",
-    "4900007F000E0000640B067F070000006B0B067F07000000710B067F07000000720B067F07000000\
-     760B067F07000000770B067F070000007D0B067F070000007E0B067F07000000830B067F07000000\
-     840B067F07000000870B067F07000000880B067F070000008D0B067F07000000700B067F07000000\
-     920B067F07",
-)];
+/// SOCOM: Combined Assault's default games: a name, the game level (its
+/// game type table id: the medleys are 100..=106, and a level its table
+/// lacks, or a co-op one, keeps the game out of a multiplayer room's list),
+/// and the stats its WorldReport carries: `[49 00 00 7F 00][last:1][00 00]`
+/// then `[id:1][0B 06 7F 07 00 00 00]` per map. A medley's maps are the first
+/// 15 of its mode in the console's table order; Suppression's matches a game
+/// made in the console byte for byte.
+const CA_DEFAULT_GAMES: &[(&str, i32, &str)] = &[
+    (
+        "Suppression Medley",
+        100,
+        "4900007F000E0000640B067F070000006B0B067F07000000710B067F07000000720B067F07000000\
+         760B067F07000000770B067F070000007D0B067F070000007E0B067F07000000830B067F07000000\
+         840B067F07000000870B067F07000000880B067F070000008D0B067F07000000700B067F07000000\
+         920B067F07",
+    ),
+    (
+        "Breach Medley",
+        104,
+        "4900007F00060000680B067F07000000780B067F07000000850B067F07000000890B067F07000000\
+         8E0B067F070000009E0B067F07000000970B067F07",
+    ),
+    (
+        "Control Medley",
+        106,
+        "4900007F000A00006A0B067F070000006C0B067F07000000730B067F07000000790B067F07000000\
+         810B067F070000008A0B067F070000008F0B067F07000000940B067F070000009F0B067F07000000\
+         980B067F07000000A30B067F07",
+    ),
+    (
+        "Convoy Medley",
+        105,
+        "4900007F00030000690B067F070000006D0B067F07000000740B067F07000000800B067F07",
+    ),
+    (
+        "Demolition Medley",
+        103,
+        "4900007F00080000670B067F070000006E0B067F07000000750B067F070000007A0B067F07000000\
+         8B0B067F07000000950B067F07000000A00B067F07000000990B067F07000000A40B067F07",
+    ),
+    (
+        "Extraction Medley",
+        101,
+        "4900007F00070000650B067F070000007C0B067F07000000820B067F07000000860B067F07000000\
+         8C0B067F07000000910B067F07000000900B067F07000000A50B067F07",
+    ),
+    (
+        "Escort Medley",
+        102,
+        "4900007F00040000660B067F070000006F0B067F070000009A0B067F070000007B0B067F07000000\
+         A80B067F07",
+    ),
+];
 /// A player-made game whose DME world is gone is dropped after this.
 const ORPHAN_GAME_GRACE: Duration = Duration::from_secs(60);
 const RETAIL_LOBBY_VERSION: &str = "Medius Lobby Server Version 1.52.0019";
@@ -740,14 +783,14 @@ impl Mls {
         CA_DEFAULT_GAMES
             .iter()
             .enumerate()
-            .map(|(i, (name, stats))| Game {
+            .map(|(i, (name, level, stats))| Game {
                 game_id: room << 8 | (i as i32 + 2),
                 name: format!("{name}$~{}", channel.name),
                 app_id: channel.app_id,
                 lobby_channel_id: room,
                 min_players: 2,
                 max_players: 32,
-                game_level: 1,
+                game_level: *level,
                 generic_fields: [room, 1, 0, 0],
                 stats: (0..stats.len() / 2)
                     .filter_map(|i| u8::from_str_radix(&stats[2 * i..2 * i + 2], 16).ok())
@@ -1535,7 +1578,8 @@ mod tests {
 
     #[test]
     fn socom_ca_default_games_are_whole_map_entries() {
-        for (name, stats) in CA_DEFAULT_GAMES {
+        for (name, level, stats) in CA_DEFAULT_GAMES {
+            assert!((100..=106).contains(level), "{name}");
             assert!(stats.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
             // An 8-byte header, then 8-byte map entries (the last may end early).
             assert!(stats.len() / 2 > 8 && stats.len() / 2 <= 256, "{name}");
