@@ -71,12 +71,16 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The URIs SOCOM CA asks its index for (the names in its SVO code).
+/// The URIs SOCOM CA asks its index for: the names in its SVO code and
+/// in its menu scripts (`mailURI`, `messageBoardURI`).
 fn index(host: &str, port: u16) -> String {
     let base = format!("http://{host}:{port}{ROOT}");
     let uris = [
         ("URI", "homeURI", "home.jsp"),
         ("URI", "entryURI", "home.jsp"),
+        // The community menu's script looks these up before it opens.
+        ("URI", "mailURI", "mail/Mail_Inbox.jsp"),
+        ("URI", "messageBoardURI", "board/MessageBoard.jsp"),
         ("DATA", "loginEncryptedURI", "account/Account_Encrypted_Login_Submit.jsp"),
         ("DATA", "createGameURI", "game/Game_Create.jsp?gameMode=%d"),
         (
@@ -103,6 +107,7 @@ fn index(host: &str, port: u16) -> String {
             "ladder/Ladder_Forfeit_Submit.jsp?ladderMatchID=%d&amp;clanID=%d",
         ),
         ("DATA", "teamTourneyForfeitURI", "teamtourney/TeamTourney_ForfeitTeam_Submit.jsp"),
+        ("DATA", "teamTourneyMatchDataURI", "teamtourney/TeamTourney_MatchData.jsp?teamTourID=%d"),
         ("DATA", "downloadPatch", "download/patchDownload.jsp"),
     ];
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<XML>\r\n");
@@ -184,6 +189,7 @@ mod tests {
             xml.contains("name=\"homeURI\" value=\"http://10.0.0.2:80/SOCOMCA_SVML/home.jsp\"")
         );
         assert!(xml.contains("name=\"loginEncryptedURI\""));
+        assert!(xml.contains("name=\"mailURI\"") && xml.contains("name=\"messageBoardURI\""));
         assert!(xml.ends_with("<BROWSER_INIT name=\"init\" />\r\n</XML>"));
         assert!(is_svo("/SOCOMCA_SVML/index.jsp") && is_svo("/") && !is_svo("/stats"));
     }
