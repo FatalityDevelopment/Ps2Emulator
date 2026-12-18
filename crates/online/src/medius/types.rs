@@ -173,6 +173,9 @@ pub(crate) mod lobby {
     pub(crate) const GET_TOTAL_USERS_RESPONSE: u8 = 0xA2;
     pub(crate) const SET_LOCALIZATION_PARAMS: u8 = 0xA3;
     pub(crate) const SET_LOCALIZATION_PARAMS_RESPONSE: u8 = 0xA4;
+    /// MediusFileDownload: `[MediusFile:172][message ID:21][pad:3]`.
+    pub(crate) const FILE_DOWNLOAD: u8 = 0xAC;
+    pub(crate) const FILE_DOWNLOAD_RESPONSE: u8 = 0xAD;
     pub(crate) const FILE_LIST_FILES: u8 = 0xB2;
     pub(crate) const FILE_LIST_FILES_RESPONSE: u8 = 0xB3;
     pub(crate) const GET_IGNORE_LIST: u8 = 0xC0;
