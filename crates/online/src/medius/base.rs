@@ -191,6 +191,8 @@ pub(crate) struct ClientState {
     pub(crate) muis_message_id: Vec<u8>,
     pub(crate) muis_info_type: u32,
     pub(crate) muis_lobby_ext: bool,
+    /// The request was GetUniverseInformation (answered with a status list).
+    pub(crate) muis_status_list: bool,
     pub(crate) community_reached: bool,
     pub(crate) dme_world: Option<i32>,
     pub(crate) dme_index: Option<u16>,
@@ -224,6 +226,7 @@ impl Default for ClientState {
             muis_message_id: vec![0; width::MESSAGE_ID],
             muis_info_type: u32::MAX,
             muis_lobby_ext: true,
+            muis_status_list: false,
             community_reached: false,
             dme_world: None,
             dme_index: None,
@@ -543,6 +546,8 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
             }
         }
         rt::SERVER_CHEAT_QUERY => handler.on_cheat_response(conn, &packet.payload),
+        // A newer client answers SERVER_ECHO with one.
+        rt::SERVER_ECHO => {}
         rt::CLIENT_APP_BROADCAST
         | rt::CLIENT_APP_SINGLE
         | rt::CLIENT_APP_LIST

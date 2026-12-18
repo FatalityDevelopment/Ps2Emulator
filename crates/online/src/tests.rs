@@ -14,7 +14,7 @@ use crate::{
     medius::{
         io::{Reader, Writer, width},
         scert::{self, Packet, context, rc4, rsa},
-        types::{class, lobby, lobby_ext, rt, status},
+        types::{class, lobby, rt, status},
     },
 };
 
@@ -155,24 +155,27 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     console.expect(rt::SERVER_CONNECT_COMPLETE);
     console.expect(rt::SERVER_ECHO);
 
-    // GetUniverseInformation: [message ID:21][pad:3][filter: ID | NAME | DNS].
+    // GetUniverseInformation, as SOCOM CA sends it: [message ID:21][pad:3]
+    // [filter:4][character encoding:4][language:4].
     let id = [9u8; width::MESSAGE_ID];
-    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GET_UNIVERSE_EXTRA_INFO];
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY, lobby::GET_UNIVERSE_INFORMATION];
     request.extend_from_slice(&id);
     request.extend_from_slice(&[0, 0, 0]);
-    request.extend_from_slice(&0b111u32.to_le_bytes());
+    for field in [0x37Eu32, 2, 1] {
+        request.extend_from_slice(&field.to_le_bytes());
+    }
     console.write(&Packet::new(rt::CLIENT_APP_TOSERVER, request));
-    let reply = console.expect(rt::SERVER_APP);
-    assert_eq!(reply.payload[1], lobby_ext::UNIVERSE_STATUS_LIST_EXTRA_INFO_RESPONSE);
-    let entry = &reply.payload[2..];
-    assert_eq!(entry.len(), 24 + 4 + 4 + 128 + 128 + 4 + 4, "{entry:02X?}");
+    let entry = console.reply(lobby::UNIVERSE_STATUS_LIST_RESPONSE);
+    assert_eq!(entry.len(), 560, "the size SOCOM CA's handler consumes");
     assert_eq!(&entry[..21], &id, "the message ID is echoed");
     let mut r = Reader::new(&entry[24..]);
     assert_eq!(r.i32(), 0, "success");
-    assert_eq!(r.i32(), 1, "universe ID");
     assert_eq!(r.string(128), "Test Universe");
-    assert!(!r.string(128).is_empty(), "MAS's address");
+    assert!(r.string(128).parse::<std::net::Ipv4Addr>().is_ok(), "MAS's address");
     assert_eq!(r.i32(), i32::from(mas_port));
+    r.skip(256);
+    assert_eq!(r.i32(), 1, "up");
+    r.skip(8);
     assert_eq!(r.bytes(1), [1], "end of list");
     console.reply(lobby::UNIVERSE_NEWS_RESPONSE);
 
