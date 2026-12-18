@@ -147,7 +147,7 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     console.write(&Packet::new(rt::CLIENT_CONNECT_READY_REQUIRE, Vec::new()));
     let accept = console.expect(rt::SERVER_CONNECT_ACCEPT_TCP);
     assert_eq!(accept.payload.len(), 12, "[player:2][scert id:4][count:2][ip:4]");
-    console.write(&Packet::new(rt::CLIENT_CONNECT_READY_TCP, Vec::new()));
+    // SOCOM CA sends no CONNECT_READY_TCP; the server completes on its own.
     console.expect(rt::SERVER_CONNECT_COMPLETE);
     console.expect(rt::SERVER_ECHO);
 
