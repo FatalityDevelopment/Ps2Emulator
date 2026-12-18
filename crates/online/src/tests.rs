@@ -130,7 +130,7 @@ impl Console {
             }
             // Keepalives, and the DME's second CRYPTKEY_PEER, are not what we wait for.
             assert!(
-                matches!(packet.kind, rt::CLIENT_ECHO | rt::SERVER_CRYPTKEY_PEER),
+                matches!(packet.kind, rt::CLIENT_ECHO | rt::SERVER_ECHO | rt::SERVER_CRYPTKEY_PEER),
                 "unexpected message {:02X}",
                 packet.kind
             );
@@ -246,6 +246,26 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
     let require = console.expect(rt::SERVER_CONNECT_REQUIRE);
     let hash = require.hash.expect("encrypted under the session key");
     assert_eq!(hash[3] >> 5, context::CLIENT_SESSION, "the client context");
+    console.send(rt::CLIENT_CONNECT_READY_REQUIRE, vec![0]);
+    console.expect(rt::SERVER_CRYPTKEY_GAME);
+    console.expect(rt::SERVER_CONNECT_ACCEPT_TCP);
+    console.send(rt::CLIENT_CONNECT_READY_TCP, vec![0x0E, 0x01]);
+    console.expect(rt::SERVER_CONNECT_COMPLETE);
+
+    // The briefing rooms: ChannelList_ExtraInfo, [id:21][pad:1][page:2][size:2].
+    let id = [3u8; width::MESSAGE_ID];
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::CHANNEL_LIST_EXTRA_INFO];
+    request.extend_from_slice(&id);
+    request.extend_from_slice(&[0, 1, 0, 0xE7, 0x03]);
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    let rooms = crate::config::retail_rooms();
+    for (i, room) in rooms.iter().enumerate() {
+        let entry = console.reply(lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE);
+        assert_eq!(entry.len(), 132, "what SOCOM CA's callback copies");
+        assert_eq!(&entry[..21], &id);
+        assert_eq!(Reader::new(&entry[64..]).string(64), room.name);
+        assert_eq!(entry[128], u8::from(i == rooms.len() - 1), "end of list");
+    }
 
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
