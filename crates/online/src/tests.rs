@@ -58,6 +58,34 @@ impl Console {
         console
     }
 
+    /// Connects as SOCOM: Combined Assault does (v111): hello, a connect in
+    /// the clear with no key exchange, READY_REQUIRE and READY_TCP.
+    fn connect_v111(address: SocketAddr, app_id: i32) -> Self {
+        let socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut console = Self { socket, key: [0; 64], pending: Vec::new() };
+        console.write(&Packet::new(rt::CLIENT_HELLO, vec![0x6E, 0x00, 111, 0x00]));
+        console.expect(rt::SERVER_HELLO);
+        let mut connect = Writer::new();
+        connect.u32(1).i32(app_id).pad(64);
+        console.write(&Packet::new(rt::CLIENT_CONNECT_TCP, connect.finish()));
+        console.expect(rt::SERVER_CONNECT_REQUIRE);
+        console.write(&Packet::new(rt::CLIENT_CONNECT_READY_REQUIRE, Vec::new()));
+        console.expect(rt::SERVER_CRYPTKEY_GAME);
+        console.expect(rt::SERVER_CONNECT_ACCEPT_TCP);
+        console.write(&Packet::new(rt::CLIENT_CONNECT_READY_TCP, Vec::new()));
+        console.expect(rt::SERVER_CONNECT_COMPLETE);
+        console.expect(rt::SERVER_ECHO);
+        console
+    }
+
+    /// A Medius request in the clear (a v111 client without a session key).
+    fn medius_plain(&mut self, message_class: u8, kind: u8, body: &[u8]) {
+        let mut payload = vec![message_class, kind];
+        payload.extend_from_slice(body);
+        self.write(&Packet::new(rt::CLIENT_APP_TOSERVER, payload));
+    }
+
     fn write(&mut self, packet: &Packet) {
         self.socket.write_all(&packet.serialize()).unwrap();
     }
@@ -186,6 +214,49 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     assert_eq!(r.bytes(1), [1], "end of list");
     assert_eq!(entry.len(), 21 + 8 + 4 + 128 + 132 + 256 + 12 + 128 + 1);
     console.reply(lobby::UNIVERSE_NEWS_RESPONSE);
+
+    drop(online);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SOCOM: Combined Assault on MAS: the reply sizes its client consumes.
+#[test]
+fn a_v111_console_begins_a_session_on_mas() {
+    let dir = std::env::temp_dir().join(format!("ps2-online-v111-mas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = Config {
+        data_directory: dir.display().to_string(),
+        dnas_enabled: false,
+        ..Config::default()
+    };
+    let online = Online::start(config, Mode::Emulator).unwrap();
+    let mas = online.status().into_iter().find(|s| s.name == "MAS").and_then(|s| s.address);
+    let mut console = Console::connect_v111(mas.unwrap(), 20604);
+
+    // ExtendedSessionBegin: [message ID:21][...]; the reply is padded.
+    let id = [5u8; width::MESSAGE_ID];
+    let mut request = id.to_vec();
+    request.extend_from_slice(&[0; 21]);
+    console.medius_plain(
+        class::MESSAGE_CLASS_LOBBY_EXT,
+        lobby_ext::EXTENDED_SESSION_BEGIN_REQUEST,
+        &request,
+    );
+    let begin = console.reply(lobby::SESSION_BEGIN_RESPONSE);
+    assert_eq!(begin.len(), 48, "[id:21][pad:3][status:4][key:17][pad:3]");
+    assert_eq!(&begin[..21], &id);
+    assert_eq!(Reader::new(&begin[24..]).i32(), 0);
+    let key = Reader::new(&begin[28..]).string(width::SESSION_KEY);
+    assert_eq!(key.len(), 16);
+
+    // GetWorldSecurityLevel: [id:21][pad:3][session key:17][pad:3][world:4][app type:4].
+    let mut w = Writer::new();
+    w.bytes(&id).pad(3).string(&key, width::SESSION_KEY).pad(3).i32(9).i32(1);
+    console.medius_plain(class::MESSAGE_CLASS_LOBBY, lobby::GET_WORLD_SECURITY_LEVEL, &w.finish());
+    let level = console.reply(lobby::GET_WORLD_SECURITY_LEVEL_RESPONSE);
+    assert_eq!(level.len(), 40);
+    let mut r = Reader::new(&level[24..]);
+    assert_eq!((r.i32(), r.i32(), r.i32(), r.i32()), (0, 9, 1, 0));
 
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
