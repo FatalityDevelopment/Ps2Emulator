@@ -302,6 +302,9 @@ fn nat_patch_and_the_gateway_rules() {
     let services = online.services(gateway);
     assert_eq!(services.resolve("gate1.us.dnas.playstation.org"), Some(gateway));
     assert_eq!(services.resolve("socom2-prod.pdonline.scea.com"), Some(gateway));
+    // SOCOM: Combined Assault's Medius name.
+    assert_eq!(services.resolve("socomca.ps2.online.scea.com"), Some(gateway));
+    assert_eq!(services.resolve("notonline.scea.com"), None);
     assert_eq!(services.resolve("example.com"), None);
     assert_eq!(services.tcp.get(&80), Some(&address("Patch")));
     assert_eq!(services.tcp.get(&10071), Some(&address("MUIS")));

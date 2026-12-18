@@ -42,9 +42,7 @@ impl Handler for Muis {
             && kind == lobby_ext::GET_UNIVERSE_EXTRA_INFO)
             || (message_class == class::MESSAGE_CLASS_LOBBY && kind == lobby::GET_UNIVERSE);
         if !universe {
-            self.shared
-                .log
-                .debug(NAME, || format!("unhandled class {message_class} type {kind:#04X}"));
+            self.shared.log.info(NAME, format!("unhandled class {message_class} type {kind:#04X}"));
             return;
         }
         let mut r = Reader::new(body);

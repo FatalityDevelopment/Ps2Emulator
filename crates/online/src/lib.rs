@@ -471,8 +471,10 @@ impl Drop for Online {
 }
 
 /// The names consoles find the servers by, answered with `server`: the
-/// configured mappings, DNAS (or the external DNAS server) and Medius
-/// (`*.pdonline.scea.com`, which also serves the patch).
+/// configured mappings, DNAS (or the external DNAS server) and Medius:
+/// `*.pdonline.scea.com` (SOCOM II, which also serves the patch) and
+/// `*.online.scea.com` (later games: SOCOM CA asks for
+/// `socomca.ps2.online.scea.com`).
 fn name_rules(shared: &Shared, server: Ipv4Addr) -> ps2_net::Services {
     let mut services = ps2_net::Services::default();
     let config = &shared.config;
@@ -495,9 +497,14 @@ fn name_rules(shared: &Shared, server: Ipv4Addr) -> ps2_net::Services {
     } else {
         services.names.push(("dnas.playstation.org".into(), server));
     }
-    services.names.push(("pdonline.scea.com".into(), server));
+    for medius in MEDIUS_DOMAINS {
+        services.names.push((medius.into(), server));
+    }
     services
 }
+
+/// The domains the Medius servers are found under.
+const MEDIUS_DOMAINS: [&str; 2] = ["pdonline.scea.com", "online.scea.com"];
 
 /// The first IPv4 address `host` resolves to.
 fn resolve_host(host: &str) -> Option<Ipv4Addr> {
