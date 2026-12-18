@@ -107,6 +107,13 @@ pub(crate) fn lobby_ext_info(conn: &mut Conn, kind: u8, body: &[u8]) -> bool {
             w.i32(0);
             lobby_ext::GET_ACCESS_LEVEL_INFO_RESPONSE
         }
+        // Two SOCOM CA sends on the lobby whose replies are a status (28
+        // bytes) and a status and a word (32 bytes); it only needs success.
+        0x0B => 0x0C,
+        0x33 => {
+            w.i32(0);
+            0x34
+        }
         lobby_ext::GET_SERVER_TIME => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
