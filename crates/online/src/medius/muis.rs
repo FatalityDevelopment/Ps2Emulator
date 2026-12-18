@@ -117,7 +117,7 @@ impl Muis {
             let filter = conn.state.muis_info_type;
             if filter & info::SVO_URL != 0 {
                 let mut w = Writer::new();
-                w.bytes(&id[..21]).bytes(svo_url(shared).as_bytes()).u8(0);
+                w.bytes(&id[..21]).bytes(&counted_string(&svo_url(shared)));
                 conn.peer.send_app(
                     class::MESSAGE_CLASS_LOBBY_EXT,
                     lobby_ext::UNIVERSE_SVO_URL_RESPONSE,
@@ -185,6 +185,22 @@ mod info {
 }
 
 /// The SVO URL: the patch HTTP server's root.
+/// A string as SOCOM: Combined Assault's serializer reads one (EE
+/// 0x00827928): its length with the closing NUL, in one byte below 128 or
+/// as `[0x80 | high][low]`, then the bytes and the NUL.
+fn counted_string(text: &str) -> Vec<u8> {
+    let bytes = &text.as_bytes()[..text.len().min(0x7FFD)];
+    let length = bytes.len() + 1;
+    let mut out = if length < 0x80 {
+        vec![length as u8]
+    } else {
+        vec![0x80 | (length >> 8) as u8, length as u8]
+    };
+    out.extend_from_slice(bytes);
+    out.push(0);
+    out
+}
+
 fn svo_url(shared: &Shared) -> String {
     format!("http://{}:{}/", shared.server_ip, shared.config.patch_port)
 }
@@ -225,4 +241,16 @@ fn variable_information(shared: &Shared, id: &[u8], filter: u32) -> Vec<u8> {
     }
     w.u8(1);
     w.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counted_strings_carry_their_length() {
+        assert_eq!(super::counted_string("ab"), [3, b'a', b'b', 0]);
+        let long = "x".repeat(200);
+        let out = super::counted_string(&long);
+        assert_eq!(&out[..2], &[0x80, 201]);
+        assert_eq!(out.len(), 2 + 201);
+    }
 }

@@ -196,7 +196,9 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     // The SVO URL first, under the same message ID.
     let svo = console.reply(lobby_ext::UNIVERSE_SVO_URL_RESPONSE);
     assert_eq!(&svo[..21], &id);
-    assert!(svo[21..].starts_with(b"http://") && svo.ends_with(&[0]), "{svo:02X?}");
+    // A counted string: its length with the NUL, then the text.
+    assert_eq!(usize::from(svo[21]), svo.len() - 22, "{svo:02X?}");
+    assert!(svo[22..].starts_with(b"http://") && svo.ends_with(&[0]), "{svo:02X?}");
     // Then the variable information, packed, with the filter echoed.
     let entry = console.reply(lobby_ext::UNIVERSE_VARIABLE_INFORMATION_RESPONSE);
     assert_eq!(&entry[..21], &id, "the message ID is echoed");
