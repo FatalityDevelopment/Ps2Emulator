@@ -280,7 +280,9 @@ impl Mls {
     /// co-op twin of each, [`COOP_ROOM_OFFSET`] above it with generic field
     /// level 1. SOCOM: Combined Assault puts a room with a non-zero level on
     /// its co-op briefing screen and one with level 0 on the multiplayer one
-    /// (EE 0x005CC014); both screens send the same list request.
+    /// (EE 0x005CC014); both screens send the same list request. A twin is
+    /// named "<room> CO-OP": the console keeps its rooms by name (EE
+    /// 0x005CBC28), so a twin of the same name would replace its room.
     fn rooms_v111(&self, app_id: i32) -> Vec<Channel> {
         let rooms = self.rooms(app_id);
         let mut data = self.shared.store.lock();
@@ -288,7 +290,8 @@ impl Mls {
             .iter()
             .map(|room| {
                 let id = room.channel_id + COOP_ROOM_OFFSET;
-                let channel = data.channel_or_create(id, &room.name, app_id, room.max_players);
+                let name = format!("{} CO-OP", room.name);
+                let channel = data.channel_or_create(id, &name, app_id, room.max_players);
                 channel.security_level = room.security_level;
                 channel.password.clone_from(&room.password);
                 channel.generic_fields = room.generic_fields;
