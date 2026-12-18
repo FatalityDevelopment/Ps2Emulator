@@ -618,8 +618,20 @@ fn nat_patch_and_the_gateway_rules() {
         logo.contains("Content-Type: image/gif\r\n") && logo.contains("\r\n\r\nGIF89a"),
         "{logo}"
     );
+    let logo = get("/SOCOMCA_SVML/images/codedesigner-logo.tm2");
+    assert!(
+        logo.contains("Content-Type: image/tm2\r\n") && logo.contains("\r\n\r\nTIM2"),
+        "{logo}"
+    );
+    let progress = get("/SOCOMCA_SVML/download/patchDownload_Submit.jsp");
+    assert!(progress.contains("name=\"downloadProgressRect\""), "{progress}");
     let page = get("/SOCOMCA_SVML/download/patchDownload.jsp");
-    assert!(page.contains("<SOCOM_PLUGIN") && page.contains("name=\"download_patch\""), "{page}");
+    assert!(
+        page.contains("<SOCOM_PLUGIN name=\"socom\" type=\"DOWNLOAD\"")
+            && page.contains("name=\"download_patch\""),
+        "{page}"
+    );
+    assert!(page.contains("download/patchDownload_Submit.jsp"), "the progress page: {page}");
     assert!(page.contains("name=\"chatOutput\""), "the SOCOM plugin needs it: {page}");
     let patch = get("/SOCOMCA_SVML/download/TRIDENT0.ZDB");
     assert!(
@@ -628,7 +640,7 @@ fn nat_patch_and_the_gateway_rules() {
     );
     let home = get("/SOCOMCA_SVML/home.jsp");
     assert!(
-        home.contains("codedesigner-logo.gif") && home.contains("name=\"menuPatch\""),
+        home.contains("codedesigner-logo.tm2") && home.contains("name=\"menuPatch\""),
         "{home}"
     );
 

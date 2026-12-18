@@ -14,8 +14,18 @@ use crate::Shared;
 /// SOCOM: Combined Assault's AppId.
 const APP_ID: i32 = 20604;
 
-/// The logo on every page (white on transparent, 63x64).
-const LOGO: &[u8] = include_bytes!("../assets/codedesigner-logo.gif");
+/// The logo on every page, white on transparent: a 64x64 32-bit TIM2 (the
+/// PS2's own picture format, `image/tm2`) and a GIF (`image/gif`), the two
+/// picture types the game's SVO client takes.
+const LOGO_TM2: &[u8] = include_bytes!("../assets/codedesigner-logo.tm2");
+const LOGO_GIF: &[u8] = include_bytes!("../assets/codedesigner-logo.gif");
+
+/// The retail community's colours (`#AARRGGBB`, from its pages): the
+/// header, titles, body text and buttons.
+const HEADER_COLOR: &str = "#ff426478";
+const TITLE_COLOR: &str = "#ff95994B";
+const TEXT_COLOR: &str = "#d0f2e4b3";
+const BUTTON_COLOR: &str = "#ff506450";
 
 /// The patch's name: on the server, and on the memory card in
 /// `BASCUS-97545SOCOMCP`, where the game loads it from at boot.
@@ -70,7 +80,8 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
             svml(index(&base, patch_size(shared).is_some()))
         }
         _ if name.contains("login") => svml(login(shared, body)),
-        "codedesigner-logo.gif" => ("image/gif", LOGO.to_vec()),
+        "codedesigner-logo.tm2" => ("image/tm2", LOGO_TM2.to_vec()),
+        "codedesigner-logo.gif" => ("image/gif", LOGO_GIF.to_vec()),
         n if n.eq_ignore_ascii_case(PATCH_NAME) => {
             match std::fs::read(shared.config.svo_patch_path()) {
                 Ok(data) => ("application/octet-stream", data),
@@ -78,6 +89,7 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
             }
         }
         "patchdownload.jsp" => svml(patch(shared, &base)),
+        "patchdownload_submit.jsp" => svml(patch_progress()),
         "status.jsp" => svml(status(shared, &base)),
         "help.jsp" => svml(help(shared, &base)),
         _ => svml(home(shared, &base)),
@@ -200,56 +212,87 @@ fn patch_size(shared: &Shared) -> Option<u64> {
 /// The community menu: (button name, label, page).
 const MENU: [(&str, &str, &str); 4] = [
     ("menuHome", "HOME", "home.jsp"),
-    ("menuPatch", "PATCH DOWNLOAD", "download/patchDownload.jsp"),
+    ("menuPatch", "DOWNLOAD UPDATE", "download/patchDownload.jsp"),
     ("menuStatus", "SERVER STATUS", "status.jsp"),
     ("menuHelp", "HELP", "help.jsp"),
 ];
 
-/// A community page: the logo and title, the menu down the left, `heading`
-/// over a panel on the right holding `content`, and the footer.
-fn frame(shared: &Shared, base: &str, page_id: &str, heading: &str, content: &str) -> String {
-    let config = &shared.config;
-    let mut svml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n\
+/// The header every retail page has: the community's name at the top right
+/// and the page title under it on the left; here also the Code Designer
+/// logo and the server's name at the top left.
+fn header_svml(shared: &Shared, base: &str, page_id: &str, title: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\r\n<SVML>\r\n\
          <PAGEID name=\"{page_id}\"/>\r\n\
-         <IMAGE name=\"logo\" x=\"24\" y=\"8\" width=\"63\" height=\"64\" src=\"{base}images/codedesigner-logo.gif\"/>\r\n\
-         <TEXT name=\"title\" x=\"340\" y=\"22\" align=\"center\" class=\"TEXT1\">{}</TEXT>\r\n\
-         <TEXT name=\"subtitle\" x=\"340\" y=\"48\" align=\"center\" class=\"TEXT3\">SOCOM: COMBINED ASSAULT ONLINE COMMUNITY</TEXT>\r\n",
-        escape(&config.universe_name),
-    );
+         <IMAGE name=\"logo\" id=\"1\" x=\"20\" y=\"4\" width=\"64\" height=\"64\" download=\"pre\" \
+         src=\"{base}images/codedesigner-logo.tm2\"/>\r\n\
+         <TEXT name=\"server\" x=\"92\" y=\"22\" align=\"left\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\" \
+         class=\"TEXT1\">{}</TEXT>\r\n\
+         <TEXT name=\"title\" x=\"620\" y=\"40\" align=\"right\" fontSize=\"11\" textColor=\"{HEADER_COLOR}\">\
+         SOCOM: Combined Assault Online Community</TEXT>\r\n\
+         <TEXT name=\"pageTitle\" x=\"25\" y=\"78\" align=\"left\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\" \
+         class=\"TEXT1\">{}</TEXT>\r\n",
+        escape(&shared.config.universe_name.to_uppercase()),
+        escape(title),
+    )
+}
+
+/// Button hints along the bottom, as the retail pages show them: `¦` is
+/// the X button's glyph in the game's font, `¬` Triangle's.
+fn hints(hints: &[(u32, &str)]) -> String {
+    hints
+        .iter()
+        .map(|(x, text)| {
+            format!(
+                "<TEXT name=\"hint\" x=\"{x}\" y=\"420\" align=\"left\" fontSize=\"12\" \
+                 textColor=\"{TITLE_COLOR}\" class=\"TEXT1\">{}</TEXT>\r\n",
+                escape(text)
+            )
+        })
+        .collect()
+}
+
+/// A community page: the header, the menu down the left, `content` in the
+/// framed panel on the right, who is online, and the button hints. Triangle
+/// goes back to the home page (or, from home, leaves the community).
+fn frame(shared: &Shared, base: &str, page_id: &str, title: &str, content: &str) -> String {
+    let mut svml = header_svml(shared, base, page_id, title);
     for (i, (name, label, path)) in MENU.iter().enumerate() {
         let up = MENU[(i + MENU.len() - 1) % MENU.len()].0;
         let down = MENU[(i + 1) % MENU.len()].0;
         let selectable = if i == 0 { "default" } else { "true" };
         svml += &format!(
-            "<BUTTON name=\"{name}\" x=\"24\" y=\"{}\" width=\"170\" height=\"28\" align=\"center\" \
-             class=\"BUTTON1\" selectable=\"{selectable}\" up=\"{up}\" down=\"{down}\" right=\"content\" \
+            "<BUTTON name=\"{name}\" x=\"25\" y=\"{}\" width=\"160\" height=\"20\" align=\"center\" \
+             class=\"BUTTON3\" fontSize=\"10\" textColor=\"{BUTTON_COLOR}\" highlightTextColor=\"{TEXT_COLOR}\" \
+             selectable=\"{selectable}\" up=\"{up}\" down=\"{down}\" right=\"content\" \
              href=\"{base}{path}\">{label}</BUTTON>\r\n",
-            96 + 40 * i,
+            112 + 30 * i,
         );
     }
     let (players, games) = {
         let data = shared.store.lock();
         (data.presence.len(), data.games(APP_ID).count())
     };
+    let back = if page_id == "pageID_Home" { String::new() } else { format!("{base}home.jsp") };
     svml += &format!(
-        "<RECTANGLE name=\"panel\" x=\"210\" y=\"84\" width=\"406\" height=\"310\" zValue=\"200000.0\" class=\"RECT1\"/>\r\n\
-         <TEXT name=\"heading\" x=\"226\" y=\"96\" class=\"TEXT2\">{}</TEXT>\r\n\
+        "<RECTANGLE name=\"panel\" x=\"200\" y=\"104\" width=\"420\" height=\"290\" lineThickness=\"2\" \
+         lineColor=\"{BUTTON_COLOR}\" fillColor=\"#40000000\" rectType=\"SV_RECT_TYPE_90_CORNERS\"/>\r\n\
          {content}\
-         <TEXT name=\"footer\" x=\"320\" y=\"408\" align=\"center\" class=\"TEXT3\">\
-         Players online: {players}   Games: {games}   |   Code Designer PS2 Multiplayer</TEXT>\r\n\
-         </SVML>",
-        escape(heading),
+         <TEXT name=\"online\" x=\"25\" y=\"380\" align=\"left\" fontSize=\"10\" textColor=\"{TEXT_COLOR}\">\
+         {players} online, {games} games</TEXT>\r\n\
+         <QUICKLINK name=\"back\" button=\"SV_PAD_BACK\" href=\"{back}\"/>\r\n"
     );
+    svml += &hints(&[(330, "\u{a6} SELECT"), (500, "\u{ac} BACK")]);
+    svml += "</SVML>";
     svml
 }
 
-/// A read-only text panel inside the frame, named `name`; `nav` is its
-/// pad navigation (`left="..."` and so on).
+/// The text in the panel, named `name`; `nav` is its pad navigation.
 fn text_panel(name: &str, text: &str, height: u32, nav: &str) -> String {
     format!(
-        "<TEXTAREA name=\"{name}\" x=\"226\" y=\"124\" width=\"374\" height=\"{height}\" \
-         class=\"TEXTAREA1\" readonly=\"true\" selectable=\"true\" {nav}>{}</TEXTAREA>\r\n",
+        "<TEXTAREA name=\"{name}\" x=\"212\" y=\"116\" width=\"396\" height=\"{height}\" fontSize=\"10\" \
+         textColor=\"{TEXT_COLOR}\" lineSpacing=\"14\" readonly=\"true\" selectable=\"true\" blinkCursor=\"false\" \
+         leftPadValue=\"0\" topPadValue=\"0\" {nav}>{}</TEXTAREA>\r\n",
         escape(text)
     )
 }
@@ -264,40 +307,62 @@ fn home(shared: &Shared, base: &str) -> String {
         base,
         "pageID_Home",
         "SERVER NEWS",
-        &text_panel("content", news, 254, "left=\"menuHome\""),
+        &text_panel("content", news, 266, "left=\"menuHome\""),
     )
 }
 
-/// The patch page: what the patch is and a button that installs it (the
-/// SOCOM plugin handles `download_patch`; it needs a `chatOutput` text area
-/// on the page, EE 0x006C4FF0).
+/// The patch page, after the retail one: what the update is, and DOWNLOAD
+/// UPDATE NOW, the button the game's SOCOM plugin (type DOWNLOAD) acts on:
+/// it downloads what SOCOMCA_PATCH names to the memory card while the
+/// button's page shows the progress.
 fn patch(shared: &Shared, base: &str) -> String {
     let content = match patch_size(shared) {
         Some(size) => {
             let text = format!(
-                "The SOCOM: Combined Assault update ({PATCH_NAME}, {} KB).\n\n\
-                 Press DOWNLOAD PATCH to save it to the memory card in slot 1 \
-                 (BASCUS-97545SOCOMCP). The game restarts once it is installed \
-                 and loads the update every time it starts.",
+                "A SOCOM: Combined Assault update is available ({PATCH_NAME}, {} KB). Download it and save \
+                 it to your Memory Card (8MB) (for PlayStation\u{ae}2) in slot 1; the game restarts \
+                 once it is saved and loads the update every time it starts.",
                 size.div_ceil(1024)
             );
             format!(
-                "{}<SOCOM_PLUGIN name=\"socom\"/>\r\n{}\
-                 <BUTTON name=\"download_patch\" x=\"313\" y=\"346\" width=\"200\" height=\"28\" \
-                 align=\"center\" class=\"BUTTON1\" selectable=\"true\" up=\"chatOutput\" left=\"menuPatch\" \
-                 href=\"\">DOWNLOAD PATCH</BUTTON>\r\n",
+                "{}{}\
+                 <BUTTON name=\"download_patch\" x=\"285\" y=\"300\" width=\"250\" height=\"20\" align=\"center\" \
+                 class=\"BUTTON3\" fontSize=\"10\" textColor=\"{BUTTON_COLOR}\" highlightTextColor=\"{TEXT_COLOR}\" \
+                 selectable=\"true\" up=\"chatOutput\" left=\"menuPatch\" \
+                 href=\"{base}download/patchDownload_Submit.jsp\">DOWNLOAD UPDATE NOW</BUTTON>\r\n\
+                 <SOCOM_PLUGIN name=\"socom\" type=\"DOWNLOAD\" />\r\n",
                 patch_data(base),
-                text_panel("chatOutput", &text, 206, "left=\"menuPatch\" down=\"download_patch\""),
+                text_panel("chatOutput", &text, 160, "left=\"menuPatch\" down=\"download_patch\""),
             )
         }
         None => text_panel(
             "content",
-            "This server has no patch to offer: the game is up to date.",
-            254,
+            "This server has no update to offer: the game is up to date.",
+            266,
             "left=\"menuPatch\"",
         ),
     };
-    frame(shared, base, "pageID_Patch", "PATCH DOWNLOAD", &content)
+    frame(shared, base, "pageID_Patch", "DOWNLOAD UPDATE", &content)
+}
+
+/// The page DOWNLOAD UPDATE NOW opens while the update downloads: the
+/// retail one, whose `downloadProgress` text and `downloadProgressRect` the
+/// game's download manager fills in.
+fn patch_progress() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\r\n<SVML>\r\n\
+         <TEXT name=\"title\" x=\"620\" y=\"40\" align=\"right\" fontSize=\"11\" textColor=\"{HEADER_COLOR}\">\
+         SOCOM: Combined Assault Online Community</TEXT>\r\n\
+         <TEXT name=\"pageTitle\" x=\"25\" y=\"70\" align=\"left\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\" \
+         class=\"TEXT1\">DOWNLOAD UPDATE</TEXT>\r\n\
+         <TEXT name=\"toolTipText\" x=\"25\" y=\"95\" align=\"left\" fontSize=\"10\" textColor=\"{TEXT_COLOR}\"> </TEXT>\r\n\
+         <TEXT name=\"downloadProgress\" x=\"320\" y=\"120\" align=\"center\" fontSize=\"12\" \
+         textColor=\"{TEXT_COLOR}\">Downloading</TEXT>\r\n\
+         <RECTANGLE name=\"downloadProgressRect\" x=\"225\" y=\"170\" width=\"200\" height=\"30\" lineThickness=\"2\" \
+         lineColor=\"{BUTTON_COLOR}\" fillColor=\"{TEXT_COLOR}\" rectType=\"SV_RECT_TYPE_90_CORNERS\"/>\r\n\
+         <QUICKLINK name=\"back\" button=\"SV_PAD_BACK\" href=\"\"/>\r\n\
+         </SVML>"
+    )
 }
 
 /// Server status: the universe and what is going on in it.
@@ -309,10 +374,13 @@ fn status(shared: &Shared, base: &str) -> String {
     };
     let text = format!(
         "Universe: {}\n{}\n\nPlayers online: {players}\nGames open: {games}\nBriefing rooms: {rooms}\n\n\
-         Patch: {}\nServer: ps2-online {}",
+         Update: {}\nServer: ps2-online {}",
         config.universe_name,
         config.universe_description,
-        if patch_size(shared).is_some() { "available" } else { "none" },
+        match patch_size(shared) {
+            Some(size) => format!("{PATCH_NAME}, {} KB", size.div_ceil(1024)),
+            None => "none".into(),
+        },
         env!("CARGO_PKG_VERSION"),
     );
     frame(
@@ -320,22 +388,22 @@ fn status(shared: &Shared, base: &str) -> String {
         base,
         "pageID_Status",
         "SERVER STATUS",
-        &text_panel("content", &text, 254, "left=\"menuStatus\""),
+        &text_panel("content", &text, 266, "left=\"menuStatus\""),
     )
 }
 
 /// Help: getting around and getting patched.
 fn help(shared: &Shared, base: &str) -> String {
-    let text = "Use the menu on the left to move around the community; press X to open a page and \
-                Triangle to go back.\n\nPATCH DOWNLOAD installs the latest SOCOM: Combined Assault \
-                update on your memory card. Briefing rooms, games and chat are in the online lobby; \
-                co-op rooms end in CO-OP.\n\nThis is a community-run server, powered by Code Designer.";
+    let text = "Use the menu on the left to move around the community: X opens a page, Triangle goes back.\n\n\
+                DOWNLOAD UPDATE installs the latest SOCOM: Combined Assault update on your memory card.\n\n\
+                Briefing rooms, games and chat are in the online lobby; co-op rooms end in CO-OP.\n\n\
+                This is a community-run server, powered by Code Designer.";
     frame(
         shared,
         base,
         "pageID_Help",
         "HELP",
-        &text_panel("content", text, 254, "left=\"menuHelp\""),
+        &text_panel("content", text, 266, "left=\"menuHelp\""),
     )
 }
 
