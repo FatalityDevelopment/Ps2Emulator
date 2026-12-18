@@ -270,7 +270,8 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
         let world = Reader::new(&entry[28..]).i32();
         assert_eq!(world, room.world_id + if coop { 0x1000 } else { 0 });
         assert_eq!(Reader::new(&entry[56..]).i32(), i32::from(coop), "generic field level");
-        assert_eq!(Reader::new(&entry[64..]).string(64), room.name);
+        let name = if coop { format!("{} CO-OP", room.name) } else { room.name.clone() };
+        assert_eq!(Reader::new(&entry[64..]).string(64), name, "names the console tells apart");
         assert_eq!(entry[128], u8::from(i == total - 1), "end of list");
     }
 
