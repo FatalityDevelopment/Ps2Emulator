@@ -91,6 +91,9 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         "patchdownload.jsp" => svml(patch(shared, &base)),
         "patchdownload_submit.jsp" => svml(patch_progress()),
         "status.jsp" => svml(status(shared, &base)),
+        "players_online.jsp" => svml(players_online(shared, &base)),
+        "players.jsp" => svml(players(shared, &base)),
+        "clans.jsp" => svml(clans(shared, &base)),
         "help.jsp" => svml(help(shared, &base)),
         _ => svml(home(shared, &base)),
     };
@@ -209,42 +212,73 @@ fn patch_size(shared: &Shared) -> Option<u64> {
         .map(|m| m.len())
 }
 
-/// The community menu: (button name, label, page).
-const MENU: [(&str, &str, &str); 4] = [
-    ("menuHome", "HOME", "home.jsp"),
-    ("menuPatch", "DOWNLOAD UPDATE", "download/patchDownload.jsp"),
-    ("menuStatus", "SERVER STATUS", "status.jsp"),
-    ("menuHelp", "HELP", "help.jsp"),
+/// The home page's menu: (button name, label, tooltip, page).
+const MENU: [(&str, &str, &str, &str); 6] = [
+    ("online", "Players Online", "Who is online, and where", "players_online.jsp"),
+    ("players", "Player List", "Every player on this server", "players.jsp"),
+    ("clans", "Clans", "The clans on this server", "clans.jsp"),
+    (
+        "update",
+        "Download Update",
+        "Get the latest SOCOM: Combined Assault update",
+        "download/patchDownload.jsp",
+    ),
+    ("status", "Server Status", "This server and what is going on in it", "status.jsp"),
+    ("help", "Help", "Getting around the community", "help.jsp"),
 ];
 
-/// The header every retail page has: the community's name at the top right
-/// and the page title under it on the left; here also the Code Designer
-/// logo and the server's name at the top left.
+/// The top of every retail page: the community's name at the top right,
+/// the page title and the tooltip line under it; here also the Code
+/// Designer logo and the server's name at the top left.
 fn header_svml(shared: &Shared, base: &str, page_id: &str, title: &str) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\r\n<SVML>\r\n\
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n\
          <PAGEID name=\"{page_id}\"/>\r\n\
-         <IMAGE name=\"logo\" id=\"1\" x=\"20\" y=\"4\" width=\"64\" height=\"64\" download=\"pre\" \
+         <IMAGE name=\"logo\" id=\"1\" x=\"25\" y=\"2\" width=\"64\" height=\"64\" download=\"pre\" \
          src=\"{base}images/codedesigner-logo.tm2\"/>\r\n\
-         <TEXT name=\"server\" x=\"92\" y=\"22\" align=\"left\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\" \
-         class=\"TEXT1\">{}</TEXT>\r\n\
+         <TEXT name=\"server\" x=\"620\" y=\"20\" align=\"right\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\">{}</TEXT>\r\n\
          <TEXT name=\"title\" x=\"620\" y=\"40\" align=\"right\" fontSize=\"11\" textColor=\"{HEADER_COLOR}\">\
          SOCOM: Combined Assault Online Community</TEXT>\r\n\
-         <TEXT name=\"pageTitle\" x=\"25\" y=\"78\" align=\"left\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\" \
-         class=\"TEXT1\">{}</TEXT>\r\n",
+         <TEXT name=\"pageTitle\" x=\"25\" y=\"70\" align=\"left\" fontSize=\"12\" textColor=\"{TITLE_COLOR}\">{}</TEXT>\r\n\
+         <TEXT name=\"toolTipText\" x=\"25\" y=\"95\" align=\"left\" fontSize=\"10\" textColor=\"{TEXT_COLOR}\"> </TEXT>\r\n",
         escape(&shared.config.universe_name.to_uppercase()),
         escape(title),
     )
 }
 
-/// Button hints along the bottom, as the retail pages show them: `¦` is
-/// the X button's glyph in the game's font, `¬` Triangle's.
+/// The bottom of every retail page: the lobby chat box the SOCOM plugin
+/// (type CHAT_LOBBY) runs, Circle to chat, Square to the home page, and the
+/// button hints (`·` Circle, `¦` X, `¬` Triangle, `´` Square in the
+/// game's font).
+fn footer_svml(base: &str) -> String {
+    format!(
+        "<TEXTAREA name=\"chatOutput\" x=\"25\" y=\"355\" width=\"590\" height=\"50\" fontSize=\"10\" \
+         lineSpacing=\"15.0\" linesVisible=\"3\" maxLength=\"1500\" readonly=\"true\" textColor=\"{BUTTON_COLOR}\" \
+         highlightTextColor=\"{TEXT_COLOR}\" lineColor=\"{BUTTON_COLOR}\" fillColor=\"#ff222222\" blinkCursor=\"true\" \
+         selectable=\"false\" class=\"chat\" leftPadValue=\"200\" topPadValue=\"5\"></TEXTAREA>\r\n\
+         <INPUT type=\"text\" name=\"chatInput\" selectable=\"false\" value=\"enter chat text\" x=\"25\" y=\"370\" \
+         width=\"550\" visible=\"false\" height=\"23\" fillColor=\"#ff222222\" maxLength=\"32\"/>\r\n\
+         <SOCOM_PLUGIN name=\"socom\" type=\"CHAT_LOBBY\" chatBoxMinY=\"70\" chatBoxMaxY=\"300\" chatBoxMaxHeight=\"180\" \
+         chatBoxBottomY=\"400\" chatBoxMaxInputH=\"23\" textColor=\"{TEXT_COLOR}\" />\r\n\
+         <QUICKLINK name=\"circleButton\" button=\"SV_PAD_CIRCLE\" href=\"\" />\r\n\
+         <QUICKLINK name=\"squareButton\" button=\"SV_PAD_SQUARE\" href=\"{base}home.jsp\" />\r\n{}\
+         </SVML>",
+        hints(&[
+            (210, "\u{b7} CHAT"),
+            (310, "\u{a6} SELECT"),
+            (430, "\u{ac} BACK"),
+            (530, "\u{b4} MAIN")
+        ])
+    )
+}
+
+/// Button hints along the bottom.
 fn hints(hints: &[(u32, &str)]) -> String {
     hints
         .iter()
         .map(|(x, text)| {
             format!(
-                "<TEXT name=\"hint\" x=\"{x}\" y=\"420\" align=\"left\" fontSize=\"12\" \
+                "<TEXT name=\"text\" x=\"{x}\" y=\"420\" align=\"left\" fontSize=\"12\" \
                  textColor=\"{TITLE_COLOR}\" class=\"TEXT1\">{}</TEXT>\r\n",
                 escape(text)
             )
@@ -252,62 +286,203 @@ fn hints(hints: &[(u32, &str)]) -> String {
         .collect()
 }
 
-/// A community page: the header, the menu down the left, `content` in the
-/// framed panel on the right, who is online, and the button hints. Triangle
-/// goes back to the home page (or, from home, leaves the community).
-fn frame(shared: &Shared, base: &str, page_id: &str, title: &str, content: &str) -> String {
-    let mut svml = header_svml(shared, base, page_id, title);
-    for (i, (name, label, path)) in MENU.iter().enumerate() {
-        let up = MENU[(i + MENU.len() - 1) % MENU.len()].0;
-        let down = MENU[(i + 1) % MENU.len()].0;
-        let selectable = if i == 0 { "default" } else { "true" };
-        svml += &format!(
-            "<BUTTON name=\"{name}\" x=\"25\" y=\"{}\" width=\"160\" height=\"20\" align=\"center\" \
-             class=\"BUTTON3\" fontSize=\"10\" textColor=\"{BUTTON_COLOR}\" highlightTextColor=\"{TEXT_COLOR}\" \
-             selectable=\"{selectable}\" up=\"{up}\" down=\"{down}\" right=\"content\" \
-             href=\"{base}{path}\">{label}</BUTTON>\r\n",
-            112 + 30 * i,
-        );
-    }
-    let (players, games) = {
-        let data = shared.store.lock();
-        (data.presence.len(), data.games(APP_ID).count())
-    };
-    let back = if page_id == "pageID_Home" { String::new() } else { format!("{base}home.jsp") };
-    svml += &format!(
-        "<RECTANGLE name=\"panel\" x=\"200\" y=\"104\" width=\"420\" height=\"290\" lineThickness=\"2\" \
-         lineColor=\"{BUTTON_COLOR}\" fillColor=\"#40000000\" rectType=\"SV_RECT_TYPE_90_CORNERS\"/>\r\n\
-         {content}\
-         <TEXT name=\"online\" x=\"25\" y=\"380\" align=\"left\" fontSize=\"10\" textColor=\"{TEXT_COLOR}\">\
-         {players} online, {games} games</TEXT>\r\n\
-         <QUICKLINK name=\"back\" button=\"SV_PAD_BACK\" href=\"{back}\"/>\r\n"
-    );
-    svml += &hints(&[(330, "\u{a6} SELECT"), (500, "\u{ac} BACK")]);
-    svml += "</SVML>";
-    svml
+/// A retail menu button: left-aligned, `BUTTON1`, with a tooltip.
+fn menu_button(
+    name: &str,
+    y: u32,
+    up: &str,
+    down: &str,
+    tip: &str,
+    href: &str,
+    label: &str,
+) -> String {
+    format!(
+        "<BUTTON name=\"{name}\" x=\"25\" y=\"{y}\" width=\"225\" height=\"20\" fontSize=\"10\" \
+         textColor=\"{BUTTON_COLOR}\" highlightTextColor=\"{TEXT_COLOR}\" toolTip=\"{}\" toolTipTagName=\"toolTipText\" \
+         align=\"left\" class=\"BUTTON1\" up=\"{up}\" down=\"{down}\" href=\"{href}\">{}</BUTTON>\r\n",
+        escape(tip),
+        escape(label),
+    )
 }
 
-/// The text in the panel, named `name`; `nav` is its pad navigation.
-fn text_panel(name: &str, text: &str, height: u32, nav: &str) -> String {
+/// Text on a page, `x`, `y`, `width` by `height`.
+fn text_box(name: &str, (x, y, width, height): (u32, u32, u32, u32), text: &str) -> String {
     format!(
-        "<TEXTAREA name=\"{name}\" x=\"212\" y=\"116\" width=\"396\" height=\"{height}\" fontSize=\"10\" \
-         textColor=\"{TEXT_COLOR}\" lineSpacing=\"14\" readonly=\"true\" selectable=\"true\" blinkCursor=\"false\" \
-         leftPadValue=\"0\" topPadValue=\"0\" {nav}>{}</TEXTAREA>\r\n",
+        "<TEXTAREA name=\"{name}\" x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" fontSize=\"10\" \
+         textColor=\"{TEXT_COLOR}\" lineSpacing=\"14\" readonly=\"true\" selectable=\"false\" blinkCursor=\"false\" \
+         scrollBarWidth=\"0\" scrollBarHeight=\"0\" leftPadValue=\"0\" topPadValue=\"0\">{}</TEXTAREA>\r\n",
         escape(text)
     )
 }
 
-/// The community home page: the universe's news.
+/// A plain page: the header, `content`, the footer.
+fn page_svml(shared: &Shared, base: &str, page_id: &str, title: &str, content: &str) -> String {
+    header_svml(shared, base, page_id, title) + content + &footer_svml(base)
+}
+
+/// A retail leaderboard-style grid: `columns` (label, width, align) over
+/// `rows` of cells.
+fn grid(columns: &[(&str, u32, &str)], rows: &[Vec<String>], tip: &str) -> String {
+    let mut svml = format!(
+        "<GRID name=\"grid1\" x=\"25\" y=\"115\" numCols=\"{n}\" numVisRows=\"10\" numTotalRows=\"{rows}\" \
+         numVisCols=\"{n}\" numLockedCols=\"1\" colWidth=\"75\" rowHeight=\"19\" cellFontSize=\"9\" \
+         scrollbarClass=\"myScrollbar\" verticalScrollbarWidth=\"10\" horizontalScrollbarHeight=\"10\" \
+         textColor=\"{BUTTON_COLOR}\" highlightTextColor=\"{TEXT_COLOR}\" toolTipTagName=\"toolTipText\" \
+         toolTip=\"{}\" GridIsModal=\"true\" borderWidth=\"1\" borderHeight=\"1\" borderLineColor=\"{BUTTON_COLOR}\" \
+         borderFillColor=\"#00000000\" borderHighlightLineColor=\"{TITLE_COLOR}\" borderHighlightFillColor=\"#00000000\">\r\n\
+         <COLUMNS height=\"20\" fontSize=\"9\" textColor=\"#ff708C70\" highlightTextColor=\"{TEXT_COLOR}\" \
+         lineColor=\"{BUTTON_COLOR}\" highlightLineColor=\"{TEXT_COLOR}\" fillColor=\"#00000000\" \
+         highlightFillColor=\"#00000000\">\r\n",
+        escape(tip),
+        n = columns.len(),
+        rows = rows.len().max(1),
+    );
+    for (label, width, align) in columns {
+        svml += &format!(
+            "<COLUMN colWidth=\"{width}\" align=\"{align}\">{}</COLUMN>\r\n",
+            escape(label)
+        );
+    }
+    svml += "</COLUMNS>\r\n<ROWS>\r\n";
+    for row in rows {
+        svml += "<ROW>";
+        for cell in row {
+            svml += &format!("<CELL>{}</CELL>", escape(cell));
+        }
+        svml += "</ROW>\r\n";
+    }
+    svml += "</ROWS>\r\n</GRID>\r\n";
+    svml
+}
+
+/// A grid page with a count line under the grid, or `empty` when there
+/// are no rows.
+fn grid_page(
+    shared: &Shared,
+    base: &str,
+    (page_id, title): (&str, &str),
+    columns: &[(&str, u32, &str)],
+    rows: &[Vec<String>],
+    (tip, noun, empty): (&str, &str, &str),
+) -> String {
+    let content = if rows.is_empty() {
+        text_box("content", (25, 120, 590, 200), empty)
+    } else {
+        grid(columns, rows, tip)
+            + &format!(
+                "<TEXT name=\"text\" x=\"320\" y=\"336\" align=\"center\" fontSize=\"10\" \
+                 textColor=\"{BUTTON_COLOR}\">{} {noun}</TEXT>\r\n",
+                rows.len()
+            )
+    };
+    page_svml(shared, base, page_id, title, &content)
+}
+
+/// The community home page, as the retail menus are laid out: the menu
+/// down the left, the server's news on the right.
 fn home(shared: &Shared, base: &str) -> String {
+    let mut content = String::new();
+    for (i, (name, label, tip, path)) in MENU.iter().enumerate() {
+        let up = MENU[(i + MENU.len() - 1) % MENU.len()].0;
+        let down = MENU[(i + 1) % MENU.len()].0;
+        content +=
+            &menu_button(name, 120 + 25 * i as u32, up, down, tip, &format!("{base}{path}"), label);
+    }
     let news = shared.config.universe_news.trim();
     let news =
         if news.is_empty() { "Welcome to the Code Designer PS2 Multiplayer server." } else { news };
-    frame(
+    content += "<TEXT name=\"newsTitle\" x=\"280\" y=\"120\" align=\"left\" fontSize=\"10\" \
+                textColor=\"#ff708C70\">SERVER NEWS</TEXT>\r\n";
+    content += &text_box("news", (280, 140, 335, 200), news);
+    page_svml(shared, base, "pageID_Home", "MAIN MENU", &content)
+}
+
+/// Who is online and where: in a briefing room, or in a game.
+fn players_online(shared: &Shared, base: &str) -> String {
+    let rows: Vec<Vec<String>> = {
+        let data = shared.store.lock();
+        let mut rows: Vec<Vec<String>> = data
+            .presence
+            .iter()
+            .filter_map(|(id, presence)| {
+                let name = data.accounts.get(id)?.account_name.clone();
+                let (status, place) = if presence.status == crate::medius::store::IN_GAME_WORLD {
+                    (
+                        "In game",
+                        presence.game_name.split("$~").next().unwrap_or_default().to_owned(),
+                    )
+                } else if presence.lobby_name.is_empty() {
+                    ("Online", String::new())
+                } else {
+                    ("In lobby", presence.lobby_name.clone())
+                };
+                Some(vec![name, status.to_owned(), place])
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    grid_page(
         shared,
         base,
-        "pageID_Home",
-        "SERVER NEWS",
-        &text_panel("content", news, 266, "left=\"menuHome\""),
+        ("pageID_PlayersOnline", "PLAYERS ONLINE"),
+        &[("Player", 190, "left"), ("Status", 120, "center"), ("Where", 270, "left")],
+        &rows,
+        ("Players on this server now", "online", "Nobody else is online right now."),
+    )
+}
+
+/// Every account on the server, with its clan.
+fn players(shared: &Shared, base: &str) -> String {
+    let rows: Vec<Vec<String>> = {
+        let data = shared.store.lock();
+        let mut accounts: Vec<_> = data.accounts.values().filter(|a| !a.is_banned).collect();
+        accounts.sort_by_key(|a| a.account_name.to_ascii_lowercase());
+        accounts
+            .into_iter()
+            .map(|a| {
+                let clan =
+                    data.clans.get(&a.clan_id).map(|c| c.clan_name.clone()).unwrap_or_default();
+                let online = if data.presence.contains_key(&a.account_id) { "Online" } else { "" };
+                vec![a.account_name.clone(), clan, online.to_owned()]
+            })
+            .collect()
+    };
+    grid_page(
+        shared,
+        base,
+        ("pageID_Players", "PLAYER LIST"),
+        &[("Player", 220, "left"), ("Clan", 240, "left"), ("", 120, "center")],
+        &rows,
+        ("Every player on this server", "players", "No players yet."),
+    )
+}
+
+/// The clans: name, leader and size.
+fn clans(shared: &Shared, base: &str) -> String {
+    let rows: Vec<Vec<String>> = {
+        let data = shared.store.lock();
+        let mut clans: Vec<_> = data.clans.values().filter(|c| c.status == 0).collect();
+        clans.sort_by_key(|c| c.clan_name.to_ascii_lowercase());
+        clans
+            .into_iter()
+            .map(|c| {
+                let leader = data
+                    .accounts
+                    .get(&c.leader_account_id)
+                    .map(|a| a.account_name.clone())
+                    .unwrap_or_default();
+                vec![c.clan_name.clone(), leader, c.members.len().to_string()]
+            })
+            .collect()
+    };
+    grid_page(
+        shared,
+        base,
+        ("pageID_Clans", "CLANS"),
+        &[("Clan", 250, "left"), ("Leader", 220, "left"), ("Members", 110, "center")],
+        &rows,
+        ("The clans on this server", "clans", "No clans yet: create one from the online lobby."),
     )
 }
 
@@ -316,33 +491,43 @@ fn home(shared: &Shared, base: &str) -> String {
 /// it downloads what SOCOMCA_PATCH names to the memory card while the
 /// button's page shows the progress.
 fn patch(shared: &Shared, base: &str) -> String {
-    let content = match patch_size(shared) {
+    let mut svml = header_svml(shared, base, "pageID_Patch", "DOWNLOAD UPDATE");
+    match patch_size(shared) {
         Some(size) => {
             let text = format!(
-                "A SOCOM: Combined Assault update is available ({PATCH_NAME}, {} KB). Download it and save \
-                 it to your Memory Card (8MB) (for PlayStation\u{ae}2) in slot 1; the game restarts \
-                 once it is saved and loads the update every time it starts.",
+                "A new SOCOM: Combined Assault update is available ({PATCH_NAME}, {} KB). You must download the \
+                 new update and save it to your Memory Card (8MB) (for PlayStation\u{ae}2) in order to play \
+                 SOCOM: Combined Assault Online.",
                 size.div_ceil(1024)
             );
-            format!(
-                "{}{}\
-                 <BUTTON name=\"download_patch\" x=\"285\" y=\"300\" width=\"250\" height=\"20\" align=\"center\" \
+            svml += &format!(
+                "<TEXTAREA class=\"NoScroll\" name=\"download_patch_01\" x=\"29\" y=\"116\" width=\"595\" height=\"60\" \
+                 fontSize=\"10\" textColor=\"{TEXT_COLOR}\" lineSpacing=\"14\" linesVisible=\"4\" visible=\"true\" \
+                 readonly=\"true\" selectable=\"false\" blinkCursor=\"false\" scrollBarWidth=\"0\" scrollBarHeight=\"0\" \
+                 defaultTextEntry=\"1\" defaultTextScroll=\"0\" leftPadValue=\"0\" topPadValue=\"0\">{}</TEXTAREA>\r\n\
+                 {}\
+                 <BUTTON name=\"download_patch\" x=\"200\" y=\"200\" width=\"250\" height=\"20\" align=\"center\" \
                  class=\"BUTTON3\" fontSize=\"10\" textColor=\"{BUTTON_COLOR}\" highlightTextColor=\"{TEXT_COLOR}\" \
-                 selectable=\"true\" up=\"chatOutput\" left=\"menuPatch\" \
                  href=\"{base}download/patchDownload_Submit.jsp\">DOWNLOAD UPDATE NOW</BUTTON>\r\n\
                  <SOCOM_PLUGIN name=\"socom\" type=\"DOWNLOAD\" />\r\n",
+                escape(&text),
                 patch_data(base),
-                text_panel("chatOutput", &text, 160, "left=\"menuPatch\" down=\"download_patch\""),
-            )
+            );
         }
-        None => text_panel(
-            "content",
-            "This server has no update to offer: the game is up to date.",
-            266,
-            "left=\"menuPatch\"",
-        ),
-    };
-    frame(shared, base, "pageID_Patch", "DOWNLOAD UPDATE", &content)
+        None => {
+            svml += &text_box(
+                "content",
+                (29, 116, 590, 60),
+                "This server has no update to offer: the game is up to date.",
+            );
+        }
+    }
+    svml += &format!(
+        "<QUICKLINK name=\"squareButton\" button=\"SV_PAD_SQUARE\" href=\"{base}home.jsp\" />\r\n"
+    );
+    svml += &hints(&[(330, "\u{a6} DOWNLOAD"), (430, "\u{ac} BACK"), (530, "\u{b4} MAIN")]);
+    svml += "</SVML>";
+    svml
 }
 
 /// The page DOWNLOAD UPDATE NOW opens while the update downloads: the
@@ -368,13 +553,19 @@ fn patch_progress() -> String {
 /// Server status: the universe and what is going on in it.
 fn status(shared: &Shared, base: &str) -> String {
     let config = &shared.config;
-    let (players, games, rooms) = {
+    let (players, games, rooms, accounts, clans) = {
         let data = shared.store.lock();
-        (data.presence.len(), data.games(APP_ID).count(), data.channels.len())
+        (
+            data.presence.len(),
+            data.games(APP_ID).count(),
+            data.channels.len(),
+            data.accounts.len(),
+            data.clans.values().filter(|c| c.status == 0).count(),
+        )
     };
     let text = format!(
-        "Universe: {}\n{}\n\nPlayers online: {players}\nGames open: {games}\nBriefing rooms: {rooms}\n\n\
-         Update: {}\nServer: ps2-online {}",
+        "{}\n{}\n\nPlayers online: {players}\nGames open: {games}\nBriefing rooms: {rooms}\n\
+         Players: {accounts}\nClans: {clans}\n\nUpdate: {}\nServer: ps2-online {}",
         config.universe_name,
         config.universe_description,
         match patch_size(shared) {
@@ -383,28 +574,22 @@ fn status(shared: &Shared, base: &str) -> String {
         },
         env!("CARGO_PKG_VERSION"),
     );
-    frame(
+    page_svml(
         shared,
         base,
         "pageID_Status",
         "SERVER STATUS",
-        &text_panel("content", &text, 266, "left=\"menuStatus\""),
+        &text_box("content", (25, 120, 590, 220), &text),
     )
 }
 
 /// Help: getting around and getting patched.
 fn help(shared: &Shared, base: &str) -> String {
-    let text = "Use the menu on the left to move around the community: X opens a page, Triangle goes back.\n\n\
+    let text = "X selects, Triangle goes back, Square returns to the main menu and Circle opens the lobby chat.\n\n\
                 DOWNLOAD UPDATE installs the latest SOCOM: Combined Assault update on your memory card.\n\n\
                 Briefing rooms, games and chat are in the online lobby; co-op rooms end in CO-OP.\n\n\
                 This is a community-run server, powered by Code Designer.";
-    frame(
-        shared,
-        base,
-        "pageID_Help",
-        "HELP",
-        &text_panel("content", text, 266, "left=\"menuHelp\""),
-    )
+    page_svml(shared, base, "pageID_Help", "HELP", &text_box("content", (25, 120, 590, 220), text))
 }
 
 #[cfg(test)]
