@@ -258,6 +258,15 @@ fn a_v111_console_begins_a_session_on_mas() {
     let mut r = Reader::new(&level[24..]);
     assert_eq!((r.i32(), r.i32(), r.i32(), r.i32()), (0, 9, 1, 0));
 
+    // Then GetAccessLevelInfo and GetServerTime, [message ID:21] each.
+    console.medius_plain(class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GET_ACCESS_LEVEL_INFO, &id);
+    let access = console.reply(lobby_ext::GET_ACCESS_LEVEL_INFO_RESPONSE);
+    assert_eq!(access.len(), 32);
+    console.medius_plain(class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GET_SERVER_TIME, &id);
+    let time = console.reply(lobby_ext::GET_SERVER_TIME_RESPONSE);
+    assert_eq!(time.len(), 36);
+    assert!(Reader::new(&time[28..]).i32() > 1_700_000_000, "now, in GMT seconds");
+
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
 }

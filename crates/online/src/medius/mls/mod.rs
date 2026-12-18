@@ -576,7 +576,8 @@ impl Mls {
                     &w.finish(),
                 );
             }
-            _ => self.shared.log.debug(NAME, || format!("unhandled lobby-ext message {kind:#04X}")),
+            kind if super::mas::lobby_ext_info(conn, kind, body) => {}
+            _ => self.shared.log.info(NAME, format!("unhandled lobby-ext message {kind:#04X}")),
         }
     }
 
