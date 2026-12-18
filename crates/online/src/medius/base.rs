@@ -47,6 +47,10 @@ use crate::{Shared, crypto::hex, status::Probe};
 
 /// The server pings a silent client this often.
 const KEEPALIVE: Duration = Duration::from_secs(5);
+/// How long a newer client may take to send CLIENT_CONNECT_READY_TCP after
+/// CONNECT_ACCEPT before the server completes the connect itself (SOCOM:
+/// Combined Assault waits for CONNECT_COMPLETE instead).
+const READY_TCP_WAIT: Duration = Duration::from_millis(500);
 /// The lobby's anti-cheat query cadence.
 const CHEAT_HEARTBEAT: Duration = Duration::from_secs(15);
 /// The EE range the lobby's anti-cheat query hashes (resident game code).
@@ -172,6 +176,9 @@ pub(crate) struct ClientState {
     pub(crate) channel_id: Option<i32>,
     pub(crate) game_id: Option<i32>,
     pub(crate) client_echo_seen: bool,
+    /// When CONNECT_ACCEPT went out on the newer connect, until
+    /// CONNECT_COMPLETE does.
+    pub(crate) accepted_at: Option<Instant>,
     pub(crate) last_message: Instant,
     pub(crate) last_cheat_query: Option<Instant>,
     pub(crate) cheat_sequence: i32,
@@ -204,6 +211,7 @@ impl Default for ClientState {
             channel_id: None,
             game_id: None,
             client_echo_seen: false,
+            accepted_at: None,
             last_message: Instant::now(),
             last_cheat_query: None,
             cheat_sequence: 0,
@@ -357,6 +365,8 @@ async fn client<H: Handler>(
     let handshake_limit = Duration::from_secs(shared.config.client_timeout_seconds);
     let mut tick = tokio::time::interval(KEEPALIVE);
     tick.tick().await;
+    let mut ready_check = tokio::time::interval(READY_TCP_WAIT / 2);
+    ready_check.tick().await;
     let mut pending = Vec::with_capacity(8192);
     let mut buffer = vec![0u8; 8192];
     loop {
@@ -397,6 +407,15 @@ async fn client<H: Handler>(
                 }
                 keepalive(&*handler, &mut conn);
                 handler.on_tick(&mut conn);
+            }
+            _ = ready_check.tick() => {
+                if conn.state.accepted_at.is_some_and(|at| at.elapsed() >= READY_TCP_WAIT) {
+                    shared.log.info(
+                        name,
+                        format!("client {}: no CONNECT_READY_TCP; completing the connect", peer.id),
+                    );
+                    complete_newer_connect(&mut conn);
+                }
             }
             _ = &mut writer_done => break,
         }
@@ -484,13 +503,16 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
             }
             let accept = connect_accept(&conn.state, conn.state.scert_id as u16, 1, conn.peer.ip());
             conn.peer.send(accept, context::SERVER_SESSION);
-            // CONNECT_COMPLETE answers CLIENT_CONNECT_READY_TCP, which follows.
+            // CONNECT_COMPLETE answers CLIENT_CONNECT_READY_TCP, or goes out
+            // on its own after READY_TCP_WAIT.
+            conn.state.accepted_at = Some(Instant::now());
             established(handler, conn, shared);
         }
         rt::CLIENT_CONNECT_READY_TCP => {
-            conn.peer.send_raw(&connect_complete(1));
             if conn.state.medius_version > 108 {
-                conn.peer.send(Packet::new(rt::SERVER_ECHO, Vec::new()), context::SERVER_SESSION);
+                complete_newer_connect(conn);
+            } else {
+                conn.peer.send_raw(&connect_complete(1));
             }
             if !conn.state.established {
                 established(handler, conn, shared);
@@ -532,6 +554,13 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
         }
     }
     true
+}
+
+/// CONNECT_COMPLETE and SERVER_ECHO, the end of the newer connect.
+fn complete_newer_connect(conn: &mut Conn) {
+    conn.state.accepted_at = None;
+    conn.peer.send_raw(&connect_complete(1));
+    conn.peer.send(Packet::new(rt::SERVER_ECHO, Vec::new()), context::SERVER_SESSION);
 }
 
 fn established<H: Handler>(handler: &H, conn: &mut Conn, shared: &Shared) {
