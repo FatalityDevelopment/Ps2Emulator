@@ -33,6 +33,9 @@ const DEFAULT_GAME_MAX_PLAYERS: i32 = 24;
 /// How far above its briefing room the room's co-op twin's world id is.
 const COOP_ROOM_OFFSET: i32 = 0x1000;
 
+/// How many briefing rooms get a co-op twin.
+const COOP_ROOMS: usize = 4;
+
 /// SOCOM: Combined Assault's default games: a name, the game level (its
 /// game type table id: the medleys are 100..=106, and a level its table
 /// lacks, or a co-op one, keeps the game out of a multiplayer room's list),
@@ -277,17 +280,25 @@ impl Mls {
     }
 
     /// The rooms a newer (v111) console lists: every briefing room, then a
-    /// co-op twin of each, [`COOP_ROOM_OFFSET`] above it with generic field
-    /// level 1. SOCOM: Combined Assault puts a room with a non-zero level on
+    /// co-op twin of the first [`COOP_ROOMS`] open to every rank (co-op sees
+    /// little play), [`COOP_ROOM_OFFSET`] above it with generic field level 1. SOCOM: Combined Assault puts a room with a non-zero level on
     /// its co-op briefing screen and one with level 0 on the multiplayer one
     /// (EE 0x005CC014); both screens send the same list request. A twin is
     /// named "<room> CO-OP": the console keeps its rooms by name (EE
     /// 0x005CBC28), so a twin of the same name would replace its room.
     fn rooms_v111(&self, app_id: i32) -> Vec<Channel> {
         let rooms = self.rooms(app_id);
+        // Rooms open to every rank: the low half of generic field 1 is the
+        // rank mask, 0 for the regional rooms.
+        let open = rooms.iter().filter(|r| r.generic_fields[0] & 0xFFFF == 0);
+        let picks: Vec<&Channel> = if open.clone().next().is_some() {
+            open.take(COOP_ROOMS).collect()
+        } else {
+            rooms.iter().take(COOP_ROOMS).collect()
+        };
         let mut data = self.shared.store.lock();
-        let coop: Vec<Channel> = rooms
-            .iter()
+        let coop: Vec<Channel> = picks
+            .into_iter()
             .map(|room| {
                 let id = room.channel_id + COOP_ROOM_OFFSET;
                 let name = format!("{} CO-OP", room.name);
