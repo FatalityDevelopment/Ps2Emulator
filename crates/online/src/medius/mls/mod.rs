@@ -483,6 +483,9 @@ impl Mls {
                     &w.finish(),
                 );
             }
+            lobby_ext::CHANNEL_LIST_EXTRA_INFO if conn.state.medius_version > 108 => {
+                self.channel_list_v111(conn, body);
+            }
             lobby_ext::CHANNEL_LIST_EXTRA_INFO => {
                 let mut channels: Vec<Channel> = {
                     let data = self.shared.store.lock();
@@ -625,6 +628,31 @@ impl Mls {
                     .i32(room.max_players);
                 Self::send_plain(conn, lobby::CHANNEL_LIST_RESPONSE, &mut w);
             }
+        }
+    }
+
+    /// ChannelList_ExtraInfo for SOCOM: Combined Assault (lobby ext 0x1F,
+    /// `[message ID:21][pad:1][page:2][page size:2]`): one lobby 0xED per
+    /// briefing room, the 132 bytes its callback (EE 0x005CBBD0) copies:
+    /// `[...status][world:4][players:2][max:2][0:2][pad:2][generic
+    /// fields:4x4][security level:4][generic field level:4][name:64][end of
+    /// list:1][pad:3]`.
+    fn channel_list_v111(&self, conn: &mut Conn, body: &[u8]) {
+        conn.state.community_reached = true;
+        let rooms = self.rooms(conn.state.app_id);
+        for (i, room) in rooms.iter().enumerate() {
+            let last = u8::from(i == rooms.len() - 1);
+            let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
+            w.i32(room.channel_id)
+                .u16(self.room_players(room.channel_id) as u16)
+                .u16(room.max_players as u16)
+                .u16(0)
+                .pad(2);
+            let [a, b, c] = room.generic_fields;
+            w.i32(a).i32(b).i32(c).i32(0);
+            w.i32(room.security_level).i32(0);
+            w.string(&room.name, 64).u8(last).pad(3);
+            Self::send(conn, lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE, &mut w);
         }
     }
 
