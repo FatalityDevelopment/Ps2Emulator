@@ -148,8 +148,10 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     let game = console.expect(rt::SERVER_CRYPTKEY_GAME);
     assert_eq!((game.payload.len(), game.hash), (64, None), "a game key, in the clear");
     let accept = console.expect(rt::SERVER_CONNECT_ACCEPT_TCP);
-    assert_eq!(accept.payload.len(), 12, "[player:2][scert id:4][count:2][ip:4]");
-    // SOCOM CA sends no CONNECT_READY_TCP; the server completes on its own.
+    assert_eq!(accept.payload.len(), 24, "[player:2][scert id:4][count:2][ip:16]");
+    let ip = Reader::new(&accept.payload[8..]).string(16);
+    assert!(ip.parse::<std::net::Ipv4Addr>().is_ok(), "the address as text: {ip:?}");
+    console.write(&Packet::new(rt::CLIENT_CONNECT_READY_TCP, Vec::new()));
     console.expect(rt::SERVER_CONNECT_COMPLETE);
     console.expect(rt::SERVER_ECHO);
 

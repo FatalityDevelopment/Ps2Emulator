@@ -48,9 +48,8 @@ use crate::{Shared, crypto::hex, status::Probe};
 /// The server pings a silent client this often.
 const KEEPALIVE: Duration = Duration::from_secs(5);
 /// How long a newer client may take to send CLIENT_CONNECT_READY_TCP after
-/// CONNECT_ACCEPT before the server completes the connect itself (SOCOM:
-/// Combined Assault waits for CONNECT_COMPLETE instead).
-const READY_TCP_WAIT: Duration = Duration::from_millis(500);
+/// CONNECT_ACCEPT before the server completes the connect itself.
+const READY_TCP_WAIT: Duration = Duration::from_secs(3);
 /// The lobby's anti-cheat query cadence.
 const CHEAT_HEARTBEAT: Duration = Duration::from_secs(15);
 /// The EE range the lobby's anti-cheat query hashes (resident game code).
@@ -697,14 +696,16 @@ fn connects_in_the_clear(state: &ClientState, payload: &[u8]) -> bool {
 
 /// SERVER_CONNECT_ACCEPT_TCP. v108: `[01 08 10][player:2][count:2][ip:4]
 /// [scert id:4][port:4][pad:4]` (23 bytes, from a 2012 MUIS capture);
-/// newer: `[player:2][scert id:4][count:2][ip:4]`.
+/// newer: `[player:2][scert id:4][count:2][ip: 16-byte string]` (24 bytes:
+/// SOCOM: Combined Assault's parser at EE 0x00849940 refuses anything
+/// shorter and never sends CLIENT_CONNECT_READY_TCP).
 fn connect_accept(state: &ClientState, player_id: u16, player_count: u16, ip: Ipv4Addr) -> Packet {
     let mut w = Writer::new();
     if state.medius_version <= 108 {
         w.bytes(&[0x01, 0x08, 0x10]).u16(player_id).u16(player_count).bytes(&ip.octets());
         w.u32(state.scert_id).u32(0).u32(0);
     } else {
-        w.u16(player_id).u32(state.scert_id).u16(player_count).bytes(&ip.octets());
+        w.u16(player_id).u32(state.scert_id).u16(player_count).string(&ip.to_string(), 16);
     }
     Packet::new(rt::SERVER_CONNECT_ACCEPT_TCP, w.finish())
 }
@@ -750,6 +751,16 @@ mod tests {
         assert_eq!(packet.payload.len(), 23);
         assert_eq!(&packet.payload[..7], &[0x01, 0x08, 0x10, 7, 0, 2, 0]);
         assert_eq!(&packet.payload[7..11], &[10, 0, 0, 9]);
+    }
+
+    #[test]
+    fn connect_accept_is_24_bytes_with_a_text_address_after_v108() {
+        let state = ClientState { scert_id: 5, medius_version: 111, ..ClientState::default() };
+        let packet = connect_accept(&state, 7, 1, Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(packet.payload.len(), 24);
+        assert_eq!(&packet.payload[..8], &[7, 0, 5, 0, 0, 0, 1, 0]);
+        assert_eq!(&packet.payload[8..20], b"192.168.1.20");
+        assert!(packet.payload[20..].iter().all(|&b| b == 0));
     }
 
     #[test]
