@@ -632,7 +632,6 @@ fn nat_patch_and_the_gateway_rules() {
         "{page}"
     );
     assert!(page.contains("download/patchDownload_Submit.jsp"), "the progress page: {page}");
-    assert!(page.contains("name=\"chatOutput\""), "the SOCOM plugin needs it: {page}");
     let patch = get("/SOCOMCA_SVML/download/TRIDENT0.ZDB");
     assert!(
         patch.contains("application/octet-stream") && patch.ends_with("\r\n\r\nCAPATCH"),
@@ -640,9 +639,14 @@ fn nat_patch_and_the_gateway_rules() {
     );
     let home = get("/SOCOMCA_SVML/home.jsp");
     assert!(
-        home.contains("codedesigner-logo.tm2") && home.contains("name=\"menuPatch\""),
+        home.contains("codedesigner-logo.tm2") && home.contains("players_online.jsp"),
         "{home}"
     );
+    assert!(home.contains("type=\"CHAT_LOBBY\"") && home.contains("name=\"chatOutput\""), "{home}");
+    for page in ["players_online.jsp", "players.jsp", "clans.jsp", "status.jsp", "help.jsp"] {
+        let svml = get(&format!("/SOCOMCA_SVML/{page}"));
+        assert!(svml.contains("text/svml") && svml.ends_with("</SVML>"), "{page}: {svml}");
+    }
 
     // The emulator's NAT: names to the gateway, canonical ports to ours.
     let gateway = crate::EMULATOR_GATEWAY;
