@@ -184,7 +184,6 @@ pub(crate) mod lobby {
     /// MediusGetUniverseInformation (v > 108: SOCOM: Combined Assault).
     pub(crate) const GET_UNIVERSE_INFORMATION: u8 = 0xC8;
     pub(crate) const UNIVERSE_NEWS_RESPONSE: u8 = 0xC9;
-    pub(crate) const UNIVERSE_STATUS_LIST_RESPONSE: u8 = 0xCA;
     pub(crate) const UPDATE_LADDER_STATS: u8 = 0xCE;
     pub(crate) const UPDATE_LADDER_STATS_RESPONSE: u8 = 0xCF;
     pub(crate) const CLAN_LADDER_LIST: u8 = 0xD2;
@@ -222,6 +221,10 @@ pub(crate) mod lobby_ext {
     pub(crate) const GET_BUDDY_INVITATIONS: u8 = 0x08;
     pub(crate) const GET_BUDDY_INVITATIONS_RESPONSE: u8 = 0x09;
     pub(crate) const DNAS_SIGNATURE_POST: u8 = 0x0A;
+    /// The universe, with the fields the request's info filter names.
+    pub(crate) const UNIVERSE_VARIABLE_INFORMATION_RESPONSE: u8 = 0x11;
+    /// The universe's SVO URL, sent before its variable information.
+    pub(crate) const UNIVERSE_SVO_URL_RESPONSE: u8 = 0x1E;
     pub(crate) const CHANNEL_LIST_EXTRA_INFO: u8 = 0x1F;
     pub(crate) const GENERIC_CHAT_MESSAGE: u8 = 0x23;
     pub(crate) const EXTENDED_SESSION_BEGIN_REQUEST: u8 = 0x27;
