@@ -258,13 +258,20 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
     request.extend_from_slice(&id);
     request.extend_from_slice(&[0, 1, 0, 0xE7, 0x03]);
     console.send(rt::CLIENT_APP_TOSERVER, request);
+    // Every room twice: for the multiplayer briefing screen (generic field
+    // level 0), then for the co-op one (level 1), a world id of its own.
     let rooms = crate::config::retail_rooms();
-    for (i, room) in rooms.iter().enumerate() {
+    let total = 2 * rooms.len();
+    for i in 0..total {
+        let (room, coop) = (&rooms[i % rooms.len()], i >= rooms.len());
         let entry = console.reply(lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE);
         assert_eq!(entry.len(), 132, "what SOCOM CA's callback copies");
         assert_eq!(&entry[..21], &id);
+        let world = Reader::new(&entry[28..]).i32();
+        assert_eq!(world, room.world_id + if coop { 0x1000 } else { 0 });
+        assert_eq!(Reader::new(&entry[56..]).i32(), i32::from(coop), "generic field level");
         assert_eq!(Reader::new(&entry[64..]).string(64), room.name);
-        assert_eq!(entry[128], u8::from(i == rooms.len() - 1), "end of list");
+        assert_eq!(entry[128], u8::from(i == total - 1), "end of list");
     }
 
     // Outside a briefing room (world 1): no games, one 420-byte entry with
