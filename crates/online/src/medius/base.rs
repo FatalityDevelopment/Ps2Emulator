@@ -69,6 +69,11 @@ pub(crate) struct Peer {
     pub(crate) address: SocketAddr,
     server: &'static str,
     key: Mutex<Option<[u8; 64]>>,
+    /// A newer (v > 108) client: it holds the session key from
+    /// CRYPTKEY_PEER under the client context, so server traffic is
+    /// encrypted under that (SOCOM: Combined Assault drops what comes under
+    /// the server context before it has a game key).
+    newer: std::sync::atomic::AtomicBool,
     out: mpsc::UnboundedSender<Out>,
     shared: Arc<Shared>,
     probe: Arc<Probe>,
@@ -115,6 +120,8 @@ impl Peer {
 
     /// Sends `packet`, encrypted under `context` once there is a session key.
     pub(crate) fn send(&self, mut packet: Packet, context: u8) {
+        let context =
+            if self.newer.load(Ordering::Relaxed) { context::CLIENT_SESSION } else { context };
         if let (Some(key), None) = (self.key(), packet.hash) {
             let clear = scert::clear_prefix(packet.kind, packet.payload.len());
             let (cipher, hash) = rc4::encrypt(&key, context, &packet.payload[clear..]);
@@ -351,6 +358,7 @@ async fn client<H: Handler>(
         address,
         server: name,
         key: Mutex::new(None),
+        newer: std::sync::atomic::AtomicBool::new(false),
         out,
         shared: Arc::clone(&shared),
         probe: Arc::clone(&probe),
@@ -480,6 +488,7 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
                 conn.state.medius_version =
                     u16::from_le_bytes([packet.payload[2], packet.payload[3]]);
             }
+            conn.peer.newer.store(conn.state.medius_version > 108, Ordering::Relaxed);
             shared.log.info(
                 name,
                 format!(

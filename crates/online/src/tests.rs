@@ -219,6 +219,38 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SOCOM: Combined Assault on MLS makes the key exchange; what the server
+/// encrypts must be under the client context, the only key it holds then.
+#[test]
+fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
+    let dir = std::env::temp_dir().join(format!("ps2-online-v111-mls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = Config {
+        data_directory: dir.display().to_string(),
+        dnas_enabled: false,
+        ..Config::default()
+    };
+    let online = Online::start(config, Mode::Emulator).unwrap();
+    let mls = online.status().into_iter().find(|s| s.name == "MLS").and_then(|s| s.address);
+    let socket = TcpStream::connect(mls.unwrap()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut console = Console { socket, key: [0; 64], pending: Vec::new() };
+    console.write(&Packet::new(rt::CLIENT_HELLO, vec![0x6E, 0x00, 111, 0x00]));
+    console.expect(rt::SERVER_HELLO);
+    let ours = rsa::random_below(&rsa::SERVER.n);
+    console.write(&Packet::new(rt::CLIENT_CRYPTKEY_PUBLIC, rsa::encrypt(&rsa::SERVER.n, &ours)));
+    console.key = console.expect(rt::SERVER_CRYPTKEY_PEER).payload.try_into().unwrap();
+    let mut connect = Writer::new();
+    connect.u32(1).i32(20604).pad(64).string("", width::SESSION_KEY).string("", width::ACCESS_KEY);
+    console.send(rt::CLIENT_CONNECT_TCP, connect.finish());
+    let require = console.expect(rt::SERVER_CONNECT_REQUIRE);
+    let hash = require.hash.expect("encrypted under the session key");
+    assert_eq!(hash[3] >> 5, context::CLIENT_SESSION, "the client context");
+
+    drop(online);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SOCOM: Combined Assault on MAS: the reply sizes its client consumes.
 #[test]
 fn a_v111_console_begins_a_session_on_mas() {
