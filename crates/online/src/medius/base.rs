@@ -11,8 +11,16 @@
 //! CLIENT_CONNECT_TCP (encrypted)     → [CRYPTKEY_GAME] + CONNECT_ACCEPT_TCP + CONNECT_COMPLETE
 //! ```
 //!
-//! Newer clients (v > 108) get SERVER_CONNECT_REQUIRE and finish with
-//! CLIENT_CONNECT_READY_REQUIRE / CLIENT_CONNECT_READY_TCP.
+//! Newer clients (v > 108) say hello first and may skip the key exchange
+//! (SOCOM: Combined Assault, v111, connects in the clear):
+//!
+//! ```text
+//! CLIENT_HELLO                 → SERVER_HELLO
+//! [CLIENT_CRYPTKEY_PUBLIC      → SERVER_CRYPTKEY_PEER]
+//! CLIENT_CONNECT_TCP           → SERVER_CONNECT_REQUIRE
+//! CLIENT_CONNECT_READY_REQUIRE → [CRYPTKEY_GAME] + CONNECT_ACCEPT_TCP
+//! CLIENT_CONNECT_READY_TCP     → CONNECT_COMPLETE + SERVER_ECHO
+//! ```
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -476,7 +484,7 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
             }
             let accept = connect_accept(&conn.state, conn.state.scert_id as u16, 1, conn.peer.ip());
             conn.peer.send(accept, context::SERVER_SESSION);
-            conn.peer.send(connect_complete(1), context::SERVER_SESSION);
+            // CONNECT_COMPLETE answers CLIENT_CONNECT_READY_TCP, which follows.
             established(handler, conn, shared);
         }
         rt::CLIENT_CONNECT_READY_TCP => {
@@ -557,11 +565,11 @@ fn cryptkey_public(conn: &mut Conn, packet: &Packet, shared: &Shared, name: &'st
 
 fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &Shared) -> bool {
     let name = handler.name();
-    if !conn.state.crypt_key_received {
-        // The first, plain announcement; the encrypted one follows the key exchange.
+    let payload = &packet.payload;
+    if !conn.state.crypt_key_received && !connects_in_the_clear(&conn.state, payload) {
+        // SOCOM II's first, plain announcement; the encrypted one follows the key exchange.
         return true;
     }
-    let payload = &packet.payload;
     let old = conn.state.medius_version < 109;
     if payload.len() >= 4 {
         let mut r = Reader::new(payload);
@@ -603,8 +611,8 @@ fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared
     }
     conn.state.scert_id = NEXT_SCERT.fetch_add(1, Ordering::Relaxed);
     if !old {
-        conn.peer
-            .send(Packet::new(rt::SERVER_CONNECT_REQUIRE, Vec::new()), context::SERVER_SESSION);
+        // [password required: 0] (Horizon's ReqServerPassword).
+        conn.peer.send(Packet::new(rt::SERVER_CONNECT_REQUIRE, vec![0]), context::SERVER_SESSION);
         return true;
     }
     let options = handler.options();
@@ -640,6 +648,12 @@ fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared
         handler.on_session(conn);
     }
     true
+}
+
+/// Whether a CLIENT_CONNECT_TCP before any key exchange is the real
+/// connect: a newer client (it said hello) that sent its target and AppId.
+fn connects_in_the_clear(state: &ClientState, payload: &[u8]) -> bool {
+    state.medius_version > 108 && payload.len() >= 8
 }
 
 /// SERVER_CONNECT_ACCEPT_TCP. v108: `[01 08 10][player:2][count:2][ip:4]

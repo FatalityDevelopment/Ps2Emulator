@@ -1,12 +1,15 @@
 //! MUIS, the Medius Universe Information Server: the first server SOCOM II
 //! contacts. After three anti-cheat rounds it sends the universe entry
 //! (where MAS is, the patch level) and the universe news.
+//!
+//! Newer clients (v > 108, SOCOM: Combined Assault) get the answer at once,
+//! with only the fields their request's info filter asks for.
 
 use std::sync::Arc;
 
 use super::{
     base::{Conn, Handler, Options, message_id},
-    io::Reader,
+    io::{Reader, Writer},
     scert::{Packet, context},
     types::{class, lobby, lobby_ext, rt},
 };
@@ -45,13 +48,23 @@ impl Handler for Muis {
             self.shared.log.info(NAME, format!("unhandled class {message_class} type {kind:#04X}"));
             return;
         }
+        let newer = conn.state.medius_version > 108;
         let mut r = Reader::new(body);
         conn.state.muis_message_id = message_id(body);
-        r.skip(21);
+        // [message ID:21], then the info filter (padded to 24 from v109 on).
+        r.skip(if newer { 24 } else { 21 });
         conn.state.muis_info_type = if r.remaining() >= 4 { r.u32() } else { u32::MAX };
         conn.state.muis_lobby_ext = message_class == class::MESSAGE_CLASS_LOBBY_EXT;
-        self.shared.log.info(NAME, format!("client {}: GetUniverse", conn.peer.id));
-        if conn.state.muis_round == 0 {
+        self.shared.log.info(
+            NAME,
+            format!(
+                "client {}: GetUniverse (class {message_class} type {kind:#04X}, filter {:#X})",
+                conn.peer.id, conn.state.muis_info_type
+            ),
+        );
+        if newer {
+            self.universe(conn);
+        } else if conn.state.muis_round == 0 {
             conn.state.muis_round = 1;
             cheat_query(conn);
         }
@@ -93,6 +106,24 @@ impl Muis {
             format!("client {}: universe sent, MAS at {ip}:{}", conn.peer.id, config.mas_port),
         );
         let id = &conn.state.muis_message_id;
+        if conn.state.medius_version > 108 {
+            let entry = filtered_entry(shared, id, conn.state.muis_info_type);
+            if conn.state.muis_lobby_ext {
+                conn.peer.send_app(
+                    class::MESSAGE_CLASS_LOBBY_EXT,
+                    lobby_ext::UNIVERSE_STATUS_LIST_EXTRA_INFO_RESPONSE,
+                    &entry,
+                );
+            } else {
+                conn.peer.send_app(
+                    class::MESSAGE_CLASS_LOBBY,
+                    lobby::GET_UNIVERSE_RESPONSE,
+                    &entry,
+                );
+            }
+            self.news(conn);
+            return;
+        }
         let mut entry = vec![0u8; 0x338];
         entry[..21].copy_from_slice(&id[..21]);
         put(&mut entry, 0x01C, 128, &config.universe_name);
@@ -118,10 +149,86 @@ impl Muis {
         } else {
             conn.peer.send_app(class::MESSAGE_CLASS_LOBBY, lobby::GET_UNIVERSE_RESPONSE, &entry);
         }
+        self.news(conn);
+    }
+
+    /// The universe news (0x120 bytes).
+    fn news(&self, conn: &mut Conn) {
+        let config = &self.shared.config;
+        let id = &conn.state.muis_message_id;
         let mut news = vec![0u8; 0x120];
         news[..21].copy_from_slice(&id[..21]);
         put(&mut news, 0x1C, 256, &config.universe_news);
         news[0x11C] = 1; // end of news
         conn.peer.send_app(class::MESSAGE_CLASS_LOBBY, lobby::UNIVERSE_NEWS_RESPONSE, &news);
     }
+}
+
+/// The universe info filter's bits (MediusUniverseVariableInformationInfoFilter).
+mod info {
+    pub(super) const ID: u32 = 1 << 0;
+    pub(super) const NAME: u32 = 1 << 1;
+    pub(super) const DNS: u32 = 1 << 2;
+    pub(super) const DESCRIPTION: u32 = 1 << 3;
+    pub(super) const STATUS: u32 = 1 << 4;
+    pub(super) const BILLING: u32 = 1 << 5;
+    pub(super) const EXTRA_INFO: u32 = 1 << 6;
+    pub(super) const SVO_URL: u32 = 1 << 7;
+}
+
+/// The universe entry for a newer client: `[message ID:21][pad:3]
+/// [status:4]`, then each field `filter` asks for, in the bits' order,
+/// then `[end of list:1][pad:3]`. A filter of 0 or all ones (none read)
+/// asks for everything but the SVO URL.
+fn filtered_entry(shared: &Shared, id: &[u8], filter: u32) -> Vec<u8> {
+    let config = &shared.config;
+    let filter = match filter {
+        0 | u32::MAX => {
+            info::ID
+                | info::NAME
+                | info::DNS
+                | info::DESCRIPTION
+                | info::STATUS
+                | info::BILLING
+                | info::EXTRA_INFO
+        }
+        f => f,
+    };
+    let ip = shared.server_ip.to_string();
+    let mut w = Writer::new();
+    w.bytes(&id[..21]).pad(3).i32(0);
+    if filter & info::ID != 0 {
+        w.i32(1);
+    }
+    if filter & info::NAME != 0 {
+        w.string(&config.universe_name, 128);
+    }
+    if filter & info::DNS != 0 {
+        w.string(&ip, 128).i32(i32::from(config.mas_port));
+    }
+    if filter & info::DESCRIPTION != 0 {
+        w.string(&config.universe_description, 256);
+    }
+    if filter & info::STATUS != 0 {
+        w.i32(1)
+            .i32(shared.store.lock().presence.len() as i32)
+            .i32(config.max_clients.max(1) as i32);
+    }
+    if filter & info::BILLING != 0 {
+        w.string("", 8).string("", 128);
+    }
+    if filter & info::EXTRA_INFO != 0 {
+        let version = config.universe_patch_version.trim();
+        let extra = if version.is_empty() {
+            String::new()
+        } else {
+            format!("{version} {}", config.patch_url(&ip, config.patch_port))
+        };
+        w.string(&extra, 128);
+    }
+    if filter & info::SVO_URL != 0 {
+        w.string("", 128);
+    }
+    w.u8(1).pad(3);
+    w.finish()
 }
