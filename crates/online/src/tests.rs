@@ -258,12 +258,17 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
     request.extend_from_slice(&id);
     request.extend_from_slice(&[0, 1, 0, 0xE7, 0x03]);
     console.send(rt::CLIENT_APP_TOSERVER, request);
-    // Every room twice: for the multiplayer briefing screen (generic field
-    // level 0), then for the co-op one (level 1), a world id of its own.
-    let rooms = crate::config::retail_rooms();
-    let total = 2 * rooms.len();
-    for i in 0..total {
-        let (room, coop) = (&rooms[i % rooms.len()], i >= rooms.len());
+    // Every room for the multiplayer briefing screen (generic field level 0),
+    // then the first four regional rooms again for the co-op one (level 1),
+    // each with a world id of its own.
+    let mut rooms = crate::config::retail_rooms();
+    let regional = rooms[4..8].to_vec();
+    assert_eq!(regional[0].name, "US EAST");
+    let multiplayer = rooms.len();
+    rooms.extend(regional);
+    let total = rooms.len();
+    for (i, room) in rooms.iter().enumerate() {
+        let coop = i >= multiplayer;
         let entry = console.reply(lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE);
         assert_eq!(entry.len(), 132, "what SOCOM CA's callback copies");
         assert_eq!(&entry[..21], &id);
