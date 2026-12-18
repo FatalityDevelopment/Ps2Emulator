@@ -267,6 +267,23 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
         assert_eq!(entry[128], u8::from(i == rooms.len() - 1), "end of list");
     }
 
+    // No games yet: one 420-byte entry, MEDIUS_NO_RESULT, end of list.
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GAME_LIST_EXTRA_INFO];
+    request.extend_from_slice(&id);
+    request.extend_from_slice(&[0, 1, 0, 0, 1]);
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    let games = console.reply(lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE);
+    assert_eq!(games.len(), 420);
+    assert_eq!(Reader::new(&games[24..]).i32(), status::MEDIUS_NO_RESULT);
+    assert_eq!(games[416], 1);
+
+    // SetLobbyWorldFilter: 52 bytes back.
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, 0x31];
+    request.extend_from_slice(&id);
+    request.extend_from_slice(&[0; 7]);
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    assert_eq!(console.reply(0x32).len(), 52);
+
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
 }

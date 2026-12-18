@@ -516,6 +516,19 @@ impl Mls {
                     );
                 }
             }
+            lobby_ext::GAME_LIST_EXTRA_INFO if conn.state.medius_version > 108 => {
+                self.game_list_v111(conn, body);
+            }
+            // SetLobbyWorldFilter: the 52-byte reply echoes the request's filter.
+            0x31 => {
+                let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
+                let mut filter = body.get(24..).unwrap_or_default().to_vec();
+                filter.resize(24, 0);
+                w.bytes(&filter);
+                conn.peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, 0x32, &w.finish());
+            }
+            // SOCOM CA's lobby notices that its client expects no reply to.
+            0x20 | 0x21 => {}
             lobby_ext::GAME_LIST_EXTRA_INFO | lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE => {
                 let games: Vec<Game> =
                     self.shared.store.lock().games(conn.state.app_id).cloned().collect();
@@ -653,6 +666,52 @@ impl Mls {
             w.i32(room.security_level).i32(0);
             w.string(&room.name, 64).u8(last).pad(3);
             Self::send(conn, lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE, &mut w);
+        }
+    }
+
+    /// GameList_ExtraInfo for SOCOM: Combined Assault: lobby ext 0x38 per
+    /// game, the 420 bytes its callback (EE 0x005CA6E0) reads: `[...status]
+    /// [world:4][players:2][min:2][max:2][pad:2][game level:4][skill:4]
+    /// [rules:4][generic fields:8x4][security level:4][world status:4][host
+    /// type:4][name:64][stats:256][end of list:1][pad:3]`. No games: one
+    /// entry with MEDIUS_NO_RESULT, which ends its list.
+    fn game_list_v111(&self, conn: &mut Conn, body: &[u8]) {
+        let games: Vec<Game> = self.shared.store.lock().games(conn.state.app_id).cloned().collect();
+        let entry = |code: i32, game: Option<&Game>, last: bool| {
+            let mut w = mas::status_reply(body, code);
+            let g = game.cloned().unwrap_or_default();
+            w.i32(g.game_id)
+                .u16(g.players.len() as u16)
+                .u16(g.min_players as u16)
+                .u16(g.max_players as u16)
+                .pad(2);
+            w.i32(g.game_level).i32(g.player_skill_level).i32(g.rules_set);
+            for field in g.generic_fields {
+                w.i32(field);
+            }
+            w.pad(16);
+            let security = i32::from(!g.password.is_empty());
+            w.i32(security).i32(g.status as i32).i32(g.host_type);
+            let mut stats = g.stats.clone();
+            stats.resize(256, 0);
+            w.string(&g.name, 64).bytes(&stats).u8(u8::from(last)).pad(3);
+            w
+        };
+        if games.is_empty() {
+            let mut w = entry(status::MEDIUS_NO_RESULT, None, true);
+            conn.peer.send_app(
+                class::MESSAGE_CLASS_LOBBY_EXT,
+                lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE,
+                &w.finish(),
+            );
+        }
+        for (i, g) in games.iter().enumerate() {
+            let mut w = entry(status::MEDIUS_SUCCESS, Some(g), i == games.len() - 1);
+            conn.peer.send_app(
+                class::MESSAGE_CLASS_LOBBY_EXT,
+                lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE,
+                &w.finish(),
+            );
         }
     }
 
