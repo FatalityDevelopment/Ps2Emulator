@@ -575,7 +575,8 @@ impl Mls {
                     &w.finish(),
                 );
             }
-            lobby_ext::DNAS_SIGNATURE_POST | lobby_ext::WORLD_REPORT => {}
+            lobby_ext::WORLD_REPORT => self.world_report_ext(conn, body),
+            lobby_ext::DNAS_SIGNATURE_POST => {}
             lobby_ext::VOTE_TO_BAN_PLAYER_REQUEST => {
                 self.shared.log.info(
                     NAME,
@@ -1057,6 +1058,49 @@ impl Mls {
         Self::send_plain(conn, lobby::PLAYER_INFO_RESPONSE, &mut w);
     }
 
+    /// WorldReport as SOCOM: Combined Assault sends it (lobby ext 0x30, 384
+    /// bytes): `[world:4][players:4][name:64][stats:256][min:4][max:4]
+    /// [game level:4][skill:4][rules:4][generic fields:8x4][world status:4]`.
+    /// Its stats hold the map rotation; they are logged when they change, so
+    /// a game made in the console gives the bytes for a default game.
+    fn world_report_ext(&self, conn: &Conn, body: &[u8]) {
+        let mut r = Reader::new(body);
+        let world = r.i32();
+        let report = WorldReport {
+            player_count: r.i32(),
+            game_name: r.string(64),
+            game_stats: r.bytes(256),
+            min_players: r.i32(),
+            max_players: r.i32(),
+            game_level: r.i32(),
+            player_skill_level: r.i32(),
+            rules_set: r.i32(),
+            generic: [r.i32(), r.i32(), r.i32()],
+            world_status: {
+                r.skip(5 * 4);
+                r.i32()
+            },
+        };
+        let changed = self
+            .reports
+            .lock()
+            .expect("report lock")
+            .get(&world)
+            .is_none_or(|old| old.game_stats != report.game_stats);
+        if changed {
+            let used = report.game_stats.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            self.shared.log.info(
+                NAME,
+                format!(
+                    "WorldReport {world:#X} {:?} stats: {}",
+                    report.game_name,
+                    crate::crypto::hex(&report.game_stats[..used])
+                ),
+            );
+        }
+        self.apply_report(conn, world, report);
+    }
+
     fn world_report(&self, conn: &Conn, body: &[u8]) {
         let mut r = Reader::new(body);
         r.skip(width::SESSION_KEY + 3);
@@ -1073,6 +1117,10 @@ impl Mls {
             generic: [r.i32(), r.i32(), r.i32()],
             world_status: r.i32(),
         };
+        self.apply_report(conn, world, report);
+    }
+
+    fn apply_report(&self, conn: &Conn, world: i32, report: WorldReport) {
         if let Some(game) = self.shared.store.lock().games.get_mut(&world) {
             game.name.clone_from(&report.game_name);
             game.stats.clone_from(&report.game_stats);

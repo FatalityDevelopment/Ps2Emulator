@@ -284,6 +284,36 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
     console.send(rt::CLIENT_APP_TOSERVER, request);
     assert_eq!(console.reply(0x32).len(), 52);
 
+    // CreateGame as SOCOM CA sends it (lobby ext 0x2F, 232 bytes), then its
+    // WorldReport (lobby ext 0x30, 384 bytes) with the map rotation in the
+    // stats: the game list carries them back.
+    let mut create = Writer::new();
+    create.bytes(&id).string("", width::SESSION_KEY).pad(2).i32(20604).i32(2).i32(32).i32(0);
+    create.string("SPECTER$~US EAST", 64).pad(64).pad(8).i32(0x44).pad(28).i32(4).pad(4);
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::CREATE_GAME];
+    request.extend(create.finish());
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    let created = console.expect(rt::SERVER_APP);
+    let world = Reader::new(&created.payload[2 + 28..]).i32();
+    let stats = [0x49, 0, 0, 0x7F, 0, 0x0E, 0, 0, 0x64, 0x0B, 0x06, 0x7F, 0x07, 0, 0, 0];
+    let mut report = Writer::new();
+    report.i32(world).i32(1).string("SPECTER$~US EAST", 64).bytes(&stats).pad(256 - stats.len());
+    report.i32(2).i32(32).i32(1).i32(0).i32(0).i32(0x44).i32(1).pad(24).i32(1);
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::WORLD_REPORT];
+    request.extend(report.finish());
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GAME_LIST_EXTRA_INFO];
+    request.extend_from_slice(&id);
+    request.extend_from_slice(&[0, 1, 0, 0, 1]);
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    let game = console.reply(lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE);
+    assert_eq!(game.len(), 420);
+    assert_eq!(Reader::new(&game[24..]).i32(), status::MEDIUS_SUCCESS);
+    assert_eq!(Reader::new(&game[28..]).i32(), world);
+    assert_eq!(Reader::new(&game[96..]).string(64), "SPECTER$~US EAST");
+    assert_eq!(&game[160..160 + stats.len()], &stats, "the map rotation");
+    assert_eq!(game[416], 1);
+
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
 }
