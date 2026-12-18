@@ -318,6 +318,10 @@ fn a_v111_console_begins_a_session_on_mas() {
     let time = console.reply(lobby_ext::GET_SERVER_TIME_RESPONSE);
     assert_eq!(time.len(), 36);
     assert!(Reader::new(&time[28..]).i32() > 1_700_000_000, "now, in GMT seconds");
+    for (request, reply, size) in [(0x0Bu8, 0x0Cu8, 28usize), (0x33, 0x34, 32)] {
+        console.medius_plain(class::MESSAGE_CLASS_LOBBY_EXT, request, &id);
+        assert_eq!(console.reply(reply).len(), size);
+    }
 
     drop(online);
     let _ = std::fs::remove_dir_all(&dir);
