@@ -51,7 +51,7 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
     let mac = header(head, "X-SVOMac").and_then(|m| server_mac(&m));
     let name = route.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
     let (content_type, body) = if route == "/" || name == "index.jsp" {
-        ("text/xml", index(host, shared.config.patch_port))
+        ("text/svml", index(host, shared.config.patch_port))
     } else if name.contains("login") {
         ("text/svml", login(shared, body))
     } else {
@@ -71,6 +71,12 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// The index, an SVML page: the `<DATA>` URIs, then `<BROWSER_INIT>`. As a
+/// page its tags become live objects, and BROWSER_INIT, once the page is
+/// in, tells the game to log in (EE 0x005A6750 → its context's 0x00602410,
+/// which opens `static://STATIC_LOGIN`). Sent as `text/xml` with an `<XML>`
+/// root the game only reads the URIs out of it and never logs in.
+///
 /// The URIs SOCOM CA asks its index for: the names in its SVO code and
 /// in its menu scripts (`mailURI`, `messageBoardURI`).
 fn index(host: &str, port: u16) -> String {
@@ -110,12 +116,12 @@ fn index(host: &str, port: u16) -> String {
         ("DATA", "teamTourneyMatchDataURI", "teamtourney/TeamTourney_MatchData.jsp?teamTourID=%d"),
         ("DATA", "downloadPatch", "download/patchDownload.jsp"),
     ];
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<XML>\r\n");
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n");
     for (kind, name, path) in uris {
         xml +=
             &format!("    <DATA dataType=\"{kind}\" name=\"{name}\" value=\"{base}{path}\" />\r\n");
     }
-    xml += "    <BROWSER_INIT name=\"init\" />\r\n</XML>";
+    xml += "    <BROWSER_INIT name=\"init\" />\r\n</SVML>";
     xml
 }
 
@@ -190,7 +196,7 @@ mod tests {
         );
         assert!(xml.contains("name=\"loginEncryptedURI\""));
         assert!(xml.contains("name=\"mailURI\"") && xml.contains("name=\"messageBoardURI\""));
-        assert!(xml.ends_with("<BROWSER_INIT name=\"init\" />\r\n</XML>"));
+        assert!(xml.ends_with("<BROWSER_INIT name=\"init\" />\r\n</SVML>"));
         assert!(is_svo("/SOCOMCA_SVML/index.jsp") && is_svo("/") && !is_svo("/stats"));
     }
 }
