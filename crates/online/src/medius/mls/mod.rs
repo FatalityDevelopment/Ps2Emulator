@@ -29,6 +29,17 @@ use crate::{Shared, crypto::hex, log::now_ms};
 const NAME: &str = "MLS";
 /// Players a default (server-hosted) game holds.
 const DEFAULT_GAME_MAX_PLAYERS: i32 = 24;
+
+/// SOCOM: Combined Assault's default games: a name and the stats its
+/// WorldReport carries for it (a header, then 8-byte map entries).
+/// Suppression Medley as the console made it (with Harvester added).
+const CA_DEFAULT_GAMES: &[(&str, &str)] = &[(
+    "Suppression Medley",
+    "4900007F000E0000640B067F070000006B0B067F07000000710B067F07000000720B067F07000000\
+     760B067F07000000770B067F070000007D0B067F070000007E0B067F07000000830B067F07000000\
+     840B067F07000000870B067F07000000880B067F070000008D0B067F07000000700B067F07000000\
+     920B067F07",
+)];
 /// A player-made game whose DME world is gone is dropped after this.
 const ORPHAN_GAME_GRACE: Duration = Duration::from_secs(60);
 const RETAIL_LOBBY_VERSION: &str = "Medius Lobby Server Version 1.52.0019";
@@ -677,7 +688,9 @@ impl Mls {
     /// type:4][name:64][stats:256][end of list:1][pad:3]`. No games: one
     /// entry with MEDIUS_NO_RESULT, which ends its list.
     fn game_list_v111(&self, conn: &mut Conn, body: &[u8]) {
-        let games: Vec<Game> = self.shared.store.lock().games(conn.state.app_id).cloned().collect();
+        let mut games: Vec<Game> =
+            self.shared.store.lock().games(conn.state.app_id).cloned().collect();
+        games.extend(self.default_games_v111(conn.state.world_id.unwrap_or(0)));
         let entry = |code: i32, game: Option<&Game>, last: bool| {
             let mut w = mas::status_reply(body, code);
             let g = game.cloned().unwrap_or_default();
@@ -714,6 +727,34 @@ impl Mls {
                 &w.finish(),
             );
         }
+    }
+
+    /// SOCOM: Combined Assault's default games in briefing room `room`:
+    /// world `room << 8 | slot` (slots from 2, as SOCOM II's), named
+    /// `Name$~Room` and carrying the map rotation stats its WorldReport
+    /// sends for that medley.
+    fn default_games_v111(&self, room: i32) -> Vec<Game> {
+        let Some(channel) = self.shared.store.lock().channels.get(&room).cloned() else {
+            return Vec::new();
+        };
+        CA_DEFAULT_GAMES
+            .iter()
+            .enumerate()
+            .map(|(i, (name, stats))| Game {
+                game_id: room << 8 | (i as i32 + 2),
+                name: format!("{name}$~{}", channel.name),
+                app_id: channel.app_id,
+                lobby_channel_id: room,
+                min_players: 2,
+                max_players: 32,
+                game_level: 1,
+                generic_fields: [room, 1, 0, 0],
+                stats: (0..stats.len() / 2)
+                    .filter_map(|i| u8::from_str_radix(&stats[2 * i..2 * i + 2], 16).ok())
+                    .collect(),
+                ..Game::default()
+            })
+            .collect()
     }
 
     fn join_channel(&self, conn: &mut Conn, body: &[u8]) {
@@ -1491,6 +1532,16 @@ impl Mls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socom_ca_default_games_are_whole_map_entries() {
+        for (name, stats) in CA_DEFAULT_GAMES {
+            assert!(stats.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+            // An 8-byte header, then 8-byte map entries (the last may end early).
+            assert!(stats.len() / 2 > 8 && stats.len() / 2 <= 256, "{name}");
+            assert!(stats.starts_with("4900007F"), "{name}");
+        }
+    }
 
     #[test]
     fn fields_read_safely() {
