@@ -118,6 +118,9 @@ async fn client(
         }
         return;
     }
+    if crate::svo::is_svo(route) {
+        return svo(socket, shared, probe, &peer, &head, version).await;
+    }
     shared.log.info(NAME, format!("{peer}: {request}"));
     let wanted = route.to_ascii_uppercase().ends_with(&format!("/{PATCH_NAME}"));
     if !matches!(method.as_str(), "GET" | "HEAD") || !wanted {
@@ -153,4 +156,65 @@ async fn client(
             started.elapsed().as_secs_f64()
         ),
     );
+}
+
+/// An SVO page (SOCOM: Combined Assault's online community): reads the
+/// posted body, if any, and answers with the page.
+async fn svo(
+    mut socket: Tapped<TcpStream>,
+    shared: &Shared,
+    probe: &Probe,
+    peer: &str,
+    head: &[u8],
+    version: &str,
+) {
+    let end = head.windows(4).position(|w| w == b"\r\n\r\n").map_or(head.len(), |i| i + 4);
+    let text = String::from_utf8_lossy(&head[..end]).into_owned();
+    let length = text
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("Content-Length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0)
+        .min(MAX_HEAD);
+    let mut body = head[end..].to_vec();
+    let mut buffer = [0u8; 1024];
+    while body.len() < length {
+        match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&buffer[..n]),
+        }
+    }
+    probe.received(body.len());
+    let route = text.split_whitespace().nth(1).unwrap_or_default();
+    let route = route.split('?').next().unwrap_or_default();
+    let host = shared.server_ip.to_string();
+    let page = crate::svo::page(shared, &host, route, &text, &body);
+    shared.log.info(
+        "SVO",
+        format!(
+            "{peer}: {} | {} body bytes: {}",
+            text.trim_end().replace("\r\n", " | "),
+            body.len(),
+            String::from_utf8_lossy(&body[..body.len().min(256)])
+        ),
+    );
+    let mac = page.mac.map(|m| format!("X-SVOMac: {m}\r\n")).unwrap_or_default();
+    let header = format!(
+        "{version} 200 OK\r\nServer: Apache\r\nContent-Type: {}; charset=UTF-8\r\n{mac}Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        page.content_type,
+        page.body.len()
+    );
+    if socket.write_all(header.as_bytes()).await.is_err()
+        || socket.write_all(page.body.as_bytes()).await.is_err()
+    {
+        probe.error();
+        return;
+    }
+    probe.sent(header.len() + page.body.len());
+    let _ = socket.shutdown().await;
 }

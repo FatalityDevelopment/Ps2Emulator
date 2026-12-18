@@ -24,6 +24,7 @@ mod medius;
 mod nat;
 mod patch;
 pub mod status;
+mod svo;
 #[cfg(test)]
 mod tests;
 pub mod traffic;
