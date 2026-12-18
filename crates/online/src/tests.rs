@@ -551,6 +551,7 @@ fn nat_patch_and_the_gateway_rules() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("patch")).unwrap();
     std::fs::write(dir.join("patch").join("APACHE00.ZDB"), b"PATCHDATA").unwrap();
+    std::fs::write(dir.join("patch").join("TRIDENT0.ZDB"), b"CAPATCH").unwrap();
     let config = Config {
         data_directory: dir.display().to_string(),
         dnas_enabled: false,
@@ -573,9 +574,9 @@ fn nat_patch_and_the_gateway_rules() {
     let get = |path: &str| {
         let mut socket = TcpStream::connect(address("Patch")).unwrap();
         write!(socket, "GET {path} HTTP/1.0\r\nHost: updates.pdonline.scea.com\r\n\r\n").unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).unwrap();
-        response
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        String::from_utf8_lossy(&response).into_owned()
     };
     let patch = get("/_socom2-prod/currentpatch/APACHE00.ZDB");
     assert!(patch.starts_with("HTTP/1.0 200 OK"), "{patch}");
@@ -608,6 +609,28 @@ fn nat_patch_and_the_gateway_rules() {
     assert!(login.contains("text/svml"), "{login}");
     assert!(login.contains("<message>ACCT_LOGIN_SUCCESS</message>"), "{login}");
     assert!(login.contains("<userName>SPECTER</userName>"), "{login}");
+
+    // The community pages: the logo, the patch page with its download
+    // button, and the patch itself.
+    assert!(index.contains("name=\"SOCOMCA_PATCH\""), "a patch to offer: {index}");
+    let logo = get("/SOCOMCA_SVML/images/codedesigner-logo.gif");
+    assert!(
+        logo.contains("Content-Type: image/gif\r\n") && logo.contains("\r\n\r\nGIF89a"),
+        "{logo}"
+    );
+    let page = get("/SOCOMCA_SVML/download/patchDownload.jsp");
+    assert!(page.contains("<SOCOM_PLUGIN") && page.contains("name=\"download_patch\""), "{page}");
+    assert!(page.contains("name=\"chatOutput\""), "the SOCOM plugin needs it: {page}");
+    let patch = get("/SOCOMCA_SVML/download/TRIDENT0.ZDB");
+    assert!(
+        patch.contains("application/octet-stream") && patch.ends_with("\r\n\r\nCAPATCH"),
+        "{patch}"
+    );
+    let home = get("/SOCOMCA_SVML/home.jsp");
+    assert!(
+        home.contains("codedesigner-logo.gif") && home.contains("name=\"menuPatch\""),
+        "{home}"
+    );
 
     // The emulator's NAT: names to the gateway, canonical ports to ours.
     let gateway = crate::EMULATOR_GATEWAY;

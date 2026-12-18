@@ -40,6 +40,16 @@ pub(crate) async fn serve(
             format!("no patch file at {}: unpatched consoles get a 404", path.display()),
         ),
     }
+    let svo_patch = shared.config.svo_patch_path();
+    match std::fs::metadata(&svo_patch) {
+        Ok(meta) => shared
+            .log
+            .info(NAME, format!("SVO patch {} ({} bytes)", svo_patch.display(), meta.len())),
+        Err(_) => shared.log.info(
+            NAME,
+            format!("no SVO patch at {}: the patch page offers none", svo_patch.display()),
+        ),
+    }
     loop {
         let Ok((socket, peer)) = listener.accept().await else { continue };
         let socket = shared.tapped(socket, peer);
@@ -204,13 +214,14 @@ async fn svo(
     );
     let mac = page.mac.map(|m| format!("X-SVOMac: {m}\r\n")).unwrap_or_default();
     let header = format!(
-        "{version} 200 OK\r\nServer: Apache\r\nContent-Type: {}; charset=UTF-8\r\n{mac}Content-Length: {}\r\n\
+        "{version} 200 OK\r\nServer: Apache\r\nContent-Type: {}{}\r\n{mac}Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         page.content_type,
+        if page.content_type.starts_with("text/") { "; charset=UTF-8" } else { "" },
         page.body.len()
     );
     if socket.write_all(header.as_bytes()).await.is_err()
-        || socket.write_all(page.body.as_bytes()).await.is_err()
+        || socket.write_all(&page.body).await.is_err()
     {
         probe.error();
         return;
