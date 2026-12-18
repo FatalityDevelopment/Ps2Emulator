@@ -14,7 +14,7 @@ use crate::{
     medius::{
         io::{Reader, Writer, width},
         scert::{self, Packet, context, rc4, rsa},
-        types::{class, lobby, rt, status},
+        types::{class, lobby, lobby_ext, rt, status},
     },
 };
 
@@ -165,18 +165,26 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
         request.extend_from_slice(&field.to_le_bytes());
     }
     console.write(&Packet::new(rt::CLIENT_APP_TOSERVER, request));
-    let entry = console.reply(lobby::UNIVERSE_STATUS_LIST_RESPONSE);
-    assert_eq!(entry.len(), 560, "the size SOCOM CA's handler consumes");
+    // The SVO URL first, under the same message ID.
+    let svo = console.reply(lobby_ext::UNIVERSE_SVO_URL_RESPONSE);
+    assert_eq!(&svo[..21], &id);
+    assert!(svo[21..].starts_with(b"http://") && svo.ends_with(&[0]), "{svo:02X?}");
+    // Then the variable information, packed, with the filter echoed.
+    let entry = console.reply(lobby_ext::UNIVERSE_VARIABLE_INFORMATION_RESPONSE);
     assert_eq!(&entry[..21], &id, "the message ID is echoed");
-    let mut r = Reader::new(&entry[24..]);
+    let mut r = Reader::new(&entry[21..]);
     assert_eq!(r.i32(), 0, "success");
+    assert_eq!(r.u32(), 0x37E, "the filter");
+    assert_eq!(r.i32(), 1, "universe ID");
     assert_eq!(r.string(128), "Test Universe");
     assert!(r.string(128).parse::<std::net::Ipv4Addr>().is_ok(), "MAS's address");
     assert_eq!(r.i32(), i32::from(mas_port));
     r.skip(256);
     assert_eq!(r.i32(), 1, "up");
     r.skip(8);
+    r.skip(128); // extra info (no billing: 0x80 is not asked for)
     assert_eq!(r.bytes(1), [1], "end of list");
+    assert_eq!(entry.len(), 21 + 8 + 4 + 128 + 132 + 256 + 12 + 128 + 1);
     console.reply(lobby::UNIVERSE_NEWS_RESPONSE);
 
     drop(online);

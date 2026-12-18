@@ -3,8 +3,9 @@
 //! (where MAS is, the patch level) and the universe news.
 //!
 //! Newer clients (v > 108) get the answer at once. SOCOM: Combined Assault
-//! asks with GetUniverseInformation (lobby 0xC8) and reads a 560-byte
-//! universe status list entry (lobby 0xCA) and the same news.
+//! asks with GetUniverseInformation (lobby 0xC8) and reads the SVO URL
+//! (lobby ext 0x1E), the universe's variable information (lobby ext 0x11)
+//! and the same news (lobby 0xC9).
 
 use std::sync::Arc;
 
@@ -113,11 +114,20 @@ impl Muis {
         );
         let id = &conn.state.muis_message_id;
         if conn.state.muis_status_list {
-            let entry = status_list_entry(shared, id);
+            let filter = conn.state.muis_info_type;
+            if filter & info::SVO_URL != 0 {
+                let mut w = Writer::new();
+                w.bytes(&id[..21]).bytes(svo_url(shared).as_bytes()).u8(0);
+                conn.peer.send_app(
+                    class::MESSAGE_CLASS_LOBBY_EXT,
+                    lobby_ext::UNIVERSE_SVO_URL_RESPONSE,
+                    &w.finish(),
+                );
+            }
             conn.peer.send_app(
-                class::MESSAGE_CLASS_LOBBY,
-                lobby::UNIVERSE_STATUS_LIST_RESPONSE,
-                &entry,
+                class::MESSAGE_CLASS_LOBBY_EXT,
+                lobby_ext::UNIVERSE_VARIABLE_INFORMATION_RESPONSE,
+                &variable_information(shared, id, filter),
             );
             self.news(conn);
             return;
@@ -162,18 +172,57 @@ impl Muis {
     }
 }
 
-/// The universe status list entry SOCOM: Combined Assault reads (560 bytes;
-/// its handler at EE 0x0086BAF0 consumes exactly that): `[message ID:21]
-/// [pad:3][status:4][name:128][MAS address:128][MAS port:4]
-/// [description:256][status:4][users:4][max users:4][end of list:1][pad:3]`.
-fn status_list_entry(shared: &Shared, id: &[u8]) -> Vec<u8> {
+/// The universe info filter's bits (MediusUniverseVariableInformationInfoFilter).
+mod info {
+    pub(super) const ID: u32 = 1 << 2;
+    pub(super) const NAME: u32 = 1 << 3;
+    pub(super) const DNS: u32 = 1 << 4;
+    pub(super) const DESCRIPTION: u32 = 1 << 5;
+    pub(super) const STATUS: u32 = 1 << 6;
+    pub(super) const BILLING: u32 = 1 << 7;
+    pub(super) const EXTRA_INFO: u32 = 1 << 8;
+    pub(super) const SVO_URL: u32 = 1 << 9;
+}
+
+/// The SVO URL: the patch HTTP server's root.
+fn svo_url(shared: &Shared) -> String {
+    format!("http://{}:{}/", shared.server_ip, shared.config.patch_port)
+}
+
+/// The universe's variable information as SOCOM: Combined Assault parses it
+/// (EE 0x0086BB90), packed: `[message ID:21][status:4][filter:4]`, then
+/// for each bit of `filter`: ID `[id:4]`, NAME `[128]`, DNS `[128][port:4]`,
+/// DESCRIPTION `[256]`, STATUS `[status:4][users:4][max users:4]`, BILLING
+/// `[8][128]`, EXTRA_INFO `[128]` (SVO_URL came in its own message), then
+/// `[end of list:1]`. The filter is echoed: the client keeps it as the
+/// fields it now has.
+fn variable_information(shared: &Shared, id: &[u8], filter: u32) -> Vec<u8> {
     let config = &shared.config;
     let mut w = Writer::new();
-    w.bytes(&id[..21]).pad(3).i32(0);
-    w.string(&config.universe_name, 128);
-    w.string(&shared.server_ip.to_string(), 128).i32(i32::from(config.mas_port));
-    w.string(&config.universe_description, 256);
-    w.i32(1).i32(shared.store.lock().presence.len() as i32).i32(config.max_clients.max(1) as i32);
-    w.u8(1).pad(3);
+    w.bytes(&id[..21]).i32(0).u32(filter);
+    if filter & info::ID != 0 {
+        w.i32(1);
+    }
+    if filter & info::NAME != 0 {
+        w.string(&config.universe_name, 128);
+    }
+    if filter & info::DNS != 0 {
+        w.string(&shared.server_ip.to_string(), 128).i32(i32::from(config.mas_port));
+    }
+    if filter & info::DESCRIPTION != 0 {
+        w.string(&config.universe_description, 256);
+    }
+    if filter & info::STATUS != 0 {
+        w.i32(1)
+            .i32(shared.store.lock().presence.len() as i32)
+            .i32(config.max_clients.max(1) as i32);
+    }
+    if filter & info::BILLING != 0 {
+        w.string("", 8).string("", 128);
+    }
+    if filter & info::EXTRA_INFO != 0 {
+        w.string("", 128);
+    }
+    w.u8(1);
     w.finish()
 }
