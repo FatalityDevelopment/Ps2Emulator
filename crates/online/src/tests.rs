@@ -570,6 +570,32 @@ fn nat_patch_and_the_gateway_rules() {
     assert!(get("/other").starts_with("HTTP/1.1 404"));
     assert!(get("/stats").contains("\"playersOnline\":0"));
 
+    // SVO (SOCOM: Combined Assault's community): the index with its MAC,
+    // then the login post.
+    let mac = "0123456789abcdef0123456789abcdef";
+    let mut socket = TcpStream::connect(address("Patch")).unwrap();
+    write!(socket, "GET /SOCOMCA_SVML/index.jsp HTTP/1.0\r\nX-SVOMac: {mac}\r\n\r\n").unwrap();
+    let mut index = String::new();
+    socket.read_to_string(&mut index).unwrap();
+    assert!(index.starts_with("HTTP/1.0 200 OK"), "{index}");
+    let expected = crate::svo::server_mac(mac).unwrap();
+    assert!(index.contains(&format!("X-SVOMac: {expected}\r\n")), "{index}");
+    assert!(index.contains("name=\"loginEncryptedURI\"") && index.contains("<BROWSER_INIT"));
+    let form = "userName=SPECTER&passWord=x";
+    let mut socket = TcpStream::connect(address("Patch")).unwrap();
+    write!(
+        socket,
+        "POST /SOCOMCA_SVML/account/Account_Encrypted_Login_Submit.jsp HTTP/1.0\r\n\
+         Content-Length: {}\r\n\r\n{form}",
+        form.len()
+    )
+    .unwrap();
+    let mut login = String::new();
+    socket.read_to_string(&mut login).unwrap();
+    assert!(login.contains("text/svml"), "{login}");
+    assert!(login.contains("<message>ACCT_LOGIN_SUCCESS</message>"), "{login}");
+    assert!(login.contains("<userName>SPECTER</userName>"), "{login}");
+
     // The emulator's NAT: names to the gateway, canonical ports to ours.
     let gateway = crate::EMULATOR_GATEWAY;
     let services = online.services(gateway);

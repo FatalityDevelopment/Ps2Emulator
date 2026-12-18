@@ -184,7 +184,7 @@ mod info {
     pub(super) const SVO_URL: u32 = 1 << 9;
 }
 
-/// The SVO URL: the patch HTTP server's root.
+/// The SVO URL: the index of [`crate::svo`] on the patch HTTP server.
 /// A string as SOCOM: Combined Assault's serializer reads one (EE
 /// 0x00827928): its length with the closing NUL, in one byte below 128 or
 /// as `[0x80 | high][low]`, then the bytes and the NUL.
@@ -202,7 +202,7 @@ fn counted_string(text: &str) -> Vec<u8> {
 }
 
 fn svo_url(shared: &Shared) -> String {
-    format!("http://{}:{}/", shared.server_ip, shared.config.patch_port)
+    crate::svo::index_url(&shared.server_ip.to_string(), shared.config.patch_port)
 }
 
 /// The universe's variable information as SOCOM: Combined Assault parses it
