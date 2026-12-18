@@ -300,6 +300,19 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
     console.send(rt::CLIENT_APP_TOSERVER, request);
     assert_eq!(console.reply(0x32).len(), 52);
 
+    // FileDownload (the player's profile, on the way into the community):
+    // there is none, so one 508-byte reply ends it with an error status.
+    let mut request = vec![class::MESSAGE_CLASS_LOBBY, lobby::FILE_DOWNLOAD];
+    request.extend_from_slice(&[0; 172]);
+    request.extend_from_slice(&id);
+    request.extend_from_slice(&[0; 3]);
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    let download = console.reply(lobby::FILE_DOWNLOAD_RESPONSE);
+    assert_eq!(download.len(), 508, "what SOCOM CA's callback reads");
+    assert_eq!(Reader::new(&download[476..]).i32(), 3, "transfer status: error");
+    assert_ne!(Reader::new(&download[480..]).i32(), 0, "a failed load");
+    assert_eq!(&download[484..505], &id);
+
     // CreateGame as SOCOM CA sends it (lobby ext 0x2F, 232 bytes), then its
     // WorldReport (lobby ext 0x30, 384 bytes) with the map rotation in the
     // stats: the game list carries them back.

@@ -534,6 +534,7 @@ impl Mls {
             lobby::ACCOUNT_UPDATE_STATS => self.update_stats(conn, body),
             lobby::UPDATE_LADDER_STATS => self.update_ladder(conn, body),
             lobby::FILE_LIST_FILES => self.file_list(conn, body),
+            lobby::FILE_DOWNLOAD => self.file_download(conn, body),
             lobby::POLICY => mas::policy(&self.shared, conn, body),
             lobby::GET_CLAN_MEMBER_LIST => {
                 let mut w = mas::status_reply(body, status::MEDIUS_NO_RESULT);
@@ -1407,6 +1408,22 @@ impl Mls {
         w.i32(status::MEDIUS_SUCCESS).bytes(&id).u8(1).pad(2);
         self.shared.log.info(NAME, format!("FileListFiles {:?}: empty", text(body, 0, 128)));
         Self::send(conn, lobby::FILE_LIST_FILES_RESPONSE, &mut w);
+    }
+
+    /// FileDownload: no file is kept, so the one reply ends the transfer
+    /// with an error. SOCOM: Combined Assault loads the player's profile
+    /// this way on the way into its online community (CLobbyFileIO); its
+    /// callback (EE 0x005F0900) reads `[data:464][start:4][size:4]
+    /// [packet:4][transfer status:4][callback status:4][message ID:21]
+    /// [pad:3]` and takes any status but 0 as the load failing with it.
+    fn file_download(&self, conn: &Conn, body: &[u8]) {
+        const ID_AT: usize = 172;
+        const XFER_ERROR: i32 = 3;
+        let id = fixed(body.get(ID_AT..ID_AT + width::MESSAGE_ID), width::MESSAGE_ID);
+        let mut w = Writer::new();
+        w.pad(464).i32(0).i32(0).i32(0).i32(XFER_ERROR).i32(-1).bytes(&id).pad(3);
+        self.shared.log.info(NAME, format!("FileDownload {:?}: no such file", text(body, 0, 128)));
+        Self::send(conn, lobby::FILE_DOWNLOAD_RESPONSE, &mut w);
     }
 
     fn games_in_room(&self, room: i32, app_id: i32) -> i32 {
