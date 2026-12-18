@@ -181,7 +181,10 @@ pub(crate) mod lobby {
     pub(crate) const ADD_TO_IGNORE_LIST_RESPONSE: u8 = 0xC3;
     pub(crate) const REMOVE_FROM_IGNORE_LIST: u8 = 0xC4;
     pub(crate) const REMOVE_FROM_IGNORE_LIST_RESPONSE: u8 = 0xC5;
+    /// MediusGetUniverseInformation (v > 108: SOCOM: Combined Assault).
+    pub(crate) const GET_UNIVERSE_INFORMATION: u8 = 0xC8;
     pub(crate) const UNIVERSE_NEWS_RESPONSE: u8 = 0xC9;
+    pub(crate) const UNIVERSE_STATUS_LIST_RESPONSE: u8 = 0xCA;
     pub(crate) const UPDATE_LADDER_STATS: u8 = 0xCE;
     pub(crate) const UPDATE_LADDER_STATS_RESPONSE: u8 = 0xCF;
     pub(crate) const CLAN_LADDER_LIST: u8 = 0xD2;
