@@ -164,6 +164,9 @@ pub(crate) struct ClientState {
     pub(crate) medius_version: u16,
     pub(crate) app_id: i32,
     pub(crate) crypt_key_received: bool,
+    /// The game key sent to a newer client that made no key exchange, for
+    /// what it then encrypts.
+    pub(crate) game_key: Option<[u8; 64]>,
     /// The client's RSA modulus (64 bytes, little-endian), once sent.
     pub(crate) client_key: Vec<u8>,
     pub(crate) established: bool,
@@ -200,6 +203,7 @@ impl Default for ClientState {
             medius_version: 108,
             app_id: 0,
             crypt_key_received: false,
+            game_key: None,
             client_key: Vec::new(),
             established: false,
             session_key: String::new(),
@@ -381,9 +385,8 @@ async fn client<H: Handler>(
                 pending.extend_from_slice(&buffer[..n]);
                 while let Some((mut packet, used)) = Packet::read(&pending) {
                     pending.drain(..used);
-                    if let (Some(hash), true) = (packet.hash, conn.state.crypt_key_received)
-                        && let Some(key) = peer.key()
-                    {
+                    let key = if conn.state.crypt_key_received { peer.key() } else { conn.state.game_key };
+                    if let (Some(hash), Some(key)) = (packet.hash, key) {
                         let clear = scert::clear_prefix(packet.kind, packet.payload.len());
                         rc4::decrypt(&key, &hash, &mut packet.payload[clear..]);
                     }
@@ -493,13 +496,20 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
         }
         rt::CLIENT_CONNECT_READY_REQUIRE => {
             conn.state.scert_id = NEXT_SCERT.fetch_add(1, Ordering::Relaxed);
-            if handler.options().cryptkey_game
-                && let Some(key) = conn.peer.key()
-            {
-                conn.peer.send(
-                    Packet::new(rt::SERVER_CRYPTKEY_GAME, key.to_vec()),
-                    context::SERVER_SESSION,
-                );
+            if let Some(key) = conn.peer.key() {
+                if handler.options().cryptkey_game {
+                    conn.peer.send(
+                        Packet::new(rt::SERVER_CRYPTKEY_GAME, key.to_vec()),
+                        context::SERVER_SESSION,
+                    );
+                }
+            } else {
+                // No key exchange (SOCOM: Combined Assault): the client still
+                // waits for a game key before it is ready, as Horizon sends.
+                let mut key = [0u8; 64];
+                crate::crypto::fill_random(&mut key);
+                conn.state.game_key = Some(key);
+                conn.peer.send_raw(&Packet::new(rt::SERVER_CRYPTKEY_GAME, key.to_vec()));
             }
             let accept = connect_accept(&conn.state, conn.state.scert_id as u16, 1, conn.peer.ip());
             conn.peer.send(accept, context::SERVER_SESSION);

@@ -145,6 +145,8 @@ fn a_v111_console_connects_in_the_clear_and_gets_the_universe() {
     let require = console.expect(rt::SERVER_CONNECT_REQUIRE);
     assert_eq!(require.hash, None, "no session key, so in the clear");
     console.write(&Packet::new(rt::CLIENT_CONNECT_READY_REQUIRE, Vec::new()));
+    let game = console.expect(rt::SERVER_CRYPTKEY_GAME);
+    assert_eq!((game.payload.len(), game.hash), (64, None), "a game key, in the clear");
     let accept = console.expect(rt::SERVER_CONNECT_ACCEPT_TCP);
     assert_eq!(accept.payload.len(), 12, "[player:2][scert id:4][count:2][ip:4]");
     // SOCOM CA sends no CONNECT_READY_TCP; the server completes on its own.
