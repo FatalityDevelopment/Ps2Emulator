@@ -8,6 +8,7 @@
 //! room connection gets are marked so.
 
 mod debug;
+mod presence;
 mod social;
 
 use std::{
@@ -105,6 +106,9 @@ struct Lobbyist {
     world_id: Option<i32>,
     /// Whether this connection counts in the account's presence.
     present: bool,
+    /// The slot mask of SOCOM: Combined Assault's buddy-update
+    /// subscription on this connection (0: none), see [`presence`].
+    buddy_slots: u32,
 }
 
 /// A host's WorldReport0 about its game.
@@ -243,16 +247,37 @@ impl Mls {
         let world = conn.state.world_id.unwrap_or(0);
         let lobby =
             data.channels.get(&world).map_or_else(|| "Community".to_owned(), |c| c.name.clone());
+        let was_online = data.presence.contains_key(&id);
         data.connected(id, world, &lobby);
         drop(data);
-        if let Some(entry) = self.clients.lock().expect("client lock").get_mut(&conn.peer.id) {
-            entry.account_id = Some(id);
-            entry.present = true;
+        self.with_client(conn, |c| {
+            c.account_id = Some(id);
+            c.present = true;
+        });
+        if !was_online {
+            self.push_presence(id);
         }
+        self.send_buddy_list(conn);
         self.shared.log.info(
             NAME,
             format!("client {} is {name:?} (account {id}, world {world:#X})", conn.peer.id),
         );
+    }
+
+    /// Runs `f` on this connection's entry, registering it first: SOCOM:
+    /// Combined Assault's connections finish their handshake without
+    /// [`Handler::on_connect_complete`].
+    fn with_client<R>(&self, conn: &Conn, f: impl FnOnce(&mut Lobbyist) -> R) -> R {
+        let mut clients = self.clients.lock().expect("client lock");
+        let entry = clients.entry(conn.peer.id).or_insert_with(|| Lobbyist {
+            peer: Arc::clone(&conn.peer),
+            app_id: conn.state.app_id,
+            account_id: None,
+            world_id: conn.state.world_id,
+            present: false,
+            buddy_slots: 0,
+        });
+        f(entry)
     }
 
     fn is_room_connection(&self, conn: &Conn) -> bool {
@@ -408,6 +433,7 @@ impl Handler for Mls {
                 account_id: None,
                 world_id: conn.state.world_id,
                 present: false,
+                buddy_slots: 0,
             },
         );
         self.resolve_account(conn, &[]);
@@ -436,6 +462,11 @@ impl Handler for Mls {
             }
             if entry.is_some_and(|e| e.present) {
                 data.disconnected(account);
+                let offline = !data.presence.contains_key(&account);
+                drop(data);
+                if offline {
+                    self.push_presence(account);
+                }
             }
         }
     }
@@ -627,8 +658,10 @@ impl Mls {
                 w.bytes(&filter);
                 conn.peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, 0x32, &w.finish());
             }
-            // SOCOM CA's lobby notices that its client expects no reply to.
-            0x20 | 0x21 => {}
+            // SOCOM CA's buddy-update subscription (answered by pushes) and
+            // the matching request its client sends before it reconnects.
+            presence::SUBSCRIBE => self.subscribe(conn, body),
+            0x21 => {}
             lobby_ext::GAME_LIST_EXTRA_INFO | lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE => {
                 let games: Vec<Game> =
                     self.shared.store.lock().games(conn.state.app_id).cloned().collect();

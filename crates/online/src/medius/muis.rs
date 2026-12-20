@@ -188,7 +188,7 @@ mod info {
 /// A string as SOCOM: Combined Assault's serializer reads one (EE
 /// 0x00827928): its length with the closing NUL, in one byte below 128 or
 /// as `[0x80 | high][low]`, then the bytes and the NUL.
-fn counted_string(text: &str) -> Vec<u8> {
+pub(crate) fn counted_string(text: &str) -> Vec<u8> {
     let bytes = &text.as_bytes()[..text.len().min(0x7FFD)];
     let length = bytes.len() + 1;
     let mut out = if length < 0x80 {
