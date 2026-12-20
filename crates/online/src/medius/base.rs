@@ -104,16 +104,29 @@ impl Peer {
 
     /// Sends `packet` as it is (plaintext, or already encrypted).
     pub(crate) fn send_raw(&self, packet: &Packet) {
-        let bytes = packet.serialize();
+        self.log_out(packet, if packet.hash.is_some() { " (already encrypted)" } else { "" });
+        self.queue(packet);
+    }
+
+    /// Logs `packet` going out: its kind, what it is and its payload.
+    fn log_out(&self, packet: &Packet, note: &str) {
         self.shared.log.debug(self.server, || {
+            let name = if packet.hash.is_none() { app_name(packet) } else { String::new() };
             format!(
-                "-> {} {:02X} ({} bytes) {}",
+                "-> {} {:02X}{}{} ({} bytes) {}",
                 self.id,
                 packet.kind,
+                name,
+                note,
                 packet.payload.len(),
-                hex(&bytes)
+                hex(&packet.payload)
             )
         });
+    }
+
+    /// Queues `packet` for the connection.
+    fn queue(&self, packet: &Packet) {
+        let bytes = packet.serialize();
         self.probe.sent(bytes.len());
         let _ = self.out.send(Out::Data(bytes));
     }
@@ -123,13 +136,17 @@ impl Peer {
         let context =
             if self.newer.load(Ordering::Relaxed) { context::CLIENT_SESSION } else { context };
         if let (Some(key), None) = (self.key(), packet.hash) {
+            // Logged in the clear: the encrypted bytes tell nothing.
+            self.log_out(&packet, " (encrypted)");
             let clear = scert::clear_prefix(packet.kind, packet.payload.len());
             let (cipher, hash) = rc4::encrypt(&key, context, &packet.payload[clear..]);
             packet.payload.truncate(clear);
             packet.payload.extend(cipher);
             packet.hash = Some(hash);
+            self.queue(&packet);
+        } else {
+            self.send_raw(&packet);
         }
-        self.send_raw(&packet);
     }
 
     /// Sends a Medius message (SERVER_APP), encrypted as server traffic.
@@ -401,8 +418,8 @@ async fn client<H: Handler>(
                         rc4::decrypt(&key, &hash, &mut packet.payload[clear..]);
                     }
                     shared.log.debug(name, || format!(
-                        "<- {} {:02X} ({} bytes) {}",
-                        peer.id, packet.kind, packet.payload.len(), hex(&packet.payload)
+                        "<- {} {:02X}{} ({} bytes) {}",
+                        peer.id, packet.kind, app_name(&packet), packet.payload.len(), hex(&packet.payload)
                     ));
                     probe.request();
                     if !dispatch(&*handler, &mut conn, &packet, &shared) {
@@ -754,6 +771,18 @@ pub(crate) fn message_id(body: &[u8]) -> Vec<u8> {
     id
 }
 
+/// ` lobby NAME (0xNN)` for an application message (to or from the server), else nothing.
+fn app_name(packet: &Packet) -> String {
+    match packet.kind {
+        super::types::rt::CLIENT_APP_TOSERVER | super::types::rt::SERVER_APP => {
+            super::types::app_message_name(&packet.payload)
+                .map(|n| format!(" {n}"))
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,5 +811,21 @@ mod tests {
         assert_eq!(parse_address("0x000A0000"), Some(0xA0000));
         assert_eq!(parse_address("655360"), Some(655360));
         assert_eq!(parse_address(""), None);
+    }
+
+    #[test]
+    fn application_messages_are_named_in_logs() {
+        let message = app(
+            super::super::types::class::MESSAGE_CLASS_LOBBY,
+            super::super::types::lobby::GET_MY_CLANS,
+            &[],
+        );
+        assert_eq!(app_name(&message), " lobby GET_MY_CLANS (0x7C)");
+        let ext = app(
+            super::super::types::class::MESSAGE_CLASS_LOBBY_EXT,
+            super::super::types::lobby_ext::CHANNEL_LIST_EXTRA_INFO,
+            &[],
+        );
+        assert_eq!(app_name(&ext), " lobby-ext CHANNEL_LIST_EXTRA_INFO (0x1F)");
     }
 }
