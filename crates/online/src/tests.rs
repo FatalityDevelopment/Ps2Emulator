@@ -313,6 +313,17 @@ fn a_v111_console_with_a_session_key_gets_client_context_traffic() {
     assert_ne!(Reader::new(&download[480..]).i32(), 0, "a failed load");
     assert_eq!(&download[484..505], &id);
 
+    // AddToBuddyListConfirmation (lobby ext 0x05, [id:21][session key:17]
+    // [pad:2][account:4][type:4]): the lobby 0x44 reply is the 64 bytes
+    // SOCOM CA's handler consumes, not SOCOM II's 72.
+    let mut add = Writer::new();
+    add.bytes(&id).string("", width::SESSION_KEY).pad(2).i32(4).i32(1);
+    let mut request =
+        vec![class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::ADD_TO_BUDDY_LIST_CONFIRMATION];
+    request.extend(add.finish());
+    console.send(rt::CLIENT_APP_TOSERVER, request);
+    assert_eq!(console.reply(lobby::ADD_TO_BUDDY_LIST_CONFIRMATION_RESPONSE).len(), 64);
+
     // CreateGame as SOCOM CA sends it (lobby ext 0x2F, 232 bytes), then its
     // WorldReport (lobby ext 0x30, 384 bytes) with the map rotation in the
     // stats: the game list carries them back.
@@ -390,6 +401,7 @@ fn a_v111_console_begins_a_session_on_mas() {
     console.medius_plain(class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GET_ACCESS_LEVEL_INFO, &id);
     let access = console.reply(lobby_ext::GET_ACCESS_LEVEL_INFO_RESPONSE);
     assert_eq!(access.len(), 32);
+    assert_eq!(Reader::new(&access[28..]).i32(), 2, "a verified account");
     console.medius_plain(class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::GET_SERVER_TIME, &id);
     let time = console.reply(lobby_ext::GET_SERVER_TIME_RESPONSE);
     assert_eq!(time.len(), 36);

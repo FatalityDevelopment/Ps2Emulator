@@ -242,7 +242,11 @@ impl Mls {
         };
         let mut w = mas::status_reply(body, code);
         w.i32(if name.is_empty() { 0 } else { target }).string(&name, NAME);
-        w.pad(0x48 - (width::MESSAGE_ID + 3 + 4 + 4 + NAME));
+        // SOCOM II's library reads 0x48 bytes; SOCOM: Combined Assault's
+        // (Medius 1.11, handler EE 0x86A7C0) ends at the name, 0x40, and a
+        // longer reply misaligns everything after it and drops the session.
+        let size = if conn.state.medius_version > 108 { 0x40 } else { 0x48 };
+        w.pad(size - (width::MESSAGE_ID + 3 + 4 + 4 + NAME));
         Self::send(conn, lobby::ADD_TO_BUDDY_LIST_CONFIRMATION_RESPONSE, &mut w);
     }
 

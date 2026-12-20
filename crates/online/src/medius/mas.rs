@@ -97,14 +97,21 @@ pub(crate) fn status_reply(body: &[u8], code: i32) -> Writer {
 
 /// Lobby-ext requests both MAS and MLS answer (SOCOM: Combined Assault
 /// asks them right after logging in); `false` if `kind` is not one.
-/// GetAccessLevelInfo gets `[...status][access level:4]` (32 bytes; 0 is an
-/// ordinary player), GetServerTime `[...status][GMT seconds:4][time
+/// GetAccessLevelInfo gets `[...status][access level:4]` (32 bytes; see
+/// [`VERIFIED_ACCOUNT`]), GetServerTime `[...status][GMT seconds:4][time
 /// zone:4]` (36 bytes; zone 0 is GMT): the sizes its client consumes.
+/// The access level every account gets: bit 0x2 marks it verified. SOCOM:
+/// Combined Assault keeps that bit (its callback at EE 0x5D6B40) and
+/// refuses friend invitations from an unverified account ("You must verify
+/// your SOCOM: Combined Assault account"); retail verified accounts on its
+/// community pages. Every account here counts as verified.
+pub(crate) const VERIFIED_ACCOUNT: i32 = 0x2;
+
 pub(crate) fn lobby_ext_info(conn: &mut Conn, kind: u8, body: &[u8]) -> bool {
     let mut w = status_reply(body, status::MEDIUS_SUCCESS);
     let reply = match kind {
         lobby_ext::GET_ACCESS_LEVEL_INFO => {
-            w.i32(0);
+            w.i32(VERIFIED_ACCOUNT);
             lobby_ext::GET_ACCESS_LEVEL_INFO_RESPONSE
         }
         // Two SOCOM CA sends on the lobby whose replies are a status (28
