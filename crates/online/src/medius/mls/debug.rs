@@ -225,8 +225,13 @@ impl Mls {
         account: i32,
     ) -> Result<String, String> {
         let peer = self.peer(client).map_err(|_| "client is gone".to_owned())?;
-        let slots =
-            self.clients.lock().expect("client lock").get(&client).map_or(0, |c| c.buddy_slots);
+        let slots = self
+            .clients
+            .lock()
+            .expect("client lock")
+            .get(&client)
+            .and_then(|c| c.subscriptions.iter().find(|s| s.list == super::presence::List::Friends))
+            .map_or(0, |s| s.slots);
         if slots == 0 {
             return Err("that connection has no buddy subscription".into());
         }
@@ -442,6 +447,51 @@ impl Mls {
             "'{account_name}' (acct {account}) is now in room 0x{:X} {}",
             target.channel_id, target.name
         ))
+    }
+
+    /// Answers virtual player `name`'s open clan invitation as it would:
+    /// accepted (it joins the clan, whose roster sees it come in) or
+    /// declined.
+    pub(crate) fn debug_clan_respond(&self, name: &str, accept: bool) -> Result<String, String> {
+        use crate::medius::types::invitation;
+        let (account, clan, clan_name) = {
+            let mut data = self.shared.store.lock();
+            let account = data
+                .account_by_name(name.trim())
+                .map(|a| a.account_id)
+                .ok_or_else(|| format!("no account '{name}'"))?;
+            let id = data
+                .invitations
+                .values()
+                .find(|i| {
+                    i.account_id == account && i.status == invitation::CLAN_INVITATION_UNDECIDED
+                })
+                .map(|i| i.invitation_id)
+                .ok_or_else(|| format!("'{name}' has no open clan invitation"))?;
+            let invitation = data.invitations.get_mut(&id).expect("found");
+            invitation.status = if accept { invitation::CLAN_INVITATION_ACCEPT } else { 2 };
+            invitation.response_ms = crate::log::now_ms();
+            let clan = invitation.clan_id;
+            if accept {
+                if let Some(c) = data.clan_mut(clan)
+                    && !c.members.contains(&account)
+                {
+                    c.members.push(account);
+                }
+                if let Some(a) = data.accounts.get_mut(&account) {
+                    a.clan_id = clan;
+                }
+            }
+            data.mark_dirty();
+            let clan_name = data.clan(clan).map(|c| c.clan_name.clone()).unwrap_or_default();
+            (account, clan, clan_name)
+        };
+        if accept {
+            self.push_clan(clan, super::presence::Event::Added, account);
+            Ok(format!("'{name}' joined clan {clan} {clan_name}"))
+        } else {
+            Ok(format!("'{name}' declined clan {clan} {clan_name}"))
+        }
     }
 
     /// Takes virtual player `name` out.

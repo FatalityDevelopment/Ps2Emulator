@@ -42,13 +42,40 @@ pub(super) enum Event {
     Removed = 5,
 }
 
-/// The slot mask a subscription asks updates for (0 if `body` is not one).
-pub(super) fn subscription_slots(body: &[u8]) -> u32 {
+/// A subscription: the slots its updates go to, and which list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Subscription {
+    pub(super) slots: u32,
+    pub(super) list: List,
+}
+
+/// The list a subscription follows: the body's list type (0 friends, 1 a
+/// clan's members) and target (the clan ID).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum List {
+    Friends,
+    Clan(i32),
+}
+
+/// The subscription in `body` (lobby ext 0x20 after its class and ID), if
+/// it is one: `[length:4][version:1][type:1][request:4][slots:4]` and the
+/// subscription itself (EE 0x8673F8 writes it from its slot): `[field
+/// mask:4][slot index:4][target:4][0:4][list type:2][kind:1]`.
+pub(super) fn subscription(body: &[u8]) -> Option<Subscription> {
     let word = |at: usize| {
-        body.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+        body.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
     };
-    // [length:4][version:1][type:1][request:4][slots:4]
-    if body.get(5).copied().unwrap_or(0) == 0 { 0 } else { word(10) }
+    if body.get(5).copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    let slots = word(10).filter(|&s| s != 0)?;
+    let target = word(22).unwrap_or(0) as i32;
+    let list = match body.get(30..32).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0) {
+        0 => List::Friends,
+        1 => List::Clan(target),
+        _ => return None,
+    };
+    Some(Subscription { slots, list })
 }
 
 /// One entry: `account` as its friends see it.
@@ -92,51 +119,72 @@ pub(super) fn push_raw(data: &Data, slots: u32, event: u8, accounts: &[i32]) -> 
 }
 
 impl Mls {
-    /// A subscription: remembers its slots and pushes the friends list. It
-    /// comes before any request that names the account; then the list
-    /// goes out once the account is known ([`Mls::send_buddy_list`]).
+    /// A subscription: remembers it and pushes its list. It comes before
+    /// any request that names the account; then the lists go out once the
+    /// account is known ([`Mls::send_lists`]).
     pub(super) fn subscribe(&self, conn: &Conn, body: &[u8]) {
-        let slots = subscription_slots(body);
-        if slots == 0 {
-            return;
-        }
-        self.with_client(conn, |c| c.buddy_slots = slots);
-        self.send_buddy_list(conn);
+        let Some(subscription) = subscription(body) else { return };
+        self.with_client(conn, |c| {
+            c.subscriptions.retain(|s| s.list != subscription.list);
+            c.subscriptions.push(subscription);
+        });
+        self.send_lists(conn, Some(subscription.list));
     }
 
-    /// The friends list, to a subscribed connection whose account is known.
-    pub(super) fn send_buddy_list(&self, conn: &Conn) {
+    /// The lists a connection whose account is known subscribed to (all,
+    /// or `only` that one): its friends, its clan's members (but itself).
+    pub(super) fn send_lists(&self, conn: &Conn, only: Option<List>) {
         let Some(me) = conn.state.account_id else { return };
-        let slots = self
+        let subscriptions = self
             .clients
             .lock()
             .expect("client lock")
             .get(&conn.peer.id)
-            .map_or(0, |c| c.buddy_slots);
-        if slots == 0 {
-            return;
-        }
+            .map(|c| c.subscriptions.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| only.is_none_or(|l| l == s.list))
+            .collect::<Vec<_>>();
         let data = self.shared.store.lock();
-        let buddies = data.accounts.get(&me).map(|a| a.buddies.clone()).unwrap_or_default();
-        let buddies: Vec<i32> =
-            buddies.into_iter().filter(|b| data.accounts.contains_key(b)).collect();
-        if buddies.is_empty() {
-            return;
-        }
-        let message = push(&data, slots, Event::Added, &buddies);
+        let messages: Vec<Vec<u8>> = subscriptions
+            .iter()
+            .filter_map(|s| {
+                let accounts: Vec<i32> = match s.list {
+                    List::Friends => {
+                        data.accounts.get(&me).map(|a| a.buddies.clone()).unwrap_or_default()
+                    }
+                    List::Clan(clan) => {
+                        data.clans.get(&clan).map(|c| c.members.clone()).unwrap_or_default()
+                    }
+                };
+                let accounts: Vec<i32> = accounts
+                    .into_iter()
+                    .filter(|&a| a != me && data.accounts.contains_key(&a))
+                    .collect();
+                (!accounts.is_empty()).then(|| push(&data, s.slots, Event::Added, &accounts))
+            })
+            .collect();
         drop(data);
-        conn.peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, PUSH, &message);
+        for message in messages {
+            conn.peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, PUSH, &message);
+        }
     }
 
-    /// Pushes `event` about `about` to every subscribed connection of `to`.
-    pub(super) fn push_buddy(&self, to: i32, event: Event, about: i32) {
+    /// Pushes `event` about `about` to every subscription `wants` picks
+    /// (given the connection's account and the subscription's list).
+    fn push_where(&self, event: Event, about: i32, wants: impl Fn(Option<i32>, List) -> bool) {
         let targets: Vec<_> = self
             .clients
             .lock()
             .expect("client lock")
             .values()
-            .filter(|c| c.account_id == Some(to) && c.buddy_slots != 0)
-            .map(|c| (std::sync::Arc::clone(&c.peer), c.buddy_slots))
+            .flat_map(|c| {
+                c.subscriptions
+                    .iter()
+                    .filter(|s| c.account_id != Some(about) && wants(c.account_id, s.list))
+                    .map(|s| (std::sync::Arc::clone(&c.peer), s.slots))
+                    .collect::<Vec<_>>()
+            })
             .collect();
         if targets.is_empty() {
             return;
@@ -152,19 +200,39 @@ impl Mls {
         }
     }
 
-    /// Tells everyone who has `account` as a friend that it came online or
-    /// went offline.
+    /// Pushes `event` about `about` to `to`'s friends list.
+    pub(super) fn push_buddy(&self, to: i32, event: Event, about: i32) {
+        self.push_where(event, about, |account, list| account == Some(to) && list == List::Friends);
+    }
+
+    /// Pushes `event` about `about` to everyone following clan `clan`.
+    pub(super) fn push_clan(&self, clan: i32, event: Event, about: i32) {
+        self.push_where(event, about, |_, list| list == List::Clan(clan));
+    }
+
+    /// Tells everyone who has `account` as a friend or a clan mate that it
+    /// came online or went offline.
     pub(super) fn push_presence(&self, account: i32) {
-        let friends: Vec<i32> = {
+        let (friends, clans): (Vec<i32>, Vec<i32>) = {
             let data = self.shared.store.lock();
-            data.accounts
-                .values()
-                .filter(|a| a.buddies.contains(&account))
-                .map(|a| a.account_id)
-                .collect()
+            (
+                data.accounts
+                    .values()
+                    .filter(|a| a.buddies.contains(&account))
+                    .map(|a| a.account_id)
+                    .collect(),
+                data.clans
+                    .values()
+                    .filter(|c| c.members.contains(&account))
+                    .map(|c| c.clan_id)
+                    .collect(),
+            )
         };
         for friend in friends {
             self.push_buddy(friend, Event::Online, account);
+        }
+        for clan in clans {
+            self.push_clan(clan, Event::Online, account);
         }
     }
 }
@@ -174,14 +242,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_subscription_names_its_slots() {
+    fn a_subscription_names_its_slots_and_list() {
         // As SOCOM CA sends it after joining a room (lobby ext 0x20).
         let body = [
             0x21, 0, 0, 0, 1, 1, 4, 0, 0, 0, 1, 0, 0, 0, 0x7F, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 3,
         ];
-        assert_eq!(subscription_slots(&body), 1);
-        assert_eq!(subscription_slots(&[0x06, 0, 0, 0, 1, 0]), 0, "a push is not one");
+        assert_eq!(subscription(&body), Some(Subscription { slots: 1, list: List::Friends }));
+        assert_eq!(subscription(&[0x06, 0, 0, 0, 1, 0]), None, "a push is not one");
+        // After creating clan 1: slot 1 (mask 2), target 1, list type 1.
+        let body = [
+            0x21, 0, 0, 0, 1, 1, 5, 0, 0, 0, 2, 0, 0, 0, 0x7F, 2, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 3,
+        ];
+        assert_eq!(subscription(&body), Some(Subscription { slots: 2, list: List::Clan(1) }));
     }
 
     #[test]
