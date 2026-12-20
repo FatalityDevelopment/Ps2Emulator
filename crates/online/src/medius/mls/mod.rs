@@ -220,15 +220,20 @@ impl Mls {
         }
     }
 
-    /// Ties the connection to the account MAS logged in (by the access key
-    /// the client connected with) and counts it as present.
-    fn resolve_account(&self, conn: &mut Conn) {
+    /// Ties the connection to the account MAS logged in and counts it as
+    /// present: by the access key the client connected with or, when that
+    /// names no session (SOCOM: Combined Assault connects with an empty
+    /// one), by the session key a request carries after its message ID.
+    fn resolve_account(&self, conn: &mut Conn, body: &[u8]) {
         if conn.state.account_id.is_some() {
             return;
         }
         let mut data = self.shared.store.lock();
-        let Some((id, name)) = data
-            .account_by_session(&conn.state.access_key)
+        let carried = text(body, width::MESSAGE_ID, width::SESSION_KEY);
+        let Some((id, name)) = [conn.state.access_key.as_str(), carried.as_str()]
+            .into_iter()
+            .filter(|key| !key.is_empty())
+            .find_map(|key| data.account_by_session(key))
             .map(|a| (a.account_id, a.account_name.clone()))
         else {
             return;
@@ -405,7 +410,7 @@ impl Handler for Mls {
                 present: false,
             },
         );
-        self.resolve_account(conn);
+        self.resolve_account(conn, &[]);
     }
 
     fn on_session(&self, conn: &mut Conn) {
@@ -436,7 +441,7 @@ impl Handler for Mls {
     }
 
     fn on_medius(&self, conn: &mut Conn, message_class: u8, kind: u8, body: &[u8]) {
-        self.resolve_account(conn);
+        self.resolve_account(conn, body);
         if message_class == class::MESSAGE_CLASS_LOBBY {
             if self.social(conn, kind, body) {
                 return;
