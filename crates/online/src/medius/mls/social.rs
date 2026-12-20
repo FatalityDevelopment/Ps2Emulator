@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Mls, PAD3_BODY, SESSION_BODY, fixed, int, text};
+use super::{Mls, PAD3_BODY, SESSION_BODY, fixed, int, presence::Event, text};
 use crate::{
     log::now_ms,
     medius::{
@@ -205,6 +205,10 @@ impl Mls {
             (false, true) => lobby::ADD_TO_IGNORE_LIST_RESPONSE,
             (false, false) => lobby::REMOVE_FROM_IGNORE_LIST_RESPONSE,
         };
+        if buddies && code == status::MEDIUS_SUCCESS {
+            let event = if add { Event::Added } else { Event::Removed };
+            self.push_buddy(me, event, target);
+        }
         let what = if buddies { "buddy" } else { "ignore" };
         self.shared.log.info(
             "MLS",
@@ -240,6 +244,11 @@ impl Mls {
                 (status::MEDIUS_REQUEST_ACCEPTED, name)
             }
         };
+        if code == status::MEDIUS_REQUEST_ACCEPTED {
+            // Friends both ways at once: both lists show it.
+            self.push_buddy(me, Event::Added, target);
+            self.push_buddy(target, Event::Added, me);
+        }
         let mut w = mas::status_reply(body, code);
         w.i32(if name.is_empty() { 0 } else { target }).string(&name, NAME);
         // SOCOM II's library reads 0x48 bytes; SOCOM: Combined Assault's
