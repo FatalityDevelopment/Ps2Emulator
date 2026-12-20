@@ -16,6 +16,7 @@
 //! GET /lobby/leave?name=N                       take it out
 //! GET /mls/app?class=4&id=0x22&hex=..[&client=C]   any app message to a lobby connection
 //! GET /friends/push?account=A[&event=4][&client=C]  a SOCOM CA friends-list push
+//! GET /clan/respond?name=N[&accept=1]          a virtual player answers its clan invitation
 //! GET /chat?text=T[&client=C][&name=BOT][&account=0]
 //!                                               lobby chat from anyone, to C's world
 //! GET /worlds                                   DME worlds, their players and fake clients
@@ -182,6 +183,9 @@ pub(crate) async fn answer(target: &str, shared: &Shared, mls: &Mls) -> Reply {
             let client = mls.debug_resolve_client(q.get("client"))?;
             let event = q.number_or("event", 4)? as u8;
             mls.debug_friend_push(client, event, q.number("account")? as i32)
+        }
+        "/clan/respond" => {
+            mls.debug_clan_respond(q.required("name")?, q.number_or("accept", 1)? != 0)
         }
         "/rooms" => Ok(mls.debug_rooms_report()),
         "/lobby/join" => mls.debug_virtual_join(q.required("name")?, q.get("room")),

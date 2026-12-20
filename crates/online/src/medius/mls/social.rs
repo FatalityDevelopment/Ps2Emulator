@@ -568,8 +568,12 @@ impl Mls {
                 }
                 data.mark_dirty();
             }
-            code
+            (code, id)
         };
+        let (code, id) = code;
+        if code == status::MEDIUS_SUCCESS {
+            self.push_clan(id, Event::Removed, player);
+        }
         Self::send_status(conn, body, lobby::REMOVE_PLAYER_FROM_CLAN_RESPONSE, code);
     }
 
@@ -606,6 +610,10 @@ impl Mls {
             }
             status::MEDIUS_SUCCESS
         });
+        if code == status::MEDIUS_SUCCESS {
+            let clan = self.shared.store.lock().accounts.get(&target).map_or(0, |a| a.clan_id);
+            self.push_clan(clan, Event::Added, target);
+        }
         Self::send_status(conn, body, lobby::ADD_PLAYER_TO_CLAN_RESPONSE, code);
     }
 
@@ -721,6 +729,10 @@ impl Mls {
             }
             code
         };
+        if code == status::MEDIUS_SUCCESS && response == invitation::CLAN_INVITATION_ACCEPT {
+            let clan = self.shared.store.lock().accounts.get(&me).map_or(0, |a| a.clan_id);
+            self.push_clan(clan, Event::Added, me);
+        }
         Self::send_status(conn, body, lobby::RESPOND_TO_CLAN_INVITATION_RESPONSE, code);
     }
 
@@ -742,8 +754,16 @@ impl Mls {
     fn invitations_sent(&self, conn: &Conn, body: &[u8]) {
         let data = self.shared.store.lock();
         let clan = Self::my_clan(&data, conn);
-        let mut sent: Vec<_> =
-            data.invitations.values().filter(|i| Some(i.clan_id) == clan).cloned().collect();
+        // Only the open ones: SOCOM: Combined Assault lists every row as
+        // "Invite to NAME" on its roster, even players who joined.
+        let mut sent: Vec<_> = data
+            .invitations
+            .values()
+            .filter(|i| {
+                Some(i.clan_id) == clan && i.status == invitation::CLAN_INVITATION_UNDECIDED
+            })
+            .cloned()
+            .collect();
         sent.sort_by_key(|i| i.invitation_id);
         let rows = page(&sent, int(body, SESSION_BODY), int(body, SESSION_BODY + 4));
         Self::send_list(

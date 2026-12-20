@@ -106,9 +106,9 @@ struct Lobbyist {
     world_id: Option<i32>,
     /// Whether this connection counts in the account's presence.
     present: bool,
-    /// The slot mask of SOCOM: Combined Assault's buddy-update
-    /// subscription on this connection (0: none), see [`presence`].
-    buddy_slots: u32,
+    /// SOCOM: Combined Assault's friend and clan-member subscriptions on
+    /// this connection, see [`presence`].
+    subscriptions: Vec<presence::Subscription>,
 }
 
 /// A host's WorldReport0 about its game.
@@ -257,7 +257,7 @@ impl Mls {
         if !was_online {
             self.push_presence(id);
         }
-        self.send_buddy_list(conn);
+        self.send_lists(conn, None);
         self.shared.log.info(
             NAME,
             format!("client {} is {name:?} (account {id}, world {world:#X})", conn.peer.id),
@@ -275,7 +275,7 @@ impl Mls {
             account_id: None,
             world_id: conn.state.world_id,
             present: false,
-            buddy_slots: 0,
+            subscriptions: Vec::new(),
         });
         f(entry)
     }
@@ -433,7 +433,7 @@ impl Handler for Mls {
                 account_id: None,
                 world_id: conn.state.world_id,
                 present: false,
-                buddy_slots: 0,
+                subscriptions: Vec::new(),
             },
         );
         self.resolve_account(conn, &[]);
