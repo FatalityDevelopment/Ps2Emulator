@@ -19,6 +19,8 @@ use crate::{Activity, Shared, status::Probe, traffic::Tapped};
 const NAME: &str = "Patch";
 const PATCH_NAME: &str = "APACHE00.ZDB";
 const TRANSFER_LIMIT: Duration = Duration::from_secs(120);
+/// How long a connection may stay open without sending a request.
+const IDLE_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_HEAD: usize = 8192;
 
 /// What `/stats` reports.
@@ -57,8 +59,30 @@ pub(crate) async fn serve(
             (Arc::clone(&shared), Arc::clone(&probe), Arc::clone(&stats), path.clone());
         tokio::spawn(async move {
             let _connection = probe.connected();
-            if timeout(TRANSFER_LIMIT, client(socket, &shared, &probe, &stats, path)).await.is_err()
-            {
+            // SOCOM: Combined Assault's SVO client opens its next connection
+            // ahead of time and leaves it waiting for the whole session.
+            // Closing it under the console stops the console's lobby socket
+            // receiving about a minute later (its recv() returns nothing,
+            // the RT layer times out after 30 s and the game drops
+            // offline), so the request head may take IDLE_LIMIT; only the
+            // answer has TRANSFER_LIMIT.
+            let mut socket = socket;
+            let mut head = Vec::new();
+            let complete = timeout(IDLE_LIMIT, read_head(&mut socket, &mut head)).await;
+            if complete.is_err() || !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let how = if complete.is_err() { "idle too long" } else { "closed by the console" };
+                shared.log.info(
+                    NAME,
+                    format!(
+                        "{peer}: no request ({how}), {} bytes: {:?}",
+                        head.len(),
+                        String::from_utf8_lossy(&head)
+                    ),
+                );
+                return;
+            }
+            let work = client(socket, head, &shared, &probe, &stats, path);
+            if timeout(TRANSFER_LIMIT, work).await.is_err() {
                 shared.log.warn(NAME, format!("{peer}: timed out"));
             }
         });
@@ -87,15 +111,8 @@ fn stats_json(activity: &Activity, shared: &Shared) -> String {
     .to_string()
 }
 
-async fn client(
-    mut socket: Tapped<TcpStream>,
-    shared: &Shared,
-    probe: &Probe,
-    stats: &Stats,
-    path: PathBuf,
-) {
-    let peer = socket.get_ref().peer_addr().map_or_else(|_| "?".into(), |a| a.to_string());
-    let mut head = Vec::new();
+/// Reads until the end of the request head (or the connection ends).
+async fn read_head(socket: &mut Tapped<TcpStream>, head: &mut Vec<u8>) {
     let mut buffer = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < MAX_HEAD {
         match socket.read(&mut buffer).await {
@@ -103,6 +120,17 @@ async fn client(
             Ok(n) => head.extend_from_slice(&buffer[..n]),
         }
     }
+}
+
+async fn client(
+    mut socket: Tapped<TcpStream>,
+    head: Vec<u8>,
+    shared: &Shared,
+    probe: &Probe,
+    stats: &Stats,
+    path: PathBuf,
+) {
+    let peer = socket.get_ref().peer_addr().map_or_else(|_| "?".into(), |a| a.to_string());
     probe.received(head.len());
     let text = String::from_utf8_lossy(&head).into_owned();
     let request = text.lines().next().unwrap_or_default().to_owned();
