@@ -59,13 +59,13 @@ pub(crate) async fn serve(
             (Arc::clone(&shared), Arc::clone(&probe), Arc::clone(&stats), path.clone());
         tokio::spawn(async move {
             let _connection = probe.connected();
-            // SOCOM: Combined Assault's SVO client opens its next connection
-            // ahead of time and leaves it waiting for the whole session.
-            // Closing it under the console stops the console's lobby socket
-            // receiving about a minute later (its recv() returns nothing,
-            // the RT layer times out after 30 s and the game drops
-            // offline), so the request head may take IDLE_LIMIT; only the
-            // answer has TRANSFER_LIMIT.
+            // A console may connect and send its request much later: SOCOM:
+            // Combined Assault's browser starts a page's background image
+            // load and stops driving it, so that connection waits. Closing
+            // it after TRANSFER_LIMIT was followed by the lobby going quiet
+            // about a minute later, so the request head may take
+            // IDLE_LIMIT; only the answer has TRANSFER_LIMIT. (The data
+            // replies in `svo` no longer start such loads at login.)
             let mut socket = socket;
             let mut head = Vec::new();
             let complete = timeout(IDLE_LIMIT, read_head(&mut socket, &mut head)).await;

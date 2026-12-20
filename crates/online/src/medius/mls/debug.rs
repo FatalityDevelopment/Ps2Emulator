@@ -203,6 +203,39 @@ impl Mls {
         Ok(())
     }
 
+    /// Any application message to a lobby connection.
+    pub(crate) fn debug_app(
+        &self,
+        client: u64,
+        message_class: u8,
+        kind: u8,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let peer = self.peer(client).map_err(|_| "client is gone".to_owned())?;
+        peer.send_app(message_class, kind, body);
+        Ok(())
+    }
+
+    /// A friends-list push to `client` (see `presence`): `event` about
+    /// `account`, with the connection's subscription slots.
+    pub(crate) fn debug_friend_push(
+        &self,
+        client: u64,
+        event: u8,
+        account: i32,
+    ) -> Result<String, String> {
+        let peer = self.peer(client).map_err(|_| "client is gone".to_owned())?;
+        let slots =
+            self.clients.lock().expect("client lock").get(&client).map_or(0, |c| c.buddy_slots);
+        if slots == 0 {
+            return Err("that connection has no buddy subscription".into());
+        }
+        let message =
+            super::presence::push_raw(&self.shared.store.lock(), slots, event, &[account]);
+        peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, super::presence::PUSH, &message);
+        Ok(format!("event {event} about account {account} pushed (slots {slots:#X})"))
+    }
+
     /// Lobby chat from anyone: a ChatFwdMessage (broadcast) to every lobby
     /// connection in `client`'s world, `client` included. Returns how many
     /// got it.
@@ -396,6 +429,8 @@ impl Mls {
         }
         data.add_virtual(account, target.channel_id, &target.name);
         drop(data);
+        // Its friends see it come online (or change rooms).
+        self.push_presence(account);
         self.shared.log.info(
             NAME,
             format!(
@@ -421,6 +456,7 @@ impl Mls {
             return Err(format!("'{account_name}' is not a virtual player"));
         }
         drop(data);
+        self.push_presence(account);
         self.shared.log.info(NAME, format!("virtual player {account_name:?} removed"));
         Ok(format!("'{account_name}' left"))
     }
