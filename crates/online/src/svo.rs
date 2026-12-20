@@ -88,6 +88,13 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
                 Err(_) => svml(home(shared, &base)),
             }
         }
+        // Data the game reads without showing a page. A page here would
+        // start loading its logo in the background, and the game stops
+        // driving its browser once the data is in: that load then holds
+        // the browser's only HTTP connection (stuck connecting) and every
+        // later load fails, which crashes the game when it asks for its
+        // friends' ranks (EE 0x5AD300).
+        "commerce_purchaselist.jsp" | "stats_careerrankinfo.jsp" => svml(empty_data()),
         "patchdownload.jsp" => svml(patch(shared, &base)),
         "patchdownload_submit.jsp" => svml(patch_progress()),
         "status.jsp" => svml(status(shared, &base)),
@@ -98,6 +105,11 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         _ => svml(home(shared, &base)),
     };
     Page { content_type, body, mac }
+}
+
+/// A data reply with nothing in it: no purchases, no ranks.
+fn empty_data() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n</SVML>".into()
 }
 
 fn header(head: &str, name: &str) -> Option<String> {

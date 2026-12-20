@@ -14,6 +14,8 @@
 //! GET /rooms                                    briefing rooms: players (status, game), games, community
 //! GET /lobby/join?name=N[&room=0x44|US EAST]    put a virtual player in a briefing room
 //! GET /lobby/leave?name=N                       take it out
+//! GET /mls/app?class=4&id=0x22&hex=..[&client=C]   any app message to a lobby connection
+//! GET /friends/push?account=A[&event=4][&client=C]  a SOCOM CA friends-list push
 //! GET /chat?text=T[&client=C][&name=BOT][&account=0]
 //!                                               lobby chat from anyone, to C's world
 //! GET /worlds                                   DME worlds, their players and fake clients
@@ -167,6 +169,19 @@ pub(crate) async fn answer(target: &str, shared: &Shared, mls: &Mls) -> Reply {
             }
             mls.debug_poke(client, address, &data)?;
             Ok(format!("poked {} byte(s) at 0x{address:08X}", data.len()))
+        }
+        "/mls/app" => {
+            let client = mls.debug_resolve_client(q.get("client"))?;
+            let class = q.number("class")? as u8;
+            let kind = q.number("id")? as u8;
+            let body = unhex(q.get("hex").unwrap_or(""))?;
+            mls.debug_app(client, class, kind, &body)?;
+            Ok(format!("app message {class}/{kind:#04X} ({} bytes) sent", body.len()))
+        }
+        "/friends/push" => {
+            let client = mls.debug_resolve_client(q.get("client"))?;
+            let event = q.number_or("event", 4)? as u8;
+            mls.debug_friend_push(client, event, q.number("account")? as i32)
         }
         "/rooms" => Ok(mls.debug_rooms_report()),
         "/lobby/join" => mls.debug_virtual_join(q.required("name")?, q.get("room")),

@@ -16,13 +16,9 @@
 //! [`counted_string`]). Events the game takes: 4 adds or updates an entry,
 //! 5 removes one, 3 is a friend coming online or going offline.
 //!
-//! NOT ENABLED ([`PUSH_FRIENDS`]): with these pushes the entry lands in the
-//! game's list (seen at 0x792F80: account, name, 184 bytes), but a moment
-//! later the game crashes (address error at EE 0x5AD300 in its community
-//! browser, fn 0x5AD150: the page object at +0xFCCC is NULL), at login and
-//! after a room join alike. fn 0x5D2060 walks the friends list and drives
-//! the community state (0x7932A0 went to 21). Until that is understood the
-//! server records subscriptions and sends nothing.
+//! The game also asks its community site for its friends' ranks
+//! (`rankInfoURI`) once the list has entries; that only works while its
+//! browser's HTTP connection is free (see `crate::svo`, the data replies).
 
 use super::Mls;
 use crate::medius::{
@@ -37,9 +33,6 @@ pub(super) const SUBSCRIBE: u8 = 0x20;
 pub(super) const PUSH: u8 = 0x22;
 /// Every field of an entry: IDs 0 to 6 and 9.
 const FIELDS: u32 = 0x27F;
-/// Whether friend entries are pushed (see the module notes: off, they
-/// crash the game for now).
-const PUSH_FRIENDS: bool = false;
 
 /// What a pushed entry tells the game.
 #[derive(Clone, Copy)]
@@ -76,13 +69,18 @@ fn entry(data: &Data, account: i32) -> Vec<u8> {
 
 /// A push of `event` about `accounts` to the subscription in `slots`.
 pub(super) fn push(data: &Data, slots: u32, event: Event, accounts: &[i32]) -> Vec<u8> {
+    push_raw(data, slots, event as u8, accounts)
+}
+
+/// [`push`] with any event number (the debug API tries others).
+pub(super) fn push_raw(data: &Data, slots: u32, event: u8, accounts: &[i32]) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend(0i32.to_le_bytes());
     body.extend(FIELDS.to_le_bytes());
     body.extend(0u32.to_le_bytes());
     body.extend(1u32.to_le_bytes());
     body.extend(slots.to_le_bytes());
-    body.push(event as u8);
+    body.push(event);
     body.push(accounts.len().min(255) as u8);
     for &account in accounts.iter().take(255) {
         body.extend(entry(data, account));
@@ -109,9 +107,6 @@ impl Mls {
     /// The friends list, to a subscribed connection whose account is known.
     pub(super) fn send_buddy_list(&self, conn: &Conn) {
         let Some(me) = conn.state.account_id else { return };
-        if !PUSH_FRIENDS {
-            return;
-        }
         let slots = self
             .clients
             .lock()
@@ -135,9 +130,6 @@ impl Mls {
 
     /// Pushes `event` about `about` to every subscribed connection of `to`.
     pub(super) fn push_buddy(&self, to: i32, event: Event, about: i32) {
-        if !PUSH_FRIENDS {
-            return;
-        }
         let targets: Vec<_> = self
             .clients
             .lock()

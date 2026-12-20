@@ -635,6 +635,15 @@ fn nat_patch_and_the_gateway_rules() {
         logo.contains("Content-Type: image/tm2\r\n") && logo.contains("\r\n\r\nTIM2"),
         "{logo}"
     );
+    // Data the game reads at login and for its friends' ranks: no page
+    // (whose logo would start a background load that never finishes).
+    for data in [
+        "/SOCOMCA_SVML/commerce/Commerce_PurchaseList.jsp?categoryID=default",
+        "/SOCOMCA_SVML/stats/Stats_CareerRankInfo.jsp?playerList=11,4",
+    ] {
+        let reply = get(data);
+        assert!(reply.ends_with("<SVML>\r\n</SVML>") && !reply.contains("<IMAGE"), "{reply}");
+    }
     let progress = get("/SOCOMCA_SVML/download/patchDownload_Submit.jsp");
     assert!(progress.contains("name=\"downloadProgressRect\""), "{progress}");
     let page = get("/SOCOMCA_SVML/download/patchDownload.jsp");
