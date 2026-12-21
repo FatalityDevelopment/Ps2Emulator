@@ -142,7 +142,11 @@ impl Peer {
         if let (Some(key), None) = (self.key(), packet.hash) {
             // Logged in the clear: the encrypted bytes tell nothing.
             self.log_out(&packet, " (encrypted)");
-            let clear = scert::clear_prefix(packet.kind, packet.payload.len());
+            let clear = scert::clear_prefix(
+                packet.kind,
+                &packet.payload,
+                self.newer.load(Ordering::Relaxed),
+            );
             let (cipher, hash) = rc4::encrypt(&key, context, &packet.payload[clear..]);
             packet.payload.truncate(clear);
             packet.payload.extend(cipher);
@@ -422,7 +426,8 @@ async fn client<H: Handler>(
                     pending.drain(..used);
                     let key = if conn.state.crypt_key_received { peer.key() } else { conn.state.game_key };
                     if let (Some(hash), Some(key)) = (packet.hash, key) {
-                        let clear = scert::clear_prefix(packet.kind, packet.payload.len());
+                        let newer = conn.state.medius_version > 108;
+                        let clear = scert::clear_prefix(packet.kind, &packet.payload, newer);
                         rc4::decrypt(&key, &hash, &mut packet.payload[clear..]);
                     }
                     shared.log.debug(name, || format!(

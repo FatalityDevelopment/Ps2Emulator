@@ -92,7 +92,7 @@ impl Console {
 
     /// Sends encrypted as client traffic.
     fn send(&mut self, kind: u8, mut payload: Vec<u8>) {
-        let clear = scert::clear_prefix(kind, payload.len());
+        let clear = scert::clear_prefix(kind, &payload, false);
         let (cipher, hash) = rc4::encrypt(&self.key, context::CLIENT_SESSION, &payload[clear..]);
         payload.truncate(clear);
         payload.extend(cipher);
@@ -110,7 +110,7 @@ impl Console {
             if let Some((mut packet, used)) = Packet::read(&self.pending) {
                 self.pending.drain(..used);
                 if let Some(hash) = packet.hash {
-                    let clear = scert::clear_prefix(packet.kind, packet.payload.len());
+                    let clear = scert::clear_prefix(packet.kind, &packet.payload, false);
                     rc4::decrypt(&self.key, &hash, &mut packet.payload[clear..]);
                 }
                 return packet;

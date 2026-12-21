@@ -80,9 +80,22 @@ impl Packet {
 }
 
 /// Bytes at the front of a payload that travel in the clear:
-/// CLIENT_APP_SINGLE keeps its 2-byte target index outside the cipher.
-pub(crate) fn clear_prefix(kind: u8, length: usize) -> usize {
-    if kind == rt::CLIENT_APP_SINGLE && length >= 2 { 2 } else { 0 }
+/// CLIENT_APP_SINGLE keeps its 2-byte target index outside the cipher, and
+/// a newer (v > 108) client's CLIENT_APP_LIST its target mask
+/// (`[mask length:1][mask]`).
+pub(crate) fn clear_prefix(kind: u8, payload: &[u8], newer: bool) -> usize {
+    match kind {
+        rt::CLIENT_APP_SINGLE if payload.len() >= 2 => 2,
+        rt::CLIENT_APP_LIST if newer => app_list_mask(payload).map_or(0, |mask| 1 + mask.len()),
+        _ => 0,
+    }
+}
+
+/// A newer client's CLIENT_APP_LIST target mask: bit `i` (of byte `i / 8`)
+/// is player `i`.
+pub(crate) fn app_list_mask(payload: &[u8]) -> Option<&[u8]> {
+    let length = usize::from(*payload.first()?);
+    (length <= 8 && length < payload.len()).then(|| &payload[1..1 + length])
 }
 
 /// The PS2's RC4 variant: a reversed initial table scrambled by the
@@ -251,6 +264,16 @@ pub(crate) mod rsa {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_newer_app_list_keeps_its_target_mask_in_the_clear() {
+        let list = [1, 0b10, 0xAA, 0xBB];
+        assert_eq!(app_list_mask(&list), Some(&[0b10][..]));
+        assert_eq!(clear_prefix(rt::CLIENT_APP_LIST, &list, true), 2);
+        assert_eq!(clear_prefix(rt::CLIENT_APP_LIST, &list, false), 0);
+        assert_eq!(clear_prefix(rt::CLIENT_APP_LIST, &[9, 1, 2], true), 0);
+        assert_eq!(clear_prefix(rt::CLIENT_APP_SINGLE, &[1, 0, 5], false), 2);
+    }
+
     use super::*;
 
     #[test]

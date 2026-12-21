@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::{
     base::{Conn, Handler, Options},
-    scert::{Packet, context},
+    scert::{self, Packet, context},
     types::{class, dme_app, rt},
     world::{Data, recv},
 };
@@ -46,6 +46,18 @@ pub(crate) fn disconnect_notify(index: u16, ip: &str) -> Vec<u8> {
     payload
 }
 
+/// The notifications for a newer (v > 108) client, which reads a 4-byte
+/// ID after the index (SOCOM: Combined Assault's parser, EE 0x849DB0,
+/// refuses any other length): `[index:2][id:4][ip:16]`, then the public
+/// key (64) for a connect. The ID is the player's index; the game does not
+/// use it.
+fn newer_notify(v108: &[u8], index: u16) -> Vec<u8> {
+    let mut payload = v108[..2].to_vec();
+    payload.extend(u32::from(index).to_le_bytes());
+    payload.extend(&v108[2..]);
+    payload
+}
+
 impl Dme {
     /// Tells the world's other joined players about `index` (when player
     /// notifications are on).
@@ -66,8 +78,32 @@ impl Dme {
                 && slot.receives(recv::NOTIFICATION)
                 && let Some(peer) = &slot.peer
             {
-                peer.send(Packet::new(kind, payload.clone()), context::SERVER_SESSION);
+                let payload = if slot.medius_version > 108 {
+                    newer_notify(&payload, index)
+                } else {
+                    payload.clone()
+                };
+                peer.send(Packet::new(kind, payload), context::SERVER_SESSION);
             }
+        }
+    }
+
+    /// Tells a newer (v > 108) joiner about the players already in its
+    /// world: SOCOM: Combined Assault waits for them before it goes on
+    /// joining (older clients do not need this).
+    fn introduce(&self, data: &Data, world: i32, index: u16) {
+        if !self.shared.config.dme_player_notifications {
+            return;
+        }
+        let Some(world) = data.worlds.get(&world) else { return };
+        let Some(joiner) = world.slots.get(&index) else { return };
+        let Some(peer) = joiner.peer.as_ref().filter(|_| joiner.medius_version > 108) else {
+            return;
+        };
+        for slot in world.slots.values().filter(|s| s.index != index && s.joined) {
+            let payload =
+                newer_notify(&connect_notify(slot.index, &slot.ip, &slot.public_key), slot.index);
+            peer.send(Packet::new(rt::SERVER_CONNECT_NOTIFY, payload), context::SERVER_SESSION);
         }
     }
 }
@@ -135,6 +171,7 @@ impl Handler for Dme {
             slot.joined = true;
         }
         self.notify(&worlds, world, index, true);
+        self.introduce(&worlds, world, index);
     }
 
     fn on_disconnect(&self, conn: &mut Conn) {
@@ -211,6 +248,23 @@ impl Handler for Dme {
                     slot.forward(source, &payload[2..]);
                 }
             }
+            rt::CLIENT_APP_LIST if conn.state.medius_version > 108 => {
+                // [mask length:1][mask: bit i = player i], then the data.
+                let Some(mask) = scert::app_list_mask(payload) else { return };
+                let data = &payload[1 + mask.len()..];
+                let targets = (0..mask.len() * 8)
+                    .filter(|i| mask[i / 8] & (1 << (i % 8)) != 0)
+                    .map(|i| i as u16);
+                for target in targets {
+                    if world.fakes.contains(&target) {
+                        world.record_for_fakes(source, Some(target), data);
+                    } else if let Some(slot) =
+                        world.slots.get(&target).filter(|s| s.joined && s.receives(recv::LIST))
+                    {
+                        slot.forward(source, data);
+                    }
+                }
+            }
             rt::CLIENT_APP_LIST if !payload.is_empty() => {
                 // [count:1][target:2] * count, then the data.
                 let count = usize::from(payload[0]);
@@ -238,5 +292,19 @@ impl Handler for Dme {
             rt::CLIENT_FLUSH_ALL | rt::CLIENT_FLUSH_SINGLE | rt::CLIENT_SET_AGG_TIME => {}
             _ => self.shared.log.info(NAME, format!("unhandled RT {kind:02X}: {}", hex(payload))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_clients_get_an_id_after_the_index() {
+        let connect = newer_notify(&connect_notify(1, "192.168.0.2", &[7; 64]), 1);
+        assert_eq!(connect.len(), 86);
+        assert_eq!(&connect[..6], &[1, 0, 1, 0, 0, 0]);
+        assert_eq!(&connect[6..17], b"192.168.0.2");
+        assert_eq!(newer_notify(&disconnect_notify(1, "192.168.0.2"), 1).len(), 22);
     }
 }
