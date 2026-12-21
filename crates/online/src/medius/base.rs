@@ -54,6 +54,14 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 /// How long a newer client may take to send CLIENT_CONNECT_READY_TCP after
 /// CONNECT_ACCEPT before the server completes the connect itself.
 const READY_TCP_WAIT: Duration = Duration::from_secs(3);
+/// Where the server's clock starts, in milliseconds (one day). A newer game
+/// (SOCOM CA) takes the time a timebase query answers as its game clock a
+/// few seconds after joining a world, and stamps what it shares before then
+/// with its own uptime. Its updates wait until the game clock passes those
+/// stamps, so a clock behind the console's uptime holds them back (a
+/// joiner's READY never reached the host). Retail servers had been up for
+/// days; starting a day ahead keeps the clock past any console's uptime.
+const SERVER_CLOCK_BASE: u32 = 86_400_000;
 /// The lobby's anti-cheat query cadence.
 const CHEAT_HEARTBEAT: Duration = Duration::from_secs(15);
 /// The EE range the lobby's anti-cheat query hashes (resident game code).
@@ -494,6 +502,11 @@ fn keepalive<H: Handler>(handler: &H, conn: &mut Conn) {
     }
 }
 
+/// The server's clock, as a timebase query answers it.
+pub(crate) fn server_time(started: Instant) -> u32 {
+    SERVER_CLOCK_BASE.wrapping_add(started.elapsed().as_millis() as u32)
+}
+
 /// One salted anti-cheat query (the lobby heartbeat).
 pub(crate) fn salted_cheat_query(conn: &mut Conn) {
     conn.state.last_cheat_query = Some(Instant::now());
@@ -596,10 +609,11 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
         rt::SERVER_CHEAT_QUERY => handler.on_cheat_response(conn, &packet.payload),
         // A newer client answers SERVER_ECHO with one.
         rt::SERVER_ECHO => {}
-        // [client time:4] → [client time:4][server time:4], in milliseconds.
+        // [client time:4] → [client time:4][server time:4], in milliseconds,
+        // on one clock for every console.
         rt::CLIENT_TIMEBASE_QUERY if packet.payload.len() >= 4 => {
             let mut notify = packet.payload[..4].to_vec();
-            notify.extend((conn.state.connected_at.elapsed().as_millis() as u32).to_le_bytes());
+            notify.extend(server_time(shared.started).to_le_bytes());
             conn.peer.send(
                 Packet::new(rt::SERVER_TIMEBASE_QUERY_NOTIFY, notify),
                 context::SERVER_SESSION,
@@ -825,6 +839,14 @@ fn app_name(packet: &Packet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_console_gets_one_clock_a_day_ahead() {
+        let started = Instant::now() - Duration::from_millis(1500);
+        let (first, second) = (server_time(started), server_time(started));
+        assert!(first >= SERVER_CLOCK_BASE + 1500);
+        assert!(second - first < 100, "two consoles asking together get the same time");
+    }
 
     #[test]
     fn connect_accept_is_23_bytes_for_v108() {

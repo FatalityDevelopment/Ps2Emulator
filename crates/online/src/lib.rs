@@ -33,6 +33,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 
 use tokio::{net::TcpListener, runtime::Runtime};
@@ -54,6 +55,8 @@ pub(crate) struct Shared {
     pub(crate) worlds: medius::world::Worlds,
     /// Who sees the traffic, if anyone.
     pub(crate) tap: traffic::MaybeTap,
+    /// When the servers started: the clock every console in a game shares.
+    pub(crate) started: Instant,
 }
 
 /// The running servers.
@@ -113,6 +116,7 @@ impl Online {
             store,
             worlds: medius::world::Worlds::default(),
             tap,
+            started: Instant::now(),
         });
         {
             let data = shared.store.lock();
