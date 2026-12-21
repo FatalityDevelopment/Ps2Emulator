@@ -137,6 +137,8 @@ pub(super) struct Native {
     arena: Option<Arena>,
     /// Mapping an arena failed: never try again.
     no_backend: bool,
+    /// Bytes of native code the arena keeps ([`ARENA_SIZE`]).
+    arena_size: usize,
     /// Names the arena's current contents.
     generation: u64,
     pub(super) state: Box<[u64; slot::COUNT]>,
@@ -170,6 +172,7 @@ impl Default for Native {
         Self {
             arena: None,
             no_backend: false,
+            arena_size: ARENA_SIZE,
             generation: ARENAS.fetch_add(1, Ordering::Relaxed),
             state: Box::new([0; slot::COUNT]),
             live: None,
@@ -246,6 +249,13 @@ pub(super) struct Exit {
 }
 
 impl Native {
+    /// No arena yet, and one of `bytes` once a block compiles: a small one
+    /// fills (and empties) after a few blocks.
+    #[cfg(test)]
+    pub(super) fn with_arena_size(bytes: usize) -> Self {
+        Self { arena_size: bytes, ..Self::default() }
+    }
+
     /// The unit's pipeline: as native code left it while the unit's
     /// registers are in the slots (its shape is what timing depends on),
     /// else `pipeline`, the unit's own.
@@ -360,6 +370,8 @@ impl Native {
         budget: u64,
         link: Option<LinkId>,
     ) -> Option<Ran> {
+        // `link` is of the arena's contents of now: compiling may empty it.
+        let generation = self.generation;
         let fresh = matches!(code, Code::Compiled(c) if c.generation == self.generation);
         if !fresh {
             if matches!(code, Code::Unsupported) {
@@ -375,8 +387,9 @@ impl Native {
             self.enter(vu);
         }
         let arena = self.arena.as_mut()?;
-        // (A link from before the arena was emptied is stale.)
-        if let Some(link) = link.filter(|_| compiled.generation == self.generation) {
+        // A link from before the arena was emptied is stale, and so is a
+        // block from before then, which is compiled again above.
+        if let Some(link) = link.filter(|_| self.generation == generation) {
             arena.link(link, compiled.id);
             self.linked.push(link);
         }
@@ -437,7 +450,7 @@ impl Native {
             return Code::Unsupported;
         };
         if self.arena.is_none() && !self.no_backend {
-            self.arena = Arena::new(ARENA_SIZE).ok();
+            self.arena = Arena::new(self.arena_size).ok();
             self.no_backend = self.arena.is_none();
         }
         let Some(arena) = &mut self.arena else { return Code::Unsupported };
