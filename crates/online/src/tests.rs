@@ -663,7 +663,14 @@ fn nat_patch_and_the_gateway_rules() {
         "{home}"
     );
     assert!(home.contains("type=\"CHAT_LOBBY\"") && home.contains("name=\"chatOutput\""), "{home}");
-    for page in ["players_online.jsp", "players.jsp", "clans.jsp", "status.jsp", "help.jsp"] {
+    for page in [
+        "players_online.jsp",
+        "players.jsp",
+        "clans.jsp",
+        "leaderboards.jsp",
+        "status.jsp",
+        "help.jsp",
+    ] {
         let svml = get(&format!("/SOCOMCA_SVML/{page}"));
         assert!(svml.contains("text/svml") && svml.ends_with("</SVML>"), "{page}: {svml}");
     }

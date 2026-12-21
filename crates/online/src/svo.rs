@@ -103,6 +103,7 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         "players_online.jsp" => svml(players_online(shared, &base)),
         "players.jsp" => svml(players(shared, &base)),
         "clans.jsp" => svml(clans(shared, &base)),
+        "leaderboards.jsp" => svml(leaderboards(shared, &base)),
         "help.jsp" => svml(help(shared, &base)),
         _ => svml(home(shared, &base)),
     };
@@ -316,10 +317,11 @@ fn patch_size(shared: &Shared) -> Option<u64> {
 }
 
 /// The home page's menu: (button name, label, tooltip, page).
-const MENU: [(&str, &str, &str, &str); 6] = [
+const MENU: [(&str, &str, &str, &str); 7] = [
     ("online", "Players Online", "Who is online, and where", "players_online.jsp"),
     ("players", "Player List", "Every player on this server", "players.jsp"),
     ("clans", "Clans", "The clans on this server", "clans.jsp"),
+    ("leaders", "Leaderboards", "The players with the most points", "leaderboards.jsp"),
     (
         "update",
         "Download Update",
@@ -561,7 +563,46 @@ fn players(shared: &Shared, base: &str) -> String {
     )
 }
 
-/// The clans: name, leader and size.
+/// The players with the most game points, best first.
+fn leaderboards(shared: &Shared, base: &str) -> String {
+    let rows: Vec<Vec<String>> = {
+        let data = shared.store.lock();
+        let mut accounts: Vec<_> = data.accounts.values().filter(|a| !a.is_banned).collect();
+        accounts.sort_by_key(|a| {
+            (std::cmp::Reverse(game_points(&a.account_stats)), a.account_name.to_ascii_lowercase())
+        });
+        accounts
+            .into_iter()
+            .take(50)
+            .enumerate()
+            .map(|(i, a)| {
+                let clan =
+                    data.clans.get(&a.clan_id).map(|c| c.clan_name.clone()).unwrap_or_default();
+                vec![
+                    (i + 1).to_string(),
+                    a.account_name.clone(),
+                    clan,
+                    game_points(&a.account_stats).to_string(),
+                ]
+            })
+            .collect()
+    };
+    grid_page(
+        shared,
+        base,
+        ("pageID_Leaderboards", "LEADERBOARDS"),
+        &[
+            ("#", 50, "center"),
+            ("Player", 200, "left"),
+            ("Clan", 200, "left"),
+            ("Points", 130, "center"),
+        ],
+        &rows,
+        ("The players with the most points", "players", "No players yet."),
+    )
+}
+
+/// The clans: name, leader, size and their members' points.
 fn clans(shared: &Shared, base: &str) -> String {
     let rows: Vec<Vec<String>> = {
         let data = shared.store.lock();
@@ -575,7 +616,13 @@ fn clans(shared: &Shared, base: &str) -> String {
                     .get(&c.leader_account_id)
                     .map(|a| a.account_name.clone())
                     .unwrap_or_default();
-                vec![c.clan_name.clone(), leader, c.members.len().to_string()]
+                let points: i32 = c
+                    .members
+                    .iter()
+                    .filter_map(|m| data.accounts.get(m))
+                    .map(|a| game_points(&a.account_stats))
+                    .sum();
+                vec![c.clan_name.clone(), leader, c.members.len().to_string(), points.to_string()]
             })
             .collect()
     };
@@ -583,7 +630,12 @@ fn clans(shared: &Shared, base: &str) -> String {
         shared,
         base,
         ("pageID_Clans", "CLANS"),
-        &[("Clan", 250, "left"), ("Leader", 220, "left"), ("Members", 110, "center")],
+        &[
+            ("Clan", 200, "left"),
+            ("Leader", 180, "left"),
+            ("Members", 100, "center"),
+            ("Points", 100, "center"),
+        ],
         &rows,
         ("The clans on this server", "clans", "No clans yet: create one from the online lobby."),
     )
