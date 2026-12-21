@@ -696,43 +696,55 @@ fn players(shared: &Shared, base: &str) -> String {
     )
 }
 
-/// The players with the most game points, best first.
+/// The players with the most game points, best first, with the totals of
+/// the games they finished.
 fn leaderboards(shared: &Shared, base: &str) -> String {
-    let rows: Vec<Vec<String>> = {
-        let data = shared.store.lock();
-        let mut accounts: Vec<_> = data.accounts.values().filter(|a| !a.is_banned).collect();
-        accounts.sort_by_key(|a| {
-            (std::cmp::Reverse(game_points(&a.account_stats)), a.account_name.to_ascii_lowercase())
-        });
-        accounts
-            .into_iter()
-            .take(50)
-            .enumerate()
-            .map(|(i, a)| {
-                let clan =
-                    data.clans.get(&a.clan_id).map(|c| c.clan_name.clone()).unwrap_or_default();
-                vec![
-                    (i + 1).to_string(),
-                    a.account_name.clone(),
-                    clan,
-                    game_points(&a.account_stats).to_string(),
-                ]
-            })
-            .collect()
-    };
+    let rows = leaderboard_rows(&shared.store.lock());
     grid_page(
         shared,
         base,
         ("pageID_Leaderboards", "LEADERBOARDS"),
         &[
-            ("#", 50, "center"),
-            ("Player", 200, "left"),
-            ("Clan", 200, "left"),
-            ("Points", 130, "center"),
+            ("#", 35, "center"),
+            ("Player", 140, "left"),
+            ("Clan", 105, "left"),
+            ("Points", 70, "center"),
+            ("Games", 55, "center"),
+            ("Wins", 50, "center"),
+            ("Kills", 55, "center"),
+            ("Deaths", 60, "center"),
         ],
         &rows,
         ("The players with the most points", "players", "No players yet."),
     )
+}
+
+/// The leaderboard's rows: rank, player, clan, game points, then games,
+/// wins, kills and deaths from the results the player's games posted.
+fn leaderboard_rows(data: &crate::medius::store::Data) -> Vec<Vec<String>> {
+    let mut accounts: Vec<_> = data.accounts.values().filter(|a| !a.is_banned).collect();
+    accounts.sort_by_key(|a| {
+        (std::cmp::Reverse(game_points(&a.account_stats)), a.account_name.to_ascii_lowercase())
+    });
+    accounts
+        .into_iter()
+        .take(50)
+        .enumerate()
+        .map(|(i, a)| {
+            let clan = data.clans.get(&a.clan_id).map(|c| c.clan_name.clone()).unwrap_or_default();
+            let total = |k: &str| a.career.get(k).copied().unwrap_or(0).to_string();
+            vec![
+                (i + 1).to_string(),
+                a.account_name.clone(),
+                clan,
+                game_points(&a.account_stats).to_string(),
+                total("games"),
+                total("wins"),
+                total("kills"),
+                total("deaths"),
+            ]
+        })
+        .collect()
 }
 
 /// The clans: name, leader, size and their members' points.
@@ -926,6 +938,19 @@ mod tests {
         assert_eq!(career("SVOGameID"), 0, "ids are not totals");
         record_results(&mut a, &[("recScore", -5000)]);
         assert_eq!(game_points(&a.account_stats), 0, "points stop at zero");
+    }
+
+    #[test]
+    fn the_leaderboard_ranks_by_points_and_shows_the_results_totals() {
+        let mut data = crate::medius::store::Data::default();
+        for (name, points, kills) in [("low", 900, 7), ("high", 1200, 3)] {
+            let a = data.create_account(name, String::new());
+            a.account_stats[4..8].copy_from_slice(&i32::to_le_bytes(points));
+            record_results(a, &[("kills", kills), ("deaths", 2), ("recWin", 1)]);
+        }
+        let rows = leaderboard_rows(&data);
+        assert_eq!(rows[0], ["1", "high", "", "1200", "1", "1", "3", "2"]);
+        assert_eq!(rows[1], ["2", "low", "", "900", "1", "1", "7", "2"]);
     }
 
     #[test]
