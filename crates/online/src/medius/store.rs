@@ -4,7 +4,7 @@
 //! when it changes.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -107,6 +107,10 @@ pub(crate) struct Account {
     pub(crate) ignores: Vec<i32>,
     #[serde(alias = "ClanId")]
     pub(crate) clan_id: i32,
+    /// Totals of the results SOCOM CA posts after each game
+    /// (`Game_Finish_Submit.jsp`: kills, deaths, missionTime, ...), with
+    /// `games` and `wins`.
+    pub(crate) career: BTreeMap<String, i64>,
 }
 
 impl Default for Account {
@@ -123,6 +127,7 @@ impl Default for Account {
             buddies: Vec::new(),
             ignores: Vec::new(),
             clan_id: 0,
+            career: BTreeMap::new(),
         }
     }
 }
@@ -306,6 +311,8 @@ pub(crate) struct Data {
     pub(crate) games: HashMap<i32, Game>,
     /// Session keys MAS issued, to the account they belong to.
     pub(crate) sessions: HashMap<String, i32>,
+    /// The cookies SVO logins handed out, to their account.
+    pub(crate) svo_sessions: HashMap<String, i32>,
     pub(crate) presence: HashMap<i32, Presence>,
     next_account_id: i32,
     next_clan_id: i32,

@@ -44,7 +44,14 @@ pub(crate) struct Page {
     pub(crate) body: Vec<u8>,
     /// The `X-SVOMac` to send back, when the client sent one.
     pub(crate) mac: Option<String>,
+    /// A `Set-Cookie` value, after a login.
+    pub(crate) cookie: Option<String>,
 }
+
+/// The cookie a login hands out. The game's SVO client sends it back with
+/// every later request, and that is how the server knows whose results a
+/// `Game_Finish_Submit.jsp` carries: the post names no player.
+const SESSION_COOKIE: &str = "SVOSESSION";
 
 /// The SVO URL consoles get with the universe.
 pub(crate) fn index_url(host: &str, port: u16) -> String {
@@ -75,11 +82,16 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
     let name = route.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
     let base = format!("http://{host}:{}{ROOT}", shared.config.patch_port);
     let svml = |text: String| ("text/svml", text.into_bytes());
+    let mut cookie = None;
     let (content_type, body) = match name.as_str() {
         _ if route == "/" || name == "index.jsp" => {
             svml(index(&base, patch_size(shared).is_some()))
         }
-        _ if name.contains("login") => svml(login(shared, body)),
+        _ if name.contains("login") => {
+            let (page, session) = login(shared, body);
+            cookie = session.map(|key| format!("{SESSION_COOKIE}={key}; path=/"));
+            svml(page)
+        }
         "codedesigner-logo.tm2" => ("image/tm2", LOGO_TM2.to_vec()),
         "codedesigner-logo.gif" => ("image/gif", LOGO_GIF.to_vec()),
         n if n.eq_ignore_ascii_case(PATCH_NAME) => {
@@ -98,8 +110,11 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         "game_create.jsp" => svml(game_create(&base)),
         "game_create_submit.jsp" => svml(game_created(shared)),
         "game_create_player_submit.jsp" => svml(game_player_created()),
-        // The game's other reports (its end: SVOGameID, endStatus,
-        // gameMode) want no page either.
+        "game_finish_submit.jsp" => {
+            finish_game(shared, session(head).as_deref(), body);
+            svml(empty_data())
+        }
+        // The game's other reports want no page either.
         _ if route.to_ascii_lowercase().contains("/game/") => svml(empty_data()),
         "stats_careerrankinfo.jsp" => svml(rank_info(shared, &query(head, "playerList"))),
         "profile_getplayerprofile.jsp" => svml(profile(shared, &query(head, "PlayerID"))),
@@ -113,7 +128,72 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         "help.jsp" => svml(help(shared, &base)),
         _ => svml(home(shared, &base)),
     };
-    Page { content_type, body, mac }
+    Page { content_type, body, mac, cookie }
+}
+
+/// The SVO session the request's `Cookie` names, if any.
+fn session(head: &str) -> Option<String> {
+    header(head, "Cookie")?.split(';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key.trim() == SESSION_COOKIE).then(|| value.trim().to_owned())
+    })
+}
+
+/// The fields of a game's results that are not counts to add up.
+const NOT_TOTALS: [&str; 4] = ["SVOGameID", "endStatus", "gameMode", "teamWon"];
+
+/// Records a game's results (`Game_Finish_Submit.jsp`, a form such as
+/// `SVOGameID=1&endStatus=1&gameMode=8&teamWon=0&kills=0&deaths=1&...
+/// &recScore=-4&...&revived=0`) for the player whose session it comes
+/// with: every count is added to the account's career, with one more game
+/// (and a win for `recWin`, `defuseWin` and the other `*Win` fields), and
+/// the game's scores (`recScore`, `defuseScore`, ...) to its game points,
+/// the STATS screen's, which do not go below zero.
+fn finish_game(shared: &Shared, session: Option<&str>, body: &[u8]) {
+    let text = String::from_utf8_lossy(body);
+    let fields: Vec<(&str, i64)> = text
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((key.trim(), value.trim().parse().ok()?))
+        })
+        .collect();
+    let mut data = shared.store.lock();
+    let account = session.and_then(|key| data.svo_sessions.get(key).copied());
+    let Some(a) = account.and_then(|id| data.accounts.get_mut(&id)) else {
+        drop(data);
+        shared.log.warn("SVO", "game results from a player without an SVO session: not recorded");
+        return;
+    };
+    record_results(a, &fields);
+    let summary = format!(
+        "game results for \"{}\": {} games, {} wins, {} game points",
+        a.account_name,
+        a.career.get("games").copied().unwrap_or(0),
+        a.career.get("wins").copied().unwrap_or(0),
+        game_points(&a.account_stats)
+    );
+    data.mark_dirty();
+    drop(data);
+    shared.log.info("SVO", summary);
+}
+
+fn record_results(a: &mut crate::medius::store::Account, fields: &[(&str, i64)]) {
+    let won = fields.iter().any(|&(k, v)| k.ends_with("Win") && v > 0);
+    *a.career.entry("games".into()).or_default() += 1;
+    *a.career.entry("wins".into()).or_default() += i64::from(won);
+    let mut score = 0i64;
+    for &(key, value) in fields.iter().filter(|(k, _)| !NOT_TOTALS.contains(k)) {
+        *a.career.entry(key.to_owned()).or_default() += value;
+        if key.ends_with("Score") {
+            score += value;
+        }
+    }
+    if let Some(points) = a.account_stats.get_mut(4..8) {
+        let now = i64::from(i32::from_le_bytes(points.try_into().expect("4 bytes")));
+        let next = i32::try_from((now + score).max(0)).unwrap_or(i32::MAX);
+        points.copy_from_slice(&next.to_le_bytes());
+    }
 }
 
 /// `name`'s value in the request line's query (empty if none).
@@ -313,16 +393,29 @@ fn index(base: &str, patch: bool) -> String {
 
 /// The login reply: the account named in the post (form field `userName`,
 /// or the first name-like run of text), ACCT_LOGIN_SUCCESS.
-fn login(shared: &Shared, body: &[u8]) -> String {
+/// The login reply, and the session (the cookie's value) of the player's
+/// account when there is one.
+fn login(shared: &Shared, body: &[u8]) -> (String, Option<String>) {
     let name = user_name(body);
-    let account_id = shared.store.lock().account_by_name(&name).map_or(1, |a| a.account_id);
-    format!(
+    let mut data = shared.store.lock();
+    let account = data.account_by_name(&name).map(|a| a.account_id);
+    let session = account.map(|id| {
+        let key: String =
+            crate::crypto::random::<16>().iter().map(|b| format!("{b:02x}")).collect();
+        data.svo_sessions.retain(|_, a| *a != id);
+        data.svo_sessions.insert(key.clone(), id);
+        key
+    });
+    drop(data);
+    let account_id = account.unwrap_or(1);
+    let page = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n    <Login>\r\n        <status>\r\n            \
          <message>ACCT_LOGIN_SUCCESS</message>\r\n        </status>\r\n        <userName>{}</userName>\r\n        \
          <maxLength>{}</maxLength>\r\n        <accountID>{account_id}</accountID>\r\n    </Login>\r\n</SVML>",
         escape(&name),
         name.len(),
-    )
+    );
+    (page, session)
 }
 
 fn user_name(body: &[u8]) -> String {
@@ -808,6 +901,38 @@ mod tests {
         let head = "GET /SOCOMCA_SVML/profile/Profile_GetPlayerProfile.jsp?PlayerID=4 HTTP/1.0\r\n";
         assert_eq!(query(head, "playerid"), "4");
         assert_eq!(query(head, "other"), "");
+    }
+
+    #[test]
+    fn a_games_results_add_to_the_players_career_and_game_points() {
+        let mut a = crate::medius::store::Account::default();
+        a.account_stats[4..8].copy_from_slice(&1000i32.to_le_bytes());
+        let lost = [
+            ("SVOGameID", 1),
+            ("gameMode", 8),
+            ("kills", 2),
+            ("deaths", 1),
+            ("recWin", 0),
+            ("recScore", -4),
+        ];
+        record_results(&mut a, &lost);
+        assert_eq!(game_points(&a.account_stats), 996);
+        let won = [("kills", 3), ("recWin", 1), ("recScore", 10)];
+        record_results(&mut a, &won);
+        assert_eq!(game_points(&a.account_stats), 1006);
+        let career = |k: &str| a.career.get(k).copied().unwrap_or(0);
+        assert_eq!((career("games"), career("wins")), (2, 1));
+        assert_eq!((career("kills"), career("deaths")), (5, 1));
+        assert_eq!(career("SVOGameID"), 0, "ids are not totals");
+        record_results(&mut a, &[("recScore", -5000)]);
+        assert_eq!(game_points(&a.account_stats), 0, "points stop at zero");
+    }
+
+    #[test]
+    fn the_session_comes_from_the_cookie() {
+        let head = "POST /x HTTP/1.0\r\nCookie: other=1; SVOSESSION=abc123\r\n\r\n";
+        assert_eq!(session(head).as_deref(), Some("abc123"));
+        assert_eq!(session("POST /x HTTP/1.0\r\n\r\n"), None);
     }
 
     #[test]
