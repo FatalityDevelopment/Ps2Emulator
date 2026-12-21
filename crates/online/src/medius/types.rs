@@ -32,6 +32,8 @@ pub(crate) mod rt {
     pub(crate) const CLIENT_CONNECT_READY_REQUIRE: u8 = 0x23;
     pub(crate) const CLIENT_HELLO: u8 = 0x24;
     pub(crate) const SERVER_HELLO: u8 = 0x25;
+    pub(crate) const CLIENT_TIMEBASE_QUERY: u8 = 0x2D;
+    pub(crate) const SERVER_TIMEBASE_QUERY_NOTIFY: u8 = 0x2E;
 }
 
 /// `NetMessageClass`.
