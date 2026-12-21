@@ -812,6 +812,12 @@ impl Mls {
     fn game_list_v111(&self, conn: &mut Conn, body: &[u8]) {
         let mut games: Vec<Game> =
             self.shared.store.lock().games(conn.state.app_id).cloned().collect();
+        games.retain(|game| {
+            let alive = game
+                .dme_world_id
+                .is_some_and(|id| self.shared.worlds.lock().alive(id, game.game_id));
+            alive || !self.drop_if_orphaned(game)
+        });
         games.extend(self.default_games_v111(conn.state.world_id.unwrap_or(0)));
         let entry = |code: i32, game: Option<&Game>, last: bool| {
             let mut w = mas::status_reply(body, code);
@@ -935,6 +941,22 @@ impl Mls {
         Self::send(conn, lobby::JOIN_CHANNEL_RESPONSE, &mut w);
     }
 
+    /// Removes `game`, whose DME world is gone, once it is older than
+    /// [`ORPHAN_GAME_GRACE`] (its host may still be connecting). Returns
+    /// whether it was removed.
+    fn drop_if_orphaned(&self, game: &Game) -> bool {
+        let age = Duration::from_millis(now_ms().saturating_sub(game.created_ms));
+        if age <= ORPHAN_GAME_GRACE {
+            return false;
+        }
+        self.shared.store.lock().games.remove(&game.game_id);
+        self.shared.log.info(
+            NAME,
+            format!("game {:#X} {:?} removed (its DME world is gone)", game.game_id, game.name),
+        );
+        true
+    }
+
     fn game_list(&self, conn: &mut Conn, kind: u8, body: &[u8]) {
         let response = if kind == lobby::GAME_LIST_EXTRA_INFO0 {
             lobby::GAME_LIST_EXTRA_INFO_RESPONSE0
@@ -961,16 +983,7 @@ impl Mls {
                     _ => (false, game.players.len() as i32),
                 }
             };
-            let age = Duration::from_millis(now_ms().saturating_sub(game.created_ms));
-            if !alive && age > ORPHAN_GAME_GRACE {
-                self.shared.store.lock().games.remove(&game.game_id);
-                self.shared.log.info(
-                    NAME,
-                    format!(
-                        "game {:#X} {:?} removed (its DME world is gone)",
-                        game.game_id, game.name
-                    ),
-                );
+            if !alive && self.drop_if_orphaned(&game) {
                 continue;
             }
             if let Some(room) = &room

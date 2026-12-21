@@ -82,7 +82,7 @@ impl Handler for Dme {
     }
 
     /// Binds the connection to the slot its access key reserved.
-    fn on_old_connect(&self, conn: &mut Conn) -> Option<(u16, u16)> {
+    fn on_bind(&self, conn: &mut Conn) -> Option<(u16, u16)> {
         let world_id = conn.state.world_id?;
         let mut worlds = self.shared.worlds.lock();
         let Some(world) = worlds.worlds.get_mut(&world_id) else {
@@ -145,6 +145,10 @@ impl Handler for Dme {
         self.notify(&worlds, world, index, false);
         let destroyed = worlds.release(world, index);
         drop(worlds);
+        if destroyed {
+            // The lobby stops listing the game with its world.
+            self.shared.store.lock().games.retain(|_, game| game.dme_world_id != Some(world));
+        }
         if let Some(account) = conn.state.account_id.filter(|&a| a != 0) {
             self.shared.store.lock().left_game(account);
         }

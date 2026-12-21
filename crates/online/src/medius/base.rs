@@ -21,6 +21,10 @@
 //! CLIENT_CONNECT_READY_REQUIRE → [CRYPTKEY_GAME] + CONNECT_ACCEPT_TCP
 //! CLIENT_CONNECT_READY_TCP     → CONNECT_COMPLETE + SERVER_ECHO
 //! ```
+//!
+//! Both bind a game-world (DME) connection to its slot by the access key
+//! in CLIENT_CONNECT_TCP ([`Handler::on_bind`]) and tell the handler once
+//! CONNECT_COMPLETE is out ([`Handler::on_connect_complete`]).
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -205,6 +209,8 @@ pub(crate) struct ClientState {
     /// When CONNECT_ACCEPT went out on the newer connect, until
     /// CONNECT_COMPLETE does.
     pub(crate) accepted_at: Option<Instant>,
+    /// The player count CONNECT_ACCEPT_TCP gave (CONNECT_COMPLETE repeats it).
+    pub(crate) player_count: u16,
     pub(crate) last_message: Instant,
     pub(crate) last_cheat_query: Option<Instant>,
     pub(crate) cheat_sequence: i32,
@@ -241,6 +247,7 @@ impl Default for ClientState {
             game_id: None,
             client_echo_seen: false,
             accepted_at: None,
+            player_count: 1,
             last_message: Instant::now(),
             last_cheat_query: None,
             cheat_sequence: 0,
@@ -300,13 +307,14 @@ pub(crate) trait Handler: Send + Sync + 'static {
         Options::default()
     }
 
-    /// Old connect, after CLIENT_CONNECT_TCP is parsed: the (player ID,
-    /// player count) for CONNECT_ACCEPT_TCP, or `None` for the defaults.
-    fn on_old_connect(&self, _conn: &mut Conn) -> Option<(u16, u16)> {
+    /// Before CONNECT_ACCEPT_TCP, once CLIENT_CONNECT_TCP is parsed: the
+    /// (player ID, player count) to accept with, or `None` for the
+    /// defaults.
+    fn on_bind(&self, _conn: &mut Conn) -> Option<(u16, u16)> {
         None
     }
 
-    /// Right after CONNECT_COMPLETE (old protocol).
+    /// Right after CONNECT_COMPLETE.
     fn on_connect_complete(&self, _conn: &mut Conn) {}
 
     /// When the session is established.
@@ -444,7 +452,7 @@ async fn client<H: Handler>(
                         name,
                         format!("client {}: no CONNECT_READY_TCP; completing the connect", peer.id),
                     );
-                    complete_newer_connect(&mut conn);
+                    complete_newer_connect(&*handler, &mut conn);
                 }
             }
             _ = &mut writer_done => break,
@@ -539,7 +547,14 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
                 conn.state.game_key = Some(key);
                 conn.peer.send_raw(&Packet::new(rt::SERVER_CRYPTKEY_GAME, key.to_vec()));
             }
-            let accept = connect_accept(&conn.state, conn.state.scert_id as u16, 1, conn.peer.ip());
+            let ids = handler.on_bind(conn);
+            if ids.is_none() && handler.options().reject_unbound {
+                refuse(conn, shared, name);
+                return true;
+            }
+            let (player_id, player_count) = ids.unwrap_or((conn.state.scert_id as u16, 1));
+            conn.state.player_count = player_count;
+            let accept = connect_accept(&conn.state, player_id, player_count, conn.peer.ip());
             conn.peer.send(accept, context::SERVER_SESSION);
             // CONNECT_COMPLETE answers CLIENT_CONNECT_READY_TCP, or goes out
             // on its own after READY_TCP_WAIT.
@@ -548,7 +563,9 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
         }
         rt::CLIENT_CONNECT_READY_TCP => {
             if conn.state.medius_version > 108 {
-                complete_newer_connect(conn);
+                if conn.state.accepted_at.is_some() {
+                    complete_newer_connect(handler, conn);
+                }
             } else {
                 conn.peer.send_raw(&connect_complete(1));
             }
@@ -574,6 +591,15 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
         rt::SERVER_CHEAT_QUERY => handler.on_cheat_response(conn, &packet.payload),
         // A newer client answers SERVER_ECHO with one.
         rt::SERVER_ECHO => {}
+        // [client time:4] → [client time:4][server time:4], in milliseconds.
+        rt::CLIENT_TIMEBASE_QUERY if packet.payload.len() >= 4 => {
+            let mut notify = packet.payload[..4].to_vec();
+            notify.extend((conn.state.connected_at.elapsed().as_millis() as u32).to_le_bytes());
+            conn.peer.send(
+                Packet::new(rt::SERVER_TIMEBASE_QUERY_NOTIFY, notify),
+                context::SERVER_SESSION,
+            );
+        }
         rt::CLIENT_APP_BROADCAST
         | rt::CLIENT_APP_SINGLE
         | rt::CLIENT_APP_LIST
@@ -597,10 +623,25 @@ fn dispatch<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared: &
 }
 
 /// CONNECT_COMPLETE and SERVER_ECHO, the end of the newer connect.
-fn complete_newer_connect(conn: &mut Conn) {
+fn complete_newer_connect<H: Handler>(handler: &H, conn: &mut Conn) {
     conn.state.accepted_at = None;
-    conn.peer.send_raw(&connect_complete(1));
+    conn.peer.send_raw(&connect_complete(conn.state.player_count.max(1)));
     conn.peer.send(Packet::new(rt::SERVER_ECHO, Vec::new()), context::SERVER_SESSION);
+    handler.on_connect_complete(conn);
+}
+
+/// Refuses a connection the handler could not bind (a DME connect whose
+/// access key reserves no slot).
+fn refuse(conn: &Conn, shared: &Shared, name: &'static str) {
+    shared.log.warn(
+        name,
+        format!(
+            "client {}: connect refused (world {:#X})",
+            conn.peer.id,
+            conn.state.world_id.unwrap_or(0)
+        ),
+    );
+    conn.peer.send(Packet::new(rt::SERVER_FORCED_DISCONNECT, vec![1]), context::SERVER_SESSION);
 }
 
 fn established<H: Handler>(handler: &H, conn: &mut Conn, shared: &Shared) {
@@ -651,10 +692,11 @@ fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared
         if r.remaining() >= 4 {
             conn.state.app_id = r.i32();
         }
-        // v108 tail: [RSA key:64][session key:17][access key:17].
-        const KEYS_AT: usize = 4 + 1 + 4 + 64;
-        if old && payload.len() >= KEYS_AT + 2 * width::SESSION_KEY {
-            let mut keys = Reader::new(&payload[KEYS_AT..]);
+        // Tail: [RSA key:64][session key:17][access key:17] (v108 has a
+        // byte more before the AppId).
+        let keys_at = if old { 4 + 1 + 4 + 64 } else { 4 + 4 + 64 };
+        if payload.len() >= keys_at + 2 * width::SESSION_KEY {
+            let mut keys = Reader::new(&payload[keys_at..]);
             conn.state.session_key = keys.string(width::SESSION_KEY);
             conn.state.access_key = keys.string(width::ACCESS_KEY);
         }
@@ -685,17 +727,9 @@ fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared
         return true;
     }
     let options = handler.options();
-    let ids = handler.on_old_connect(conn);
+    let ids = handler.on_bind(conn);
     if ids.is_none() && options.reject_unbound {
-        shared.log.warn(
-            name,
-            format!(
-                "client {}: connect refused (world {:#X})",
-                conn.peer.id,
-                conn.state.world_id.unwrap_or(0)
-            ),
-        );
-        conn.peer.send(Packet::new(rt::SERVER_FORCED_DISCONNECT, vec![1]), context::SERVER_SESSION);
+        refuse(conn, shared, name);
         return true;
     }
     let (player_id, player_count) = ids.unwrap_or((conn.state.scert_id as u16, 1));
