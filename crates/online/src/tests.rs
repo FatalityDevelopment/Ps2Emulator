@@ -637,13 +637,12 @@ fn nat_patch_and_the_gateway_rules() {
     );
     // Data the game reads at login and for its friends' ranks: no page
     // (whose logo would start a background load that never finishes).
-    for data in [
-        "/SOCOMCA_SVML/commerce/Commerce_PurchaseList.jsp?categoryID=default",
-        "/SOCOMCA_SVML/stats/Stats_CareerRankInfo.jsp?playerList=11,4",
-    ] {
-        let reply = get(data);
-        assert!(reply.ends_with("<SVML>\r\n</SVML>") && !reply.contains("<IMAGE"), "{reply}");
-    }
+    let reply = get("/SOCOMCA_SVML/commerce/Commerce_PurchaseList.jsp?categoryID=default");
+    assert!(reply.ends_with("<SVML>\r\n</SVML>") && !reply.contains("<IMAGE"), "{reply}");
+    let reply = get("/SOCOMCA_SVML/stats/Stats_CareerRankInfo.jsp?playerList=11,999999");
+    assert!(reply.contains("<RankInfo>") && !reply.contains("<IMAGE"), "{reply}");
+    let reply = get("/SOCOMCA_SVML/profile/Profile_GetPlayerProfile.jsp?PlayerID=999999");
+    assert!(reply.contains("<Profile exists=\"false\"></Profile>"), "{reply}");
     let progress = get("/SOCOMCA_SVML/download/patchDownload_Submit.jsp");
     assert!(progress.contains("name=\"downloadProgressRect\""), "{progress}");
     let page = get("/SOCOMCA_SVML/download/patchDownload.jsp");

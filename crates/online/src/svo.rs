@@ -94,7 +94,9 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         // the browser's only HTTP connection (stuck connecting) and every
         // later load fails, which crashes the game when it asks for its
         // friends' ranks (EE 0x5AD300).
-        "commerce_purchaselist.jsp" | "stats_careerrankinfo.jsp" => svml(empty_data()),
+        "commerce_purchaselist.jsp" => svml(empty_data()),
+        "stats_careerrankinfo.jsp" => svml(rank_info(shared, &query(head, "playerList"))),
+        "profile_getplayerprofile.jsp" => svml(profile(shared, &query(head, "PlayerID"))),
         "patchdownload.jsp" => svml(patch(shared, &base)),
         "patchdownload_submit.jsp" => svml(patch_progress()),
         "status.jsp" => svml(status(shared, &base)),
@@ -107,7 +109,96 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
     Page { content_type, body, mac }
 }
 
-/// A data reply with nothing in it: no purchases, no ranks.
+/// `name`'s value in the request line's query (empty if none).
+fn query(head: &str, name: &str) -> String {
+    let line = head.lines().next().unwrap_or_default();
+    let target = line.split(' ').nth(1).unwrap_or_default();
+    let query = target.split_once('?').map_or("", |(_, q)| q);
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            key.eq_ignore_ascii_case(name).then(|| value.to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// `ms` (since 1970) as `MM/DD/YYYY`, UTC.
+fn date(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = (ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{month:02}/{day:02}/{year}")
+}
+
+/// A player's game points: the second word of SOCOM CA's account stats.
+fn game_points(stats: &[u8]) -> i32 {
+    stats.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
+/// A player's profile for the STATS screen, read by SOCOM CA's
+/// PlayerProfilePluginModule (EE 0x61BB10): a `Profile` tag whose
+/// attribute `exists` is "true" or "false" and whose child elements are
+/// `accountName`, `clan`, `quote`, `dateCreated`, `lastLogin`,
+/// `gamePoints` and `rankPosition`.
+fn profile(shared: &Shared, player: &str) -> String {
+    let data = shared.store.lock();
+    let account = player.parse::<i32>().ok().and_then(|id| data.accounts.get(&id));
+    let (exists, fields) = match account {
+        None => ("false", String::new()),
+        Some(a) => {
+            let clan = data.clan(a.clan_id).map(|c| c.clan_name.clone()).unwrap_or_default();
+            let points = game_points(&a.account_stats);
+            let position = 1 + data
+                .accounts
+                .values()
+                .filter(|o| game_points(&o.account_stats) > points)
+                .count();
+            let fields = format!(
+                "<accountName>{}</accountName><clan>{}</clan><quote></quote>\
+                 <dateCreated>{}</dateCreated><lastLogin>{}</lastLogin><gamePoints>{points}</gamePoints>\
+                 <rankPosition>{position}</rankPosition>",
+                escape(&a.account_name),
+                escape(&clan),
+                date(a.created_ms),
+                date(a.last_login_ms),
+            );
+            ("true", fields)
+        }
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n<Profile exists=\"{exists}\">{fields}</Profile>\r\n</SVML>"
+    )
+}
+
+/// The ranks of `players` (comma-separated account IDs) for the friends
+/// list, read by SOCOM CA's PlayerRankPluginModule (EE 0x61C090): a
+/// `RankInfo` tag with a `user` per known player, its numbers in the
+/// attributes `userID`, `rank` and `rankIcon`.
+fn rank_info(shared: &Shared, players: &str) -> String {
+    let data = shared.store.lock();
+    let users: String = players
+        .split(',')
+        .filter_map(|id| id.trim().parse::<i32>().ok())
+        .filter_map(|id| data.accounts.get(&id))
+        .map(|a| format!("<user userID=\"{}\" rank=\"0\" rankIcon=\"0\"/>", a.account_id))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n<RankInfo>{users}</RankInfo>\r\n</SVML>"
+    )
+}
+
+/// A data reply with nothing in it: no purchases.
 fn empty_data() -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n</SVML>".into()
 }
@@ -616,6 +707,15 @@ mod tests {
         let expected = Md5::digest(format!("{client}{SPEAKS_ID}"));
         assert_eq!(mac, expected.iter().map(|b| format!("{b:02x}")).collect::<String>());
         assert_eq!(server_mac("short"), None);
+    }
+
+    #[test]
+    fn dates_and_queries_read_as_the_game_shows_them() {
+        assert_eq!(date(1_797_724_800_000), "12/20/2026");
+        assert_eq!(date(0), "");
+        let head = "GET /SOCOMCA_SVML/profile/Profile_GetPlayerProfile.jsp?PlayerID=4 HTTP/1.0\r\n";
+        assert_eq!(query(head, "playerid"), "4");
+        assert_eq!(query(head, "other"), "");
     }
 
     #[test]
