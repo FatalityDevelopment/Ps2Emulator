@@ -401,6 +401,32 @@ fn native_register_jumps_match_the_interpreter() {
     assert_eq!((vu.mac, vu.status, vu.clip), (reference.mac, reference.status, reference.clip));
 }
 
+/// Blocks run one after another, each linking the exit it left through
+/// to the next, in an arena that fills every few blocks: the exit the
+/// block before left through goes with the arena when compiling the next
+/// one empties it, and is not linked.
+#[test]
+fn native_links_survive_the_arena_filling_up() {
+    let (mut vu, mut memory) = setup();
+    vu.native = Some(Box::new(native::Native::with_arena_size(4096)));
+    vu.vf[2] = [1.5, -2.0, 0.25, 3.0].map(bits);
+    let mut program = Vec::new();
+    for _ in 0..40 {
+        program.push((up(0x28, XYZW, 2, 3, 3), NOP_LOWER)); // ADD vf3 += vf2
+        program.push((NOP_UPPER, lo(0x20, 0, 0, 0, 1))); // B → the next block
+        program.push((NOP_UPPER, lo(0x40, 0, 1, 1, (0x1f << 6) | 0x32))); // vi1 -= 1
+    }
+    let (mut reference, mut reference_memory) = (vu.clone(), memory.clone());
+    reference.set_native(false);
+    for _ in 0..2 {
+        run(&mut vu, &mut memory, &program);
+        run(&mut reference, &mut reference_memory, &program);
+    }
+    assert_eq!(vu.vi, reference.vi);
+    assert_eq!(vu.vi[1], (-80i16) as u16);
+    assert_eq!(vu.vf[3], reference.vf[3]);
+}
+
 #[test]
 fn integer_ops_flags_random_efu_and_xgkick() {
     let (mut vu, mut memory) = setup();
