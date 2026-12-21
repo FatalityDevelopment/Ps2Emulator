@@ -643,6 +643,27 @@ fn nat_patch_and_the_gateway_rules() {
     assert!(reply.contains("<RankInfo>") && !reply.contains("<IMAGE"), "{reply}");
     let reply = get("/SOCOMCA_SVML/profile/Profile_GetPlayerProfile.jsp?PlayerID=999999");
     assert!(reply.contains("<Profile exists=\"false\"></Profile>"), "{reply}");
+    // Creating a game: a form whose action the game posts to next, then
+    // the game's SVO ID (a new one each time); a joining player's success.
+    let form = get("/SOCOMCA_SVML/game/Game_Create.jsp?gameMode=8");
+    assert!(
+        form.contains("<Create_Game action=\"http://") && form.contains("Game_Create_Submit.jsp"),
+        "{form}"
+    );
+    let id = |reply: String| {
+        assert!(reply.contains("<message>GAME_CREATE_SUCCESS</message>"), "{reply}");
+        let at = reply.find("<gameID>").expect("a <gameID>") + 8;
+        reply[at..].split('<').next().unwrap_or_default().parse::<u32>().expect("a number")
+    };
+    let first = id(get("/SOCOMCA_SVML/game/Game_Create_Submit.jsp"));
+    assert_ne!(first, id(get("/SOCOMCA_SVML/game/Game_Create_Submit.jsp")));
+    let player = get("/SOCOMCA_SVML/game/Game_Create_Player_Submit.jsp?SVOGameID=1&playerSide=1");
+    assert!(
+        player.contains("<GamePlayer><status><id>20422</id></status></GamePlayer>"),
+        "{player}"
+    );
+    let reply = get("/SOCOMCA_SVML/game/");
+    assert!(reply.ends_with("<SVML>\r\n</SVML>") && !reply.contains("<IMAGE"), "{reply}");
     let progress = get("/SOCOMCA_SVML/download/patchDownload_Submit.jsp");
     assert!(progress.contains("name=\"downloadProgressRect\""), "{progress}");
     let page = get("/SOCOMCA_SVML/download/patchDownload.jsp");

@@ -95,6 +95,12 @@ pub(crate) fn page(shared: &Shared, host: &str, route: &str, head: &str, body: &
         // later load fails, which crashes the game when it asks for its
         // friends' ranks (EE 0x5AD300).
         "commerce_purchaselist.jsp" => svml(empty_data()),
+        "game_create.jsp" => svml(game_create(&base)),
+        "game_create_submit.jsp" => svml(game_created(shared)),
+        "game_create_player_submit.jsp" => svml(game_player_created()),
+        // The game's other reports (its end: SVOGameID, endStatus,
+        // gameMode) want no page either.
+        _ if route.to_ascii_lowercase().contains("/game/") => svml(empty_data()),
         "stats_careerrankinfo.jsp" => svml(rank_info(shared, &query(head, "playerList"))),
         "profile_getplayerprofile.jsp" => svml(profile(shared, &query(head, "PlayerID"))),
         "patchdownload.jsp" => svml(patch(shared, &base)),
@@ -200,6 +206,40 @@ fn rank_info(shared: &Shared, players: &str) -> String {
 }
 
 /// A data reply with nothing in it: no purchases.
+/// The IDs [`game_created`] hands out.
+static NEXT_GAME_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// The answer to Game_Create.jsp, which SOCOM: Combined Assault posts when
+/// its squad leader creates a game: a `<Create_Game>` form (its
+/// CreateGameTagModule, EE 0x5B20C0) whose `action` it then posts to, with
+/// the fields its children name (`<FIELD name=".."/>`; none here). Without
+/// an action it posts to whatever its buffer holds and starts over.
+fn game_create(base: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n\
+         <Create_Game action=\"{base}game/Game_Create_Submit.jsp\"></Create_Game>\r\n</SVML>"
+    )
+}
+
+/// The answer to that post: the status (`message`, one of the game's
+/// GAME_CREATE_* names, EE 0x5B1FC0) and the game's SVO ID (`gameID`).
+fn game_created(shared: &Shared) -> String {
+    let id = NEXT_GAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    shared.log.info("SVO", format!("game {id} created"));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n<Create_Game><status><message>\
+         GAME_CREATE_SUCCESS</message></status><gameID>{id}</gameID></Create_Game>\r\n</SVML>"
+    )
+}
+
+/// The answer to Game_Create_Player_Submit.jsp (a player joining the
+/// game): status ID 20422 is success to the game (EE 0x5B1E34).
+fn game_player_created() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n\
+     <GamePlayer><status><id>20422</id></status></GamePlayer>\r\n</SVML>"
+        .into()
+}
+
 fn empty_data() -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n</SVML>".into()
 }
