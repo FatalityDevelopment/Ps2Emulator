@@ -237,10 +237,14 @@ async fn svo(
             "{peer}: {} | {} body bytes: {}",
             text.trim_end().replace("\r\n", " | "),
             body.len(),
-            String::from_utf8_lossy(&body[..body.len().min(256)])
+            String::from_utf8_lossy(&body)
         ),
     );
     let mac = page.mac.map(|m| format!("X-SVOMac: {m}\r\n")).unwrap_or_default();
+    let mac = match page.cookie {
+        Some(cookie) => format!("{mac}Set-Cookie: {cookie}\r\n"),
+        None => mac,
+    };
     let header = format!(
         "{version} 200 OK\r\nServer: Apache\r\nContent-Type: {}{}\r\n{mac}Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
