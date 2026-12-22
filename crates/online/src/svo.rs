@@ -228,6 +228,17 @@ fn date(ms: u64) -> String {
     format!("{month:02}/{day:02}/{year}")
 }
 
+/// Sets a player's game points (the debug API's `/points`, to try ranks).
+pub(crate) fn set_game_points(shared: &Shared, name: &str, points: i32) -> Result<String, String> {
+    let mut data = shared.store.lock();
+    let id = data.account_by_name(name).map(|a| a.account_id).ok_or("no such player")?;
+    let account = data.accounts.get_mut(&id).ok_or("no such player")?;
+    let stats = account.account_stats.get_mut(4..8).ok_or("the player has no stats")?;
+    stats.copy_from_slice(&points.to_le_bytes());
+    data.mark_dirty();
+    Ok(format!("{name}: {points} game points, rank level {}", rank_level(points)))
+}
+
 /// A player's game points: the second word of SOCOM CA's account stats.
 fn game_points(stats: &[u8]) -> i32 {
     stats.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -246,11 +257,7 @@ fn profile(shared: &Shared, player: &str) -> String {
         Some(a) => {
             let clan = data.clan(a.clan_id).map(|c| c.clan_name.clone()).unwrap_or_default();
             let points = game_points(&a.account_stats);
-            let position = 1 + data
-                .accounts
-                .values()
-                .filter(|o| game_points(&o.account_stats) > points)
-                .count();
+            let position = rank_position(&data, points);
             let fields = format!(
                 "<accountName>{}</accountName><clan>{}</clan><quote></quote>\
                  <dateCreated>{}</dateCreated><lastLogin>{}</lastLogin><gamePoints>{points}</gamePoints>\
@@ -268,17 +275,50 @@ fn profile(shared: &Shared, player: &str) -> String {
     )
 }
 
+/// A player's place by game points: one more than the players with more.
+fn rank_position(data: &crate::medius::store::Data, points: i32) -> usize {
+    1 + data.accounts.values().filter(|o| game_points(&o.account_stats) > points).count()
+}
+
+/// The highest rank level: SOCOM CA has 18 (0-17), each a symbol of its
+/// font (the table at EE 0x6A1560).
+const TOP_RANK_LEVEL: i32 = 17;
+
+/// The game points one rank level takes, above the 1000 every player
+/// starts with. The retail thresholds are not known: this is ours.
+const POINTS_PER_RANK_LEVEL: i32 = 250;
+
+/// A player's rank level (`rankIcon`) for their game points: 0 (Ensign) up
+/// to 1000 points, one more per [`POINTS_PER_RANK_LEVEL`] above that, at
+/// most [`TOP_RANK_LEVEL`]. The game files levels 0-6 as Ensigns, 7-9 as
+/// Lieutenants, 10-12 as Lieutenant Commanders and 13 up as Captains (EE
+/// 0x5CB5F0): the briefing rooms each rank may enter.
+fn rank_level(points: i32) -> i32 {
+    ((points - 1000).max(0) / POINTS_PER_RANK_LEVEL).min(TOP_RANK_LEVEL)
+}
+
 /// The ranks of `players` (comma-separated account IDs) for the friends
 /// list, read by SOCOM CA's PlayerRankPluginModule (EE 0x61C090): a
 /// `RankInfo` tag with a `user` per known player, its numbers in the
-/// attributes `userID`, `rank` and `rankIcon`.
+/// attributes `userID`, `rank` and `rankIcon`. The game keeps `rankIcon` as
+/// the player's rank level (its own at EE 0x792950, each friend's at +0x1BC
+/// of their entry, each clan member's at +0xB4) and `rank` with the friend
+/// (+0x1B4): here the player's place by game points.
 fn rank_info(shared: &Shared, players: &str) -> String {
     let data = shared.store.lock();
     let users: String = players
         .split(',')
         .filter_map(|id| id.trim().parse::<i32>().ok())
         .filter_map(|id| data.accounts.get(&id))
-        .map(|a| format!("<user userID=\"{}\" rank=\"0\" rankIcon=\"0\"/>", a.account_id))
+        .map(|a| {
+            let points = game_points(&a.account_stats);
+            format!(
+                "<user userID=\"{}\" rank=\"{}\" rankIcon=\"{}\"/>",
+                a.account_id,
+                rank_position(&data, points),
+                rank_level(points)
+            )
+        })
         .collect();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<SVML>\r\n<RankInfo>{users}</RankInfo>\r\n</SVML>"
@@ -951,6 +991,16 @@ mod tests {
         let rows = leaderboard_rows(&data);
         assert_eq!(rows[0], ["1", "high", "", "1200", "1", "1", "3", "2"]);
         assert_eq!(rows[1], ["2", "low", "", "900", "1", "1", "7", "2"]);
+    }
+
+    #[test]
+    fn rank_levels_rise_with_game_points() {
+        assert_eq!(rank_level(0), 0);
+        assert_eq!(rank_level(1000), 0);
+        assert_eq!(rank_level(1249), 0);
+        assert_eq!(rank_level(1250), 1);
+        assert_eq!(rank_level(1000 + 7 * 250), 7, "the first Lieutenant level");
+        assert_eq!(rank_level(1_000_000), TOP_RANK_LEVEL);
     }
 
     #[test]

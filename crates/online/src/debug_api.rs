@@ -187,6 +187,11 @@ pub(crate) async fn answer(target: &str, shared: &Shared, mls: &Mls) -> Reply {
         "/clan/respond" => {
             mls.debug_clan_respond(q.required("name")?, q.number_or("accept", 1)? != 0)
         }
+        "/points" => {
+            let name = q.required("name")?;
+            let points = q.number("value")? as i32;
+            crate::svo::set_game_points(shared, name, points)
+        }
         "/rooms" => Ok(mls.debug_rooms_report()),
         "/lobby/join" => mls.debug_virtual_join(q.required("name")?, q.get("room")),
         "/lobby/leave" => mls.debug_virtual_leave(q.required("name")?),
