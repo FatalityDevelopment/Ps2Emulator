@@ -159,67 +159,66 @@ pub fn output(memory: &LocalMemory, output: Output) -> Option<Frame> {
         (None, None) => return None,
     };
     let [r, g, b, ..] = output.bgcolor.to_le_bytes();
-    let mut rgba = [r, g, b, 0xff].repeat((width * height) as usize);
+    let background = u32::from_le_bytes([r, g, b, 0xff]);
+    let second = second.filter(|_| output.pmode & pmode::SLBG == 0);
+    let fixed = (output.pmode & pmode::MMOD != 0)
+        .then_some(((output.pmode >> pmode::ALP_SHIFT) & 0xff) as u16);
     let words = memory.as_words();
-    if let Some(second) = second.filter(|_| output.pmode & pmode::SLBG == 0) {
-        merge(words, second, width, &mut rgba, |pixel, target| {
-            *target = pixel | 0xff00_0000;
-        });
-    }
-    if let Some(first) = first {
-        let fixed = (output.pmode & pmode::MMOD != 0)
-            .then_some(((output.pmode >> pmode::ALP_SHIFT) & 0xff) as u16);
-        merge(words, first, width, &mut rgba, |pixel, target| {
-            let alpha = fixed.unwrap_or_else(|| ((pixel >> 24) as u16 * 2).min(255));
-            if alpha == 255 {
-                // Opaque (the usual case): the blend is a copy.
-                *target = pixel | 0xff00_0000;
-                return;
+    let mut rgba = Vec::with_capacity((4 * width * height) as usize);
+    let (mut line, mut merged) = (Vec::new(), vec![background; width as usize]);
+    // The lines of memory the merged line shows. In field mode two lines
+    // of output in a row show the same.
+    let mut shown = None;
+    for y in 0..height {
+        let source = |area: Option<Area>| area.filter(|a| y < a.height).map(|a| (a, a.line(y)));
+        let (first, second) = (source(first), source(second));
+        let sources = (first.map(|(_, line)| line), second.map(|(_, line)| line));
+        if shown != Some(sources) {
+            shown = Some(sources);
+            merged.fill(background);
+            if let Some((area, y)) = second {
+                read_line(words, area, y, &mut line);
+                for (target, &pixel) in merged.iter_mut().zip(&line) {
+                    *target = pixel | 0xff00_0000;
+                }
             }
-            let [sr, sg, sb, _] = pixel.to_le_bytes();
-            let [tr, tg, tb, _] = target.to_le_bytes();
-            *target = u32::from_le_bytes([
-                blend(sr, tr, alpha),
-                blend(sg, tg, alpha),
-                blend(sb, tb, alpha),
-                0xff,
-            ]);
-        });
+            if let Some((area, y)) = first {
+                read_line(words, area, y, &mut line);
+                let pixels = merged.iter_mut().zip(&line);
+                match fixed {
+                    // Opaque: the blend is a copy.
+                    Some(255) => pixels.for_each(|(target, &pixel)| *target = pixel | 0xff00_0000),
+                    Some(alpha) => {
+                        pixels.for_each(|(target, &pixel)| *target = mix(pixel, *target, alpha));
+                    }
+                    None => pixels.for_each(|(target, &pixel)| {
+                        *target = mix(pixel, *target, ((pixel >> 24) as u16 * 2).min(255));
+                    }),
+                }
+            }
+        }
+        rgba.extend(merged.iter().flat_map(|pixel| pixel.to_le_bytes()));
     }
     Some(Frame { width, height, rgba })
 }
 
-/// Calls `apply` with each pixel `area` shows (RGBA, its own alpha) and
-/// the pixel of the `width`-pixel-wide output `rgba` it covers (both at
-/// the top left), as RGBA words.
-fn merge(
-    words: &Words,
-    area: Area,
-    width: u32,
-    rgba: &mut [u8],
-    mut apply: impl FnMut(u32, &mut u32),
-) {
-    let mut line = Vec::with_capacity(area.width as usize);
-    let mut read = None;
-    let out_row = 4 * width as usize;
-    for (y, out) in (0..area.height).zip(rgba.chunks_exact_mut(out_row)) {
-        let source = area.line(y);
-        if read != Some(source) {
-            read_line(words, area, source, &mut line);
-            read = Some(source);
-        }
-        for (&pixel, target) in line.iter().zip(out.chunks_exact_mut(4)) {
-            let mut value = u32::from_le_bytes([target[0], target[1], target[2], target[3]]);
-            apply(pixel, &mut value);
-            target.copy_from_slice(&value.to_le_bytes());
-        }
-    }
+/// The colour of `source` over that of `target` with `alpha` (0..=255),
+/// opaque.
+#[inline(always)]
+fn mix(source: u32, target: u32, alpha: u16) -> u32 {
+    let channel = |shift: u32| {
+        let (source, target) = ((source >> shift) as u8, (target >> shift) as u8);
+        u32::from(blend(source, target, alpha)) << shift
+    };
+    channel(0) | channel(8) | channel(16) | 0xff00_0000
 }
 
 /// `source` over `target` with `alpha` (0..=255), rounded to nearest.
+#[inline(always)]
 fn blend(source: u8, target: u8, alpha: u16) -> u8 {
-    let mixed = u16::from(source) * alpha + u16::from(target) * (255 - alpha);
-    ((u32::from(mixed) + 127) / 255) as u8
+    // At most 255 * 255 + 127, for which this is the division by 255.
+    let mixed = u16::from(source) * alpha + u16::from(target) * (255 - alpha) + 127;
+    ((mixed + 1 + (mixed >> 8)) >> 8) as u8
 }
 
 /// The area read circuit `DISPFB`/`DISPLAY` values show, or `None` if
@@ -316,6 +315,19 @@ mod tests {
             circuit2: (dispfb(1), display(2, 1)),
             bgcolor,
             field_mode: false,
+        }
+    }
+
+    #[test]
+    fn blending_rounds_to_nearest() {
+        for alpha in 0..=255_u16 {
+            for source in 0..=255_u8 {
+                for target in [0, 1, 2, 77, 127, 128, 200, 254, 255_u8] {
+                    let exact = u32::from(source) * u32::from(alpha)
+                        + u32::from(target) * u32::from(255 - alpha);
+                    assert_eq!(u32::from(blend(source, target, alpha)), (exact + 127) / 255);
+                }
+            }
         }
     }
 

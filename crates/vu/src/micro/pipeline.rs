@@ -69,6 +69,10 @@ pub(super) struct OpInfo {
     pub(super) starts: bool,
     /// VI registers written (IALU) or tested (branches), as a bit mask.
     vi: u16,
+    /// The VI register the operation writes late, so that a branch in the
+    /// next pair still sees its old value ([`Pipeline::backup_vi`]); 0 for
+    /// none.
+    pub(super) vi_late: u8,
 }
 
 impl OpInfo {
@@ -113,8 +117,33 @@ pub(super) fn upper_info(op: u32) -> OpInfo {
     }
 }
 
+/// The VI register lower operation `op` writes late, or 0
+/// ([`OpInfo::vi_late`]).
+fn vi_late(op: u32) -> u8 {
+    let field = |shift: u32| ((op >> shift) & 0xf) as u8;
+    let (t, s, d) = (field(16), field(11), field(6));
+    match op >> 25 {
+        0x08 | 0x09 => t, // IADDIU, ISUBIU
+        0x40 => match op & 0x3f {
+            0x30 | 0x31 | 0x34 | 0x35 => d, // IADD, ISUB, IAND, IOR
+            0x32 => t,                      // IADDI
+            0x3c..=0x3f => match ((op >> 4) & 0x7c) | (op & 3) {
+                0x34 | 0x36 => s,        // LQI, LQD
+                0x35 | 0x37 | 0x3c => t, // SQI, SQD, MTIR
+                _ => 0,
+            },
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Timing information for a lower operation.
 pub(super) fn lower_info(op: u32) -> OpInfo {
+    OpInfo { vi_late: vi_late(op), ..lower_timing(op) }
+}
+
+fn lower_timing(op: u32) -> OpInfo {
     let mask = field_mask(op);
     let t = ((op >> 16) & 0x1f) as u8;
     let s = ((op >> 11) & 0x1f) as u8;
@@ -261,7 +290,9 @@ struct ViBackup {
 pub(super) struct TimingKey {
     /// Pairs in the FMAC pipeline, oldest first: cycles since they entered
     /// (capped at [`FMAC_LATENCY`], where they are due) and the fields
-    /// they write.
+    /// they write. Above the age, whether the pair writes the clip flags
+    /// ([`KEY_CLIP`]) and the sticky status flags ([`KEY_STATUS`]): no
+    /// timing depends on those, but native code does.
     fmac: [(u8, FieldSet); FMAC_SLOTS],
     fmac_len: u8,
     /// Cycles until the FDIV and EFU results are due.
@@ -270,7 +301,13 @@ pub(super) struct TimingKey {
     /// Loaded VI registers branches wait for: cycles until usable, mask.
     loads: [(u8, u16); MAX_LOADS],
     loads_len: u8,
+    /// The VI register the last pair wrote late, 0 for none: the next pair
+    /// may still see its old value (for native code, as above).
+    vi_late: u8,
 }
+
+const KEY_CLIP: u8 = 1 << 6;
+const KEY_STATUS: u8 = 1 << 7;
 
 /// `ILW`/`ILWR` results a key can describe (each waits four cycles and at
 /// most one is issued per cycle, so four is all a program can have).
@@ -451,7 +488,10 @@ impl Pipeline {
         };
         for n in 0..self.fmac_len {
             let entry = &self.fmac[(self.fmac_head + n) % FMAC_SLOTS];
-            key.fmac[n] = ((self.cycle - entry.start).min(FMAC_LATENCY) as u8, entry.writes);
+            let age = (self.cycle - entry.start).min(FMAC_LATENCY) as u8;
+            let clip = if entry.writes_clip { KEY_CLIP } else { 0 };
+            let status = if entry.writes_status { KEY_STATUS } else { 0 };
+            key.fmac[n] = (age | clip | status, entry.writes);
         }
         key.fmac_len = self.fmac_len as u8;
         key.fdiv = self.fdiv.map(|t| left(t.start, t.cycles));
@@ -460,6 +500,7 @@ impl Pipeline {
             *slot = (left(start, cycles), mask);
         }
         key.loads_len = self.loads.len() as u8;
+        key.vi_late = self.vi_late();
         Some(key)
     }
 
@@ -491,6 +532,9 @@ impl Pipeline {
             loads_retired: (before.3 - self.loads.len()) as u8,
         };
         self.enter(writes, upper, lower);
+        if lower.vi_late != 0 {
+            self.backup_vi(usize::from(lower.vi_late), 0);
+        }
         timing
     }
 
@@ -560,6 +604,13 @@ impl Pipeline {
         }
     }
 
+    /// The VI register whose old value the next pair may still see, or 0:
+    /// one written by the last pair (every pair takes at least a cycle, so
+    /// one written earlier is out of reach).
+    pub(super) fn vi_late(&self) -> u8 {
+        self.vi_backup.filter(|b| b.cycles == VI_BACKUP_CYCLES).map_or(0, |b| b.register as u8)
+    }
+
     /// The value of `register` a conditional branch sees, if it is not
     /// the current one.
     pub(super) fn branch_vi(&self, register: usize) -> Option<u16> {
@@ -576,37 +627,36 @@ impl Pipeline {
         self.fmac_len
     }
 
+    /// Whether pair `n` of the FMAC pipeline (0 the oldest) writes the clip
+    /// flags, and the sticky status flags.
+    pub(super) fn fmac_writes(&self, n: usize) -> (bool, bool) {
+        let entry = &self.fmac[(self.fmac_head + n) % FMAC_SLOTS];
+        (entry.writes_clip, entry.writes_status)
+    }
+
     /// Writes the cycle and the values in flight to `state`, the FMAC
     /// pipeline oldest first from its slot 0.
     pub(super) fn to_slots(&self, state: &mut [u64]) {
         use super::native::slot;
         state[slot::CYCLE] = self.cycle;
         let pending = &self.pending;
-        state[slot::PENDING_MAC] = u64::from(pending.mac);
-        state[slot::PENDING_STATUS] = u64::from(pending.status);
+        state[slot::PENDING_FLAGS] = flag_word(pending.mac, pending.status);
         state[slot::PENDING_CLIP] = u64::from(pending.clip);
         state[slot::PENDING_Q] = u64::from(pending.q);
         state[slot::PENDING_P] = u64::from(pending.p);
         for n in 0..self.fmac_len {
             let entry = &self.fmac[(self.fmac_head + n) % FMAC_SLOTS];
-            let at = slot::ring(n);
-            state[at + slot::RING_MAC] = u64::from(entry.flags.mac);
-            state[at + slot::RING_STATUS] = u64::from(entry.flags.status);
-            state[at + slot::RING_CLIP] = u64::from(entry.flags.clip);
-            state[at + slot::RING_WRITES_CLIP] = u64::from(entry.writes_clip);
-            state[at + slot::RING_WRITES_STATUS] = u64::from(entry.writes_status);
+            state[slot::FLAGS + n] = flag_word(entry.flags.mac, entry.flags.status);
+            state[slot::CLIPS + n] = u64::from(entry.flags.clip);
         }
         if let Some(fdiv) = self.fdiv {
             state[slot::FDIV_VALUE] = u64::from(fdiv.value);
-            state[slot::FDIV_STATUS] = u64::from(fdiv.status);
+            state[slot::FDIV_FLAGS] = flag_word(0, fdiv.status);
         }
         if let Some(efu) = self.efu {
             state[slot::EFU_VALUE] = u64::from(efu.value);
         }
-        let backup = self.vi_backup.filter(|backup| backup.cycles > 0);
-        state[slot::BACKUP_REGISTER] = backup.map_or(slot::NO_REGISTER, |b| b.register as u64);
-        state[slot::BACKUP_VALUE] = backup.map_or(0, |b| u64::from(b.value));
-        state[slot::BACKUP_CYCLES] = backup.map_or(0, |b| u64::from(b.cycles));
+        state[slot::BACKUP_VALUE] = self.vi_backup.map_or(0, |b| u64::from(b.value));
     }
 
     /// The pipeline native code leaves in `state`: `shape` (the pipeline
@@ -622,18 +672,15 @@ impl Pipeline {
         let mut fmac = [Fmac::default(); FMAC_SLOTS];
         for (n, entry) in fmac.iter_mut().enumerate().take(shape.fmac_len) {
             let from = &shape.fmac[(shape.fmac_head + n) % FMAC_SLOTS];
-            let at = slot::ring(n);
-            let flags = Pending {
-                mac: state[at + slot::RING_MAC] as u16,
-                status: state[at + slot::RING_STATUS] as u16,
-                clip: state[at + slot::RING_CLIP] as u32,
-                ..Pending::default()
-            };
+            let (mac, status) = split_flag_word(state[slot::FLAGS + n]);
+            // (The code keeps the clip flags only of pairs writing them.)
+            let clip = if from.writes_clip { state[slot::CLIPS + n] as u32 } else { 0 };
+            let flags = Pending { mac, status, clip, ..Pending::default() };
             *entry = Fmac {
                 start: moved(from.start),
                 writes: from.writes,
-                writes_clip: state[at + slot::RING_WRITES_CLIP] != 0,
-                writes_status: state[at + slot::RING_WRITES_STATUS] != 0,
+                writes_clip: from.writes_clip,
+                writes_status: from.writes_status,
                 flags,
             };
         }
@@ -641,16 +688,16 @@ impl Pipeline {
             from.map(|t| Timed {
                 start: moved(t.start),
                 value: state[value] as u32,
-                status: status.map_or(t.status, |status| state[status] as u16),
+                status: status.map_or(t.status, |status| split_flag_word(state[status]).1),
                 ..t
             })
         };
-        let backup_cycles = state[slot::BACKUP_CYCLES] as u8;
+        let (mac, status) = split_flag_word(state[slot::PENDING_FLAGS]);
         Self {
             cycle,
             pending: Pending {
-                mac: state[slot::PENDING_MAC] as u16,
-                status: state[slot::PENDING_STATUS] as u16,
+                mac,
+                status,
                 clip: state[slot::PENDING_CLIP] as u32,
                 q: state[slot::PENDING_Q] as u32,
                 p: state[slot::PENDING_P] as u32,
@@ -658,20 +705,47 @@ impl Pipeline {
             fmac,
             fmac_head: 0,
             fmac_len: shape.fmac_len,
-            fdiv: timed(shape.fdiv, slot::FDIV_VALUE, Some(slot::FDIV_STATUS)),
+            fdiv: timed(shape.fdiv, slot::FDIV_VALUE, Some(slot::FDIV_FLAGS)),
             efu: timed(shape.efu, slot::EFU_VALUE, None),
             loads: shape
                 .loads
                 .iter()
                 .map(|&(start, cycles, vi)| (moved(start), cycles, vi))
                 .collect(),
-            vi_backup: (backup_cycles > 0).then(|| ViBackup {
-                register: state[slot::BACKUP_REGISTER] as usize,
-                value: state[slot::BACKUP_VALUE] as u16,
-                cycles: backup_cycles,
-            }),
+            // (An older one is out of reach, and the code does not keep it.)
+            vi_backup: shape
+                .vi_backup
+                .filter(|_| shape.vi_late() != 0)
+                .map(|backup| ViBackup { value: state[slot::BACKUP_VALUE] as u16, ..backup }),
         }
     }
+}
+
+/// The MAC and status flags of one result as native code keeps them, in
+/// one word: the MAC flags in bits 0..16; in bits 16..32 what to exclusive-or
+/// them with so that the Z/S/U/O status bits are those of the flags in each
+/// of its four groups; and the other status bits, from bit 32 on, where they
+/// are. An FMAC result's status follows from its MAC flags, so its word is
+/// just those.
+pub(super) fn flag_word(mac: u16, status: u16) -> u64 {
+    let other = if group_flags(mac) == status & 0xf {
+        0
+    } else {
+        // One flag per group.
+        (0..4).filter(|k| status & (1 << k) != 0).fold(0, |bits, k| bits | 1 << (4 * k)) ^ mac
+    };
+    u64::from(mac) | u64::from(other) << 16 | u64::from(status & !0xf) << 32
+}
+
+/// The MAC and status flags of a [`flag_word`].
+pub(super) fn split_flag_word(word: u64) -> (u16, u16) {
+    let mac = word as u16;
+    (mac, group_flags(mac ^ (word >> 16) as u16) | ((word >> 32) as u16 & !0xf))
+}
+
+/// The Z/S/U/O status bits of MAC flags: whether any of each group is set.
+pub(super) fn group_flags(mac: u16) -> u16 {
+    (0..4).filter(|k| (mac >> (4 * k)) & 0xf != 0).fold(0, |bits, k| bits | 1 << k)
 }
 
 /// FMAC write-back: MAC flags, the Z/S/U/O status bits with their sticky

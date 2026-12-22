@@ -252,10 +252,30 @@ impl Cop0 {
         self.next_event = 0;
     }
 
-    /// Sets or clears an interrupt-pending bit in `Cause`.
+    /// Sets or clears an interrupt-pending bit in `Cause`. A line that
+    /// stays as it is leaves the next check alone: the host drives the
+    /// lines every few hundred cycles, nearly always unchanged.
     pub(crate) fn set_pending(&mut self, bit: u32, active: bool) {
         let cause = self.cause();
-        self.set_cause(if active { cause | bit } else { cause & !bit });
+        let updated = if active { cause | bit } else { cause & !bit };
+        if updated != cause {
+            self.set_cause(updated);
+        }
+    }
+
+    /// Runs a check that is due ([`Cop0::service`]) without taking an
+    /// interrupt. Returns whether one is to be taken: the next `Ee::step`
+    /// then checks again and takes it.
+    #[inline]
+    pub(crate) fn settle(&mut self) -> bool {
+        if self.cycle < self.next_event {
+            return false;
+        }
+        let take = self.service();
+        if take {
+            self.next_event = 0;
+        }
+        take
     }
 
     /// Whether the CPU is in kernel mode (KSU = 0, or EXL/ERL set).

@@ -29,7 +29,11 @@ use std::{
     collections::HashMap,
     io,
     net::{Ipv4Addr, SocketAddr},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::Duration,
 };
@@ -106,6 +110,10 @@ enum Message {
 pub struct Sockets {
     to_nat: Sender<Message>,
     from_nat: Receiver<Vec<u8>>,
+    /// Frames in `from_nat`, raised after each is sent: the emulator asks
+    /// for one a million times a second, and this is far cheaper to read
+    /// than an empty channel.
+    waiting: Arc<AtomicUsize>,
 }
 
 impl Sockets {
@@ -118,8 +126,10 @@ impl Sockets {
     pub fn start_with(config: Config, services: Services) -> io::Result<Self> {
         let (to_nat, requests) = mpsc::channel();
         let (to_ps2, from_nat) = mpsc::channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let sent = waiting.clone();
         thread::Builder::new().name("net-nat".into()).spawn(move || {
-            let mut nat = Nat::new(config, services, to_ps2);
+            let mut nat = Nat::new(config, services, to_ps2, sent);
             loop {
                 match requests.recv_timeout(POLL_INTERVAL) {
                     Ok(message) => handle(&mut nat, message),
@@ -132,7 +142,7 @@ impl Sockets {
                 nat.poll();
             }
         })?;
-        Ok(Self { to_nat, from_nat })
+        Ok(Self { to_nat, from_nat, waiting })
     }
 }
 
@@ -149,7 +159,12 @@ impl NetBackend for Sockets {
     }
 
     fn recv(&mut self) -> Option<Vec<u8>> {
-        self.from_nat.try_recv().ok()
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let frame = self.from_nat.try_recv().ok()?;
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        Some(frame)
     }
 
     fn reset(&mut self) {

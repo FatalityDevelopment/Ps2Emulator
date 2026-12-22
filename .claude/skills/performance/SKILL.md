@@ -245,8 +245,9 @@ and compare the best of ~7 runs (this laptop swings ±50%).
 | FMAC results and MAC flags of the four fields computed together without branches (`float::results`) | 33.6 → 31.6 (best of 11; median 38.2 → 36.0) |
 | Recompiler stage 3: blocks as native code (`micro::native`, through `ps2_jit` vectors), registers and values in flight in state slots for a whole `Vu::run`, pipeline shape taken from the compile-time simulation | 35.6 → 15.4 (best of 5; median 41.8 → 17.2) |
 | Native code clamps only operands the block did not compute (`Builder::clean`, per-lane); status bits from MAC flags by one multiply | 8.50 → 7.52 (best of 5; median 9.31 → 7.73) |
+| Native code keeps a result's flags as one word that is never copied (the compiler tracks which slot each FMAC entry's, the pending and the visible flags are in), sticky status as an OR worked out when read, one exit per way out of a block, no run-time checks of the VI backup or kicks | 7.34 → 3.98 (30 fields of a SOCOM match's VU1 work, 56 M pairs, best of 7; same registers and memory) |
 
-Native FMAC cost after that (`bench-vu`, Nov 2026, parts stubbed out
+Native FMAC cost before the last row (`bench-vu`, Nov 2026, parts stubbed out
 one at a time from 7.7 ns/pair): MAC flag computation ~1.3 ns, the
 write-back of flags at retirement (`apply_flags`) ~1 ns, status bits
 ~0.6, copying flags into the FMAC ring ~0.6. Dropping every flag and
@@ -483,6 +484,34 @@ every thread was idle 20–30% of the time.
 - **GPU:** the draw staging waits (~1.6 s) stayed with 4 slots as with
   2, and the GPU's 3D engine averaged ~55% busy (GTX 1050 Ti): it
   works in bursts.
+
+Fourth round (Dec 2026; SOCOM 1, a two-player match, whose blocks average
+10 pairs, `--window`, no network): 40% → 56–60% of full speed on an
+i7-8750H that heat held at 2.0–2.5 GHz. `vu1-gs` was ~93% busy, two thirds
+of it native VU1 code, with the EE waiting for it in `present`.
+
+- **Measure a live match, not a dropped one.** A save state of an online
+  game loses its peer soon after loading with `--network`, and the scene
+  gets much lighter. Without `--network` it stays as heavy as in play.
+- **VU1 native code** (the table above): speed after the first seconds
+  44% → 61%; CPU time of `vu1-gs` 6.2 → 3.9 s per 800 M cycles.
+- **GIF data in runs** (`Gs::write_gif_run`), image data 512 bytes at a
+  time, each displayed line merged once: `vu1-gs` 3.16 → 2.56 s and `gs`
+  2.77 → 2.47 s per 600 M cycles (best of 6).
+- **EE and system**: register caching in EE blocks, a bigger dispatch
+  table, `CSR` reads that only use `FIELD` answered without draining the
+  worker: EE thread 4.8 → 3.6 s per 800 M cycles, but only 42% → 45% of
+  full speed, as VU1 was the limit.
+- **Window pacing**: a field shown late no longer moves the schedule, so
+  short fields make up for long ones.
+- **Watch the clock speed.** `\Processor Information(_Total)\% Processor
+  Performance` showed 75–117% of the base clock during play where this
+  CPU boosts to ~180%, at 96 °C. Compare builds interleaved only.
+
+Did not help: dropping redundant loads, stores and dead operations from
+VU1 blocks before translation (3.94 → 3.92 ns/pair); the GTX 1050 Ti
+instead of the integrated GPU (56% against 60%, more CPU time in every
+thread).
 
 ## Profiling
 

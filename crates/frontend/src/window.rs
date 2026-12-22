@@ -295,11 +295,10 @@ fn emulate(
         // A full channel means the window has not shown the last frame
         // yet; drop this one rather than wait.
         let _ = sender.try_send(update);
-        due += field_time;
         let now = Instant::now();
-        match due.checked_duration_since(now) {
-            Some(early) => thread::sleep(early),
-            None => due = now,
+        due = next_due(due, now, field_time);
+        if let Some(early) = due.checked_duration_since(now) {
+            thread::sleep(early);
         }
     }
     Outcome {
@@ -308,6 +307,23 @@ fn emulate(
         system,
         result,
     }
+}
+
+/// Fields the machine may be late and still catch up.
+const LATE_FIELDS: u32 = 3;
+
+/// When the field after the one that was to end at `due`, and ended at
+/// `now`, is to end.
+///
+/// Lateness carries over, so short fields make up for long ones: a game
+/// drawing 30 frames a second does most of a frame's work in one field and
+/// little in the next, and is on time if both together are. Only
+/// [`LATE_FIELDS`] of it do, or a machine that was held up for long (or is
+/// too slow for a scene) would run too fast afterwards.
+fn next_due(due: Instant, now: Instant, field: Duration) -> Instant {
+    let due = due + field;
+    let late = now.saturating_duration_since(due);
+    due + late.saturating_sub(field * LATE_FIELDS)
 }
 
 /// Prints how a save or load went, in the console window too.
@@ -345,5 +361,38 @@ fn stream_console(
         if !text.is_empty() {
             let _ = console.send((source, text));
         }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    /// How long fields of `work` milliseconds each take, paced.
+    fn paced(work: &[u64]) -> Duration {
+        let field = Duration::from_millis(16);
+        let start = Instant::now();
+        let (mut now, mut due) = (start, start);
+        for &work in work {
+            now += Duration::from_millis(work);
+            due = next_due(due, now, field);
+            now = now.max(due);
+        }
+        now - start
+    }
+
+    #[test]
+    fn a_short_field_makes_up_for_a_long_one() {
+        assert_eq!(paced(&[26, 4].repeat(10)), Duration::from_millis(20 * 16));
+        assert_eq!(paced(&[1; 20]), Duration::from_millis(20 * 16), "never early");
+        assert_eq!(paced(&[20; 20]), Duration::from_millis(20 * 20), "too slow throughout");
+    }
+
+    #[test]
+    fn a_long_stop_is_not_made_up_for() {
+        // One second lost: only three fields of it are caught up.
+        let mut work = vec![1000];
+        work.extend([0; 100]);
+        assert_eq!(paced(&work), Duration::from_millis(1000 + 100 * 16 - 3 * 16));
     }
 }

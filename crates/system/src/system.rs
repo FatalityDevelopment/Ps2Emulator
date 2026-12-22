@@ -40,8 +40,21 @@ const INT0_DELAY: u64 = 8;
 /// Longest idle loop body (in instructions, branch and delay slot
 /// excluded) that [`System::in_idle_loop`] recognises; PCSX2 uses 10.
 const IDLE_LOOP_MAX: u32 = 10;
+/// Longest loop (in instructions) [`System::poll_loop_length`] recognises.
+const POLL_LOOP_MAX: u32 = 16;
 /// `BEQ zero, zero, offset` (`B offset`), offset in the low 16 bits.
 const BRANCH_ALWAYS: u32 = 0x1000_0000;
+
+/// Where the EE stood when an event batch had skipped a wait on
+/// `INTC_STAT`.
+#[derive(Debug, Default)]
+pub(crate) struct Spin {
+    /// Cycle the batch ended at.
+    at: u64,
+    pc: u32,
+    /// [`Ee::registers`].
+    registers: Vec<u64>,
+}
 
 /// A PlayStation 2.
 #[derive(Debug)]
@@ -57,6 +70,8 @@ pub struct System {
     pub(crate) int0: bool,
     /// EE code compiled to native code, used by [`System::run`].
     pub(crate) recompiler: Recompiler,
+    /// The EE's last wait on `INTC_STAT` ([`System::spin_period`]).
+    pub(crate) spin: Spin,
     /// IOP breakpoints and watches; while set the IOP runs checked
     /// ([`crate::iop_debug`]).
     pub(crate) iop_debug: Option<Box<crate::iop_debug::IopDebug>>,
@@ -91,6 +106,7 @@ impl System {
             timing,
             int0: false,
             recompiler: Recompiler::new(),
+            spin: Spin::default(),
             iop_debug: None,
         }
     }
@@ -103,7 +119,7 @@ impl System {
         if now >= self.bus.scheduler.next_deadline() {
             now = self.run_events(now);
         }
-        self.bus.now = now;
+        self.note_position(now);
         match self.ee.step(&mut self.bus) {
             Err(error) => self.on_ee_error(error),
             ok => ok,
@@ -118,11 +134,18 @@ impl System {
         if now >= self.bus.scheduler.next_deadline() {
             now = self.run_events(now);
         }
-        self.bus.now = now;
+        self.note_position(now);
         match self.ee.step(&mut Observed { bus: &mut self.bus, observer }) {
             Err(error) => self.on_ee_error(error),
             ok => ok,
         }
+    }
+
+    /// Tells the bus when and where the EE's next instruction runs.
+    #[inline(always)]
+    fn note_position(&mut self, now: u64) {
+        self.bus.now = now;
+        self.bus.ee_pc = (!self.ee.in_branch_delay()).then_some(self.ee.pc());
     }
 
     /// Display timing: field and vertical blank lengths in EE cycles.
@@ -168,9 +191,9 @@ impl System {
         while self.ee.cycles() < end {
             let mut now = self.ee.cycles();
             if now >= self.bus.scheduler.next_deadline() {
-                now = self.run_events(now);
+                now = self.run_events_until(now, end);
             }
-            self.bus.now = now;
+            self.note_position(now);
             let stop = end.min(self.bus.scheduler.next_deadline());
             self.ee.step_compiled(&mut self.bus, &mut self.recompiler, stop)?;
         }
@@ -281,6 +304,100 @@ impl System {
         now
     }
 
+    /// [`System::run_events`], going straight on to the next batch while
+    /// the EE only waits on `INTC_STAT`, before cycle `end`.
+    ///
+    /// Between two batches such a wait runs its loop a few times
+    /// ([`Spin`]) and reads the same value: when a batch changed nothing
+    /// the loop can see, the EE would be back in the same state, asking for
+    /// the next batch, [`System::spin_period`] cycles later. Only the clock
+    /// has to move, so the result is exactly that of running the loop.
+    #[cold]
+    fn run_events_until(&mut self, now: u64, end: u64) -> u64 {
+        if !self.bus.idle {
+            return self.run_events(now);
+        }
+        let period = self.spin_period(now);
+        let stat = self.bus.intc.stat();
+        let mut at = self.run_events(now);
+        if let Some(period) = period {
+            loop {
+                let poll = at + period;
+                let undisturbed = self.bus.intc.stat() == stat
+                    && !self.int0
+                    && poll < end
+                    && poll <= self.bus.scheduler.next_deadline()
+                    && poll < self.ee.next_event();
+                if !undisturbed {
+                    break;
+                }
+                self.bus.idle = true;
+                self.bus.scheduler.wake();
+                at = self.run_events(poll);
+            }
+        }
+        self.spin.at = at;
+        self.spin.pc = self.ee.pc();
+        self.spin.registers.clear();
+        self.spin.registers.extend_from_slice(self.ee.registers());
+        at
+    }
+
+    /// The EE asked to skip a wait on `INTC_STAT` at `now`: how many cycles
+    /// after the last batch, if all it did since then was to go round a
+    /// loop that reads `INTC_STAT` and touches nothing else, ending with
+    /// the registers it began with.
+    fn spin_period(&self, now: u64) -> Option<u64> {
+        let spin = &self.spin;
+        let period = now.checked_sub(spin.at)?;
+        let same = spin.at == self.bus.last_events
+            && spin.pc == self.ee.pc()
+            && !self.ee.in_branch_delay()
+            && spin.registers == self.ee.registers();
+        let length = u64::from(if same { self.poll_loop_length()? } else { return None });
+        (period % length == 0 && period <= 3 * length).then_some(period)
+    }
+
+    /// The length of the loop around the EE's `pc` if it is a short run of
+    /// integer arithmetic and one word load, closed by a conditional
+    /// branch.
+    fn poll_loop_length(&self) -> Option<u32> {
+        let pc = self.ee.pc() & 0x1fff_ffff;
+        let ram = self.bus.ram.as_slice();
+        let word = |addr: u32| {
+            let at = addr as usize;
+            ram.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+        };
+        // `BEQ` or `BNE`.
+        let is_branch = |op: u32| matches!(op >> 26, 4 | 5);
+        let branch = (pc..).step_by(4).take(POLL_LOOP_MAX as usize);
+        let branch = branch.into_iter().find(|&at| word(at).is_some_and(is_branch))?;
+        let back = -(i32::from(word(branch)? as u16 as i16) + 1);
+        let back = u32::try_from(back).ok().filter(|&back| back < POLL_LOOP_MAX)?;
+        let start = branch.checked_sub(4 * back)?;
+        if start > pc {
+            return None;
+        }
+        let mut loads = 0;
+        for at in (start..=branch + 4).step_by(4).filter(|&at| at != branch) {
+            let op = word(at)?;
+            match op >> 26 {
+                // Shifts, conditional moves, `SYNC`, `MFHI`/`MFLO`, and the
+                // arithmetic that cannot trap.
+                0x00 => match op & 0x3f {
+                    0x00 | 0x02..=0x04 | 0x06 | 0x07 | 0x0a | 0x0b | 0x0f | 0x10 | 0x12 => {}
+                    0x21 | 0x23..=0x27 | 0x2a | 0x2b | 0x2d | 0x2f => {}
+                    _ => return None,
+                },
+                // `ADDIU` to `LUI`, `DADDIU`.
+                0x09..=0x0f | 0x19 => {}
+                0x23 => loads += 1,
+                _ => return None,
+            }
+        }
+        (loads == 1).then_some(back + 2)
+    }
+
     /// Whether the EE is in a loop of `NOP`s closed by an unconditional
     /// branch, such as the kernel's idle thread (`0x81fc0`), which only an
     /// interrupt can leave. Like PCSX2's wait loop detection, time in it
@@ -378,6 +495,89 @@ mod tests {
         }
         system.ee.set_pc(0x8000_1000 + 4 * pc);
         system
+    }
+
+    /// A program that waits for `INTC_STAT` bit 2 (VBLANK_START) as games
+    /// do, counts it in `s0`, clears it and waits again.
+    const WAIT_FOR_VBLANK: [u32; 12] = [
+        0x3c03_1000, // lui   v1, 0x1000
+        0x3463_f000, // ori   v1, v1, 0xf000
+        0x2404_0004, // addiu a0, zero, 4
+        0x8c62_0000, // lw    v0, 0(v1)
+        0x3042_0004, // andi  v0, v0, 4
+        0,
+        0,
+        0x1040_fffb, // beq   v0, zero, the lw
+        0,
+        0x2610_0001, // addiu s0, s0, 1
+        0x1000_fff8, // b     the lw
+        0xac64_0000, // sw    a0, 0(v1)
+    ];
+
+    #[test]
+    fn a_wait_for_vblank_ends_as_if_its_loop_had_run() {
+        let field = VideoTiming::NTSC.field_cycles;
+        let mut counting = WAIT_FOR_VBLANK;
+        counting[5] = 0x2631_0001; // ADDIU s1, s1, 1: the loop does work
+        for program in [WAIT_FOR_VBLANK, counting] {
+            let mut fast = system_running(&program, 0);
+            let mut slow = system_running(&program, 0);
+            // `step` never goes on to a second batch by itself.
+            slow.set_recompiler(false);
+            for part in [1_000, field / 3 + 5, 777, 2 * field + 1, 12_345] {
+                fast.run(part).unwrap();
+                slow.run(part).unwrap();
+                assert_eq!(fast.ee.cycles(), slow.ee.cycles());
+                assert_eq!(fast.ee.pc(), slow.ee.pc());
+                assert_eq!(fast.ee.registers(), slow.ee.registers());
+                assert_eq!(fast.iop.cycles(), slow.iop.cycles());
+                assert_eq!(fast.bus.last_events, slow.bus.last_events);
+            }
+            assert_eq!(fast.ee.gpr(16), 2, "vertical blanks seen");
+        }
+    }
+
+    #[test]
+    fn a_read_of_only_the_field_does_not_wait_for_the_gs() {
+        // As sceGsSyncV: LUI v1, 0x1200; ORI v1, v1, 0x1000; LD v0, 0(v1);
+        // DSRL v0, v0, 13; ANDI v0, v0, 1.
+        let sync = [0x3c03_1200, 0x3463_1000, 0xdc62_0000, 0x0002_137a, 0x3042_0001, 0];
+        let mut other_bit = sync;
+        other_bit[3] = 0x0002_107a; // DSRL v0, v0, 1: FINISH
+        let mut kept = sync;
+        kept[3] = 0x0002_237a; // DSRL a0, v0, 13: v0 stays
+        for (program, waits) in [(sync, false), (other_bit, true), (kept, true)] {
+            for field in 0..2 {
+                let mut system = system_running(&program, 0);
+                system.bus.graphics.set_threaded(true);
+                if field == 1 {
+                    system.bus.graphics.vblank_end();
+                }
+                // Something for the worker, which then holds the GS.
+                system.bus.graphics.start_microprogram(Some(0), 0, 0);
+                assert!(!system.bus.graphics.is_home());
+                system.run(5).unwrap();
+                assert_eq!(system.bus.graphics.is_home(), waits, "{program:x?}");
+                if !waits {
+                    assert_eq!(system.ee.gpr(2), field, "the field shown");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_loop_holds_one_load_and_no_store() {
+        assert_eq!(system_running(&WAIT_FOR_VBLANK, 4).poll_loop_length(), Some(6));
+        for (at, op) in [
+            (5, 0xac62_0000), // SW
+            (5, 0x8c62_0000), // a second LW
+            (6, 0x0000_000c), // SYSCALL
+            (8, 0xac62_0000), // SW in the delay slot
+        ] {
+            let mut program = WAIT_FOR_VBLANK;
+            program[at] = op;
+            assert_eq!(system_running(&program, 4).poll_loop_length(), None, "{op:#010x}");
+        }
     }
 
     #[test]
