@@ -70,6 +70,9 @@ pub struct Config {
     pub patch_port: u16,
     /// The `APACHE00.ZDB` to serve. Empty: `<data>/patch/APACHE00.ZDB`.
     pub patch_file: String,
+    /// SOCOM: Combined Assault's patch (`TRIDENT0.ZDB`), offered on its
+    /// online community's patch page. Empty: `<data>/patch/TRIDENT0.ZDB`.
+    pub svo_patch_file: String,
     /// The patch level announced to consoles.
     pub universe_patch_version: String,
     /// The folder URL consoles download the patch from (`http://.../`).
@@ -302,6 +305,7 @@ impl Default for Config {
             patch_enabled: true,
             patch_port: 80,
             patch_file: String::new(),
+            svo_patch_file: String::new(),
             universe_patch_version: "r0004".into(),
             universe_patch_url: String::new(),
             muis_port: 10071,
@@ -373,6 +377,15 @@ impl Config {
             self.data_dir().join("patch").join("APACHE00.ZDB")
         } else {
             PathBuf::from(self.patch_file.trim())
+        }
+    }
+
+    /// SOCOM: Combined Assault's patch file.
+    pub fn svo_patch_path(&self) -> PathBuf {
+        if self.svo_patch_file.trim().is_empty() {
+            self.data_dir().join("patch").join("TRIDENT0.ZDB")
+        } else {
+            PathBuf::from(self.svo_patch_file.trim())
         }
     }
 

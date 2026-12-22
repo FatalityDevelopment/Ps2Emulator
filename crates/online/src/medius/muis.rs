@@ -1,12 +1,17 @@
 //! MUIS, the Medius Universe Information Server: the first server SOCOM II
 //! contacts. After three anti-cheat rounds it sends the universe entry
 //! (where MAS is, the patch level) and the universe news.
+//!
+//! Newer clients (v > 108) get the answer at once. SOCOM: Combined Assault
+//! asks with GetUniverseInformation (lobby 0xC8) and reads the SVO URL
+//! (lobby ext 0x1E), the universe's variable information (lobby ext 0x11)
+//! and the same news (lobby 0xC9).
 
 use std::sync::Arc;
 
 use super::{
     base::{Conn, Handler, Options, message_id},
-    io::Reader,
+    io::{Reader, Writer},
     scert::{Packet, context},
     types::{class, lobby, lobby_ext, rt},
 };
@@ -38,22 +43,35 @@ impl Handler for Muis {
     }
 
     fn on_medius(&self, conn: &mut Conn, message_class: u8, kind: u8, body: &[u8]) {
-        let universe = (message_class == class::MESSAGE_CLASS_LOBBY_EXT
-            && kind == lobby_ext::GET_UNIVERSE_EXTRA_INFO)
+        let status_list =
+            message_class == class::MESSAGE_CLASS_LOBBY && kind == lobby::GET_UNIVERSE_INFORMATION;
+        let universe = status_list
+            || (message_class == class::MESSAGE_CLASS_LOBBY_EXT
+                && kind == lobby_ext::GET_UNIVERSE_EXTRA_INFO)
             || (message_class == class::MESSAGE_CLASS_LOBBY && kind == lobby::GET_UNIVERSE);
         if !universe {
-            self.shared
-                .log
-                .debug(NAME, || format!("unhandled class {message_class} type {kind:#04X}"));
+            self.shared.log.info(NAME, format!("unhandled class {message_class} type {kind:#04X}"));
             return;
         }
+        let newer = conn.state.medius_version > 108;
         let mut r = Reader::new(body);
         conn.state.muis_message_id = message_id(body);
-        r.skip(21);
+        // [message ID:21], then the info filter (GetUniverseInformation pads
+        // the ID to 24, then [filter:4][character encoding:4][language:4]).
+        r.skip(if status_list { 24 } else { 21 });
         conn.state.muis_info_type = if r.remaining() >= 4 { r.u32() } else { u32::MAX };
         conn.state.muis_lobby_ext = message_class == class::MESSAGE_CLASS_LOBBY_EXT;
-        self.shared.log.info(NAME, format!("client {}: GetUniverse", conn.peer.id));
-        if conn.state.muis_round == 0 {
+        conn.state.muis_status_list = status_list;
+        self.shared.log.info(
+            NAME,
+            format!(
+                "client {}: GetUniverse (class {message_class} type {kind:#04X}, filter {:#X})",
+                conn.peer.id, conn.state.muis_info_type
+            ),
+        );
+        if newer {
+            self.universe(conn);
+        } else if conn.state.muis_round == 0 {
             conn.state.muis_round = 1;
             cheat_query(conn);
         }
@@ -95,6 +113,25 @@ impl Muis {
             format!("client {}: universe sent, MAS at {ip}:{}", conn.peer.id, config.mas_port),
         );
         let id = &conn.state.muis_message_id;
+        if conn.state.muis_status_list {
+            let filter = conn.state.muis_info_type;
+            if filter & info::SVO_URL != 0 {
+                let mut w = Writer::new();
+                w.bytes(&id[..21]).bytes(&counted_string(&svo_url(shared)));
+                conn.peer.send_app(
+                    class::MESSAGE_CLASS_LOBBY_EXT,
+                    lobby_ext::UNIVERSE_SVO_URL_RESPONSE,
+                    &w.finish(),
+                );
+            }
+            conn.peer.send_app(
+                class::MESSAGE_CLASS_LOBBY_EXT,
+                lobby_ext::UNIVERSE_VARIABLE_INFORMATION_RESPONSE,
+                &variable_information(shared, id, filter),
+            );
+            self.news(conn);
+            return;
+        }
         let mut entry = vec![0u8; 0x338];
         entry[..21].copy_from_slice(&id[..21]);
         put(&mut entry, 0x01C, 128, &config.universe_name);
@@ -120,10 +157,100 @@ impl Muis {
         } else {
             conn.peer.send_app(class::MESSAGE_CLASS_LOBBY, lobby::GET_UNIVERSE_RESPONSE, &entry);
         }
+        self.news(conn);
+    }
+
+    /// The universe news (0x120 bytes).
+    fn news(&self, conn: &mut Conn) {
+        let config = &self.shared.config;
+        let id = &conn.state.muis_message_id;
         let mut news = vec![0u8; 0x120];
         news[..21].copy_from_slice(&id[..21]);
         put(&mut news, 0x1C, 256, &config.universe_news);
         news[0x11C] = 1; // end of news
         conn.peer.send_app(class::MESSAGE_CLASS_LOBBY, lobby::UNIVERSE_NEWS_RESPONSE, &news);
+    }
+}
+
+/// The universe info filter's bits (MediusUniverseVariableInformationInfoFilter).
+mod info {
+    pub(super) const ID: u32 = 1 << 2;
+    pub(super) const NAME: u32 = 1 << 3;
+    pub(super) const DNS: u32 = 1 << 4;
+    pub(super) const DESCRIPTION: u32 = 1 << 5;
+    pub(super) const STATUS: u32 = 1 << 6;
+    pub(super) const BILLING: u32 = 1 << 7;
+    pub(super) const EXTRA_INFO: u32 = 1 << 8;
+    pub(super) const SVO_URL: u32 = 1 << 9;
+}
+
+/// The SVO URL: the index of [`crate::svo`] on the patch HTTP server.
+/// A string as SOCOM: Combined Assault's serializer reads one (EE
+/// 0x00827928): its length with the closing NUL, in one byte below 128 or
+/// as `[0x80 | high][low]`, then the bytes and the NUL.
+pub(crate) fn counted_string(text: &str) -> Vec<u8> {
+    let bytes = &text.as_bytes()[..text.len().min(0x7FFD)];
+    let length = bytes.len() + 1;
+    let mut out = if length < 0x80 {
+        vec![length as u8]
+    } else {
+        vec![0x80 | (length >> 8) as u8, length as u8]
+    };
+    out.extend_from_slice(bytes);
+    out.push(0);
+    out
+}
+
+fn svo_url(shared: &Shared) -> String {
+    crate::svo::index_url(&shared.server_ip.to_string(), shared.config.patch_port)
+}
+
+/// The universe's variable information as SOCOM: Combined Assault parses it
+/// (EE 0x0086BB90), packed: `[message ID:21][status:4][filter:4]`, then
+/// for each bit of `filter`: ID `[id:4]`, NAME `[128]`, DNS `[128][port:4]`,
+/// DESCRIPTION `[256]`, STATUS `[status:4][users:4][max users:4]`, BILLING
+/// `[8][128]`, EXTRA_INFO `[128]` (SVO_URL came in its own message), then
+/// `[end of list:1]`. The filter is echoed: the client keeps it as the
+/// fields it now has.
+fn variable_information(shared: &Shared, id: &[u8], filter: u32) -> Vec<u8> {
+    let config = &shared.config;
+    let mut w = Writer::new();
+    w.bytes(&id[..21]).i32(0).u32(filter);
+    if filter & info::ID != 0 {
+        w.i32(1);
+    }
+    if filter & info::NAME != 0 {
+        w.string(&config.universe_name, 128);
+    }
+    if filter & info::DNS != 0 {
+        w.string(&shared.server_ip.to_string(), 128).i32(i32::from(config.mas_port));
+    }
+    if filter & info::DESCRIPTION != 0 {
+        w.string(&config.universe_description, 256);
+    }
+    if filter & info::STATUS != 0 {
+        w.i32(1)
+            .i32(shared.store.lock().presence.len() as i32)
+            .i32(config.max_clients.max(1) as i32);
+    }
+    if filter & info::BILLING != 0 {
+        w.string("", 8).string("", 128);
+    }
+    if filter & info::EXTRA_INFO != 0 {
+        w.string("", 128);
+    }
+    w.u8(1);
+    w.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counted_strings_carry_their_length() {
+        assert_eq!(super::counted_string("ab"), [3, b'a', b'b', 0]);
+        let long = "x".repeat(200);
+        let out = super::counted_string(&long);
+        assert_eq!(&out[..2], &[0x80, 201]);
+        assert_eq!(out.len(), 2 + 201);
     }
 }

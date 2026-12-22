@@ -34,7 +34,10 @@ impl Handler for Mas {
                 self.session_begin(conn, body, true);
             }
             (class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::EXTENDED_SESSION_BEGIN_REQUEST) => {
-                self.session_begin(conn, body, false);
+                // SOCOM: Combined Assault (v111) reads the padded 48-byte reply
+                // (EE 0x0086A198: status at 24, key at 28).
+                let padded = conn.state.medius_version > 108;
+                self.session_begin(conn, body, padded);
             }
             (class::MESSAGE_CLASS_LOBBY, lobby::ACCOUNT_LOGIN) => self.account_login(conn, body),
             (class::MESSAGE_CLASS_LOBBY, lobby::ANONYMOUS_LOGIN) => {
@@ -48,6 +51,16 @@ impl Handler for Mas {
             (class::MESSAGE_CLASS_LOBBY, lobby::VERSION_SERVER) => version_server(conn, body),
             (class::MESSAGE_CLASS_LOBBY, lobby::GET_WORLD_SECURITY_LEVEL) => {
                 let mut w = status_reply(body, status::MEDIUS_SUCCESS);
+                if conn.state.medius_version > 108 || conn.state.early {
+                    // [world:4][app type:4] from the request (after the
+                    // padded message ID and session key), then the level:
+                    // the 40 bytes SOCOM: Combined Assault reads.
+                    let mut r = Reader::new(body);
+                    // An early client packs both after the unpadded message ID.
+                    r.skip(if conn.state.early { 40 } else { 24 + width::SESSION_KEY + 3 });
+                    let (world, app_type) = (r.i32(), r.i32());
+                    w.i32(world).i32(app_type);
+                }
                 w.i32(0); // no security
                 conn.peer.send_app_plain(
                     class::MESSAGE_CLASS_LOBBY,
@@ -67,6 +80,7 @@ impl Handler for Mas {
             (class::MESSAGE_CLASS_LOBBY_EXT, lobby_ext::DNAS_SIGNATURE_POST) => {
                 self.dnas_signature(conn, body);
             }
+            (class::MESSAGE_CLASS_LOBBY_EXT, kind) if lobby_ext_info(conn, kind, body) => {}
             _ => self.shared.log.info(
                 NAME,
                 format!("unhandled message class {message_class} type {kind:#04X}: {}", hex(body)),
@@ -80,6 +94,45 @@ pub(crate) fn status_reply(body: &[u8], code: i32) -> Writer {
     let mut w = Writer::new();
     w.bytes(&message_id(body)).pad(3).i32(code);
     w
+}
+
+/// Lobby-ext requests both MAS and MLS answer (SOCOM: Combined Assault
+/// asks them right after logging in); `false` if `kind` is not one.
+/// GetAccessLevelInfo gets `[...status][access level:4]` (32 bytes; see
+/// [`VERIFIED_ACCOUNT`]), GetServerTime `[...status][GMT seconds:4][time
+/// zone:4]` (36 bytes; zone 0 is GMT): the sizes its client consumes.
+/// The access level every account gets: bit 0x2 marks it verified. SOCOM:
+/// Combined Assault keeps that bit (its callback at EE 0x5D6B40) and
+/// refuses friend invitations from an unverified account ("You must verify
+/// your SOCOM: Combined Assault account"); retail verified accounts on its
+/// community pages. Every account here counts as verified.
+pub(crate) const VERIFIED_ACCOUNT: i32 = 0x2;
+
+pub(crate) fn lobby_ext_info(conn: &mut Conn, kind: u8, body: &[u8]) -> bool {
+    let mut w = status_reply(body, status::MEDIUS_SUCCESS);
+    let reply = match kind {
+        lobby_ext::GET_ACCESS_LEVEL_INFO => {
+            w.i32(VERIFIED_ACCOUNT);
+            lobby_ext::GET_ACCESS_LEVEL_INFO_RESPONSE
+        }
+        // Two SOCOM CA sends on the lobby whose replies are a status (28
+        // bytes) and a status and a word (32 bytes); it only needs success.
+        0x0B => 0x0C,
+        0x33 => {
+            w.i32(0);
+            0x34
+        }
+        lobby_ext::GET_SERVER_TIME => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i32);
+            w.i32(now).i32(0);
+            lobby_ext::GET_SERVER_TIME_RESPONSE
+        }
+        _ => return false,
+    };
+    conn.peer.send_app_plain(class::MESSAGE_CLASS_LOBBY_EXT, reply, &w.finish());
+    true
 }
 
 /// VersionServerResponse: `[message ID:21][version:56]`, no status.
@@ -98,6 +151,21 @@ pub(crate) fn policy(shared: &Shared, conn: &mut Conn, body: &[u8]) {
     let mut w = status_reply(body, status::MEDIUS_SUCCESS);
     w.string(&shared.config.eula_text, width::POLICY).u8(1).pad(3);
     conn.peer.send_app_plain(class::MESSAGE_CLASS_LOBBY, lobby::POLICY_RESPONSE, &w.finish());
+}
+
+/// Whether MAS answers this lobby message for an early client whose login
+/// server is the lobby's port (SOCOM 1 connects to 10075 for both).
+pub(crate) fn is_login_message(kind: u8) -> bool {
+    matches!(
+        kind,
+        lobby::SESSION_BEGIN
+            | lobby::ACCOUNT_LOGIN
+            | lobby::ACCOUNT_REGISTRATION
+            | lobby::ACCOUNT_LOGOUT
+            | lobby::ANONYMOUS_LOGIN
+            | lobby::GET_MY_IP
+            | lobby::GET_WORLD_SECURITY_LEVEL
+    )
 }
 
 impl Mas {
@@ -235,6 +303,9 @@ impl Mas {
     fn register(&self, conn: &mut Conn, body: &[u8]) {
         let mut r = Reader::new(body);
         r.skip(width::MESSAGE_ID + width::SESSION_KEY);
+        if conn.state.early {
+            r.skip(2 + 4); // [pad:2][account type:4]
+        }
         let name = r.string(width::ACCOUNT_NAME);
         let password = r.string(width::PASSWORD);
         let created = {
@@ -297,8 +368,15 @@ impl Mas {
     }
 
     fn get_my_ip(&self, conn: &mut Conn, body: &[u8]) {
-        let mut w = status_reply(body, status::MEDIUS_SUCCESS);
-        w.string(&conn.peer.ip().to_string(), width::IP);
+        let ip = conn.peer.ip().to_string();
+        let mut w = Writer::new();
+        if conn.state.early {
+            // [message ID:21][address:20][pad:3][status:4]
+            w.bytes(&message_id(body)).string(&ip, width::IP).pad(3).i32(status::MEDIUS_SUCCESS);
+        } else {
+            w = status_reply(body, status::MEDIUS_SUCCESS);
+            w.string(&ip, width::IP);
+        }
         conn.peer.send_app_plain(
             class::MESSAGE_CLASS_LOBBY,
             lobby::GET_MY_IP_RESPONSE,

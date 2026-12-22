@@ -203,6 +203,44 @@ impl Mls {
         Ok(())
     }
 
+    /// Any application message to a lobby connection.
+    pub(crate) fn debug_app(
+        &self,
+        client: u64,
+        message_class: u8,
+        kind: u8,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let peer = self.peer(client).map_err(|_| "client is gone".to_owned())?;
+        peer.send_app(message_class, kind, body);
+        Ok(())
+    }
+
+    /// A friends-list push to `client` (see `presence`): `event` about
+    /// `account`, with the connection's subscription slots.
+    pub(crate) fn debug_friend_push(
+        &self,
+        client: u64,
+        event: u8,
+        account: i32,
+    ) -> Result<String, String> {
+        let peer = self.peer(client).map_err(|_| "client is gone".to_owned())?;
+        let slots = self
+            .clients
+            .lock()
+            .expect("client lock")
+            .get(&client)
+            .and_then(|c| c.subscriptions.iter().find(|s| s.list == super::presence::List::Friends))
+            .map_or(0, |s| s.slots);
+        if slots == 0 {
+            return Err("that connection has no buddy subscription".into());
+        }
+        let message =
+            super::presence::push_raw(&self.shared.store.lock(), slots, event, &[account]);
+        peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, super::presence::PUSH, &message);
+        Ok(format!("event {event} about account {account} pushed (slots {slots:#X})"))
+    }
+
     /// Lobby chat from anyone: a ChatFwdMessage (broadcast) to every lobby
     /// connection in `client`'s world, `client` included. Returns how many
     /// got it.
@@ -396,6 +434,8 @@ impl Mls {
         }
         data.add_virtual(account, target.channel_id, &target.name);
         drop(data);
+        // Its friends see it come online (or change rooms).
+        self.push_presence(account);
         self.shared.log.info(
             NAME,
             format!(
@@ -407,6 +447,51 @@ impl Mls {
             "'{account_name}' (acct {account}) is now in room 0x{:X} {}",
             target.channel_id, target.name
         ))
+    }
+
+    /// Answers virtual player `name`'s open clan invitation as it would:
+    /// accepted (it joins the clan, whose roster sees it come in) or
+    /// declined.
+    pub(crate) fn debug_clan_respond(&self, name: &str, accept: bool) -> Result<String, String> {
+        use crate::medius::types::invitation;
+        let (account, clan, clan_name) = {
+            let mut data = self.shared.store.lock();
+            let account = data
+                .account_by_name(name.trim())
+                .map(|a| a.account_id)
+                .ok_or_else(|| format!("no account '{name}'"))?;
+            let id = data
+                .invitations
+                .values()
+                .find(|i| {
+                    i.account_id == account && i.status == invitation::CLAN_INVITATION_UNDECIDED
+                })
+                .map(|i| i.invitation_id)
+                .ok_or_else(|| format!("'{name}' has no open clan invitation"))?;
+            let invitation = data.invitations.get_mut(&id).expect("found");
+            invitation.status = if accept { invitation::CLAN_INVITATION_ACCEPT } else { 2 };
+            invitation.response_ms = crate::log::now_ms();
+            let clan = invitation.clan_id;
+            if accept {
+                if let Some(c) = data.clan_mut(clan)
+                    && !c.members.contains(&account)
+                {
+                    c.members.push(account);
+                }
+                if let Some(a) = data.accounts.get_mut(&account) {
+                    a.clan_id = clan;
+                }
+            }
+            data.mark_dirty();
+            let clan_name = data.clan(clan).map(|c| c.clan_name.clone()).unwrap_or_default();
+            (account, clan, clan_name)
+        };
+        if accept {
+            self.push_clan(clan, super::presence::Event::Added, account);
+            Ok(format!("'{name}' joined clan {clan} {clan_name}"))
+        } else {
+            Ok(format!("'{name}' declined clan {clan} {clan_name}"))
+        }
     }
 
     /// Takes virtual player `name` out.
@@ -421,6 +506,7 @@ impl Mls {
             return Err(format!("'{account_name}' is not a virtual player"));
         }
         drop(data);
+        self.push_presence(account);
         self.shared.log.info(NAME, format!("virtual player {account_name:?} removed"));
         Ok(format!("'{account_name}' left"))
     }

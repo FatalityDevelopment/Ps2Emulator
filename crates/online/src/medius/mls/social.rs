@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Mls, PAD3_BODY, SESSION_BODY, fixed, int, text};
+use super::{Mls, PAD3_BODY, SESSION_BODY, fixed, int, presence::Event, text};
 use crate::{
     log::now_ms,
     medius::{
@@ -28,7 +28,7 @@ const STATS: usize = width::ACCOUNT_STATS;
 const CLAN_NAME: usize = width::CLAN_NAME;
 const CLAN_MESSAGE: usize = width::CLAN_MESSAGE;
 /// MediusSortOrder::MEDIUS_ASCENDING.
-const ASCENDING: i32 = 0;
+pub(super) const ASCENDING: i32 = 0;
 const DEFAULT_BAN_MINUTES: i32 = 120;
 
 fn online_state(w: &mut Writer, data: &Data, account: i32) {
@@ -48,7 +48,7 @@ fn stat(stats: Option<&Vec<i32>>, index: i32) -> i32 {
 }
 
 /// Rows `start` (1-based) onward, `size` of them (0: all).
-fn page<T: Clone>(rows: &[T], start: i32, size: i32) -> Vec<T> {
+pub(super) fn page<T: Clone>(rows: &[T], start: i32, size: i32) -> Vec<T> {
     let skip = usize::try_from(start - 1).unwrap_or(0);
     let take = usize::try_from(size).ok().filter(|&n| n > 0).unwrap_or(usize::MAX);
     rows.iter().skip(skip).take(take).cloned().collect()
@@ -88,6 +88,7 @@ impl Mls {
     pub(super) fn social(&self, conn: &mut Conn, kind: u8, body: &[u8]) -> bool {
         match kind {
             lobby::GET_BUDDY_LIST_EXTRA_INFO => self.buddy_list(conn, body),
+            lobby::GET_BUDDY_LIST => self.early_buddy_list(conn, body),
             lobby::ADD_TO_BUDDY_LIST => self.list_change(conn, body, true, true),
             lobby::REMOVE_FROM_BUDDY_LIST => self.list_change(conn, body, true, false),
             lobby::GET_IGNORE_LIST => self.ignore_list(conn, body),
@@ -95,6 +96,8 @@ impl Mls {
             lobby::REMOVE_FROM_IGNORE_LIST => self.list_change(conn, body, false, false),
             lobby::ACCOUNT_GET_ID => self.account_get_id(conn, body),
             lobby::FIND_PLAYER => self.find_player(conn, body),
+            lobby::LADDER_LIST => self.early_ladder_list(conn, body),
+            lobby::LADDER_POSITION => self.early_ladder_position(conn, body),
             lobby::LADDER_LIST_EXTRA_INFO0 => self.ladder_list(conn, body),
             lobby::LADDER_POSITION_EXTRA_INFO => self.ladder_position(conn, body),
             lobby::CLAN_LADDER_LIST => self.clan_ladder_list(conn, body),
@@ -205,6 +208,10 @@ impl Mls {
             (false, true) => lobby::ADD_TO_IGNORE_LIST_RESPONSE,
             (false, false) => lobby::REMOVE_FROM_IGNORE_LIST_RESPONSE,
         };
+        if buddies && code == status::MEDIUS_SUCCESS {
+            let event = if add { Event::Added } else { Event::Removed };
+            self.push_buddy(me, event, target);
+        }
         let what = if buddies { "buddy" } else { "ignore" };
         self.shared.log.info(
             "MLS",
@@ -240,9 +247,20 @@ impl Mls {
                 (status::MEDIUS_REQUEST_ACCEPTED, name)
             }
         };
+        if code == status::MEDIUS_REQUEST_ACCEPTED {
+            // Friends both ways at once: both lists show it.
+            self.push_buddy(me, Event::Added, target);
+            self.push_buddy(target, Event::Added, me);
+        }
         let mut w = mas::status_reply(body, code);
         w.i32(if name.is_empty() { 0 } else { target }).string(&name, NAME);
-        w.pad(0x48 - (width::MESSAGE_ID + 3 + 4 + 4 + NAME));
+        // SOCOM II's library reads 0x48 bytes; SOCOM: Combined Assault's
+        // (Medius 1.11, handler EE 0x86A7C0) ends at the name, 0x40, and a
+        // longer reply misaligns everything after it and drops the session.
+        // SOCOM 1's is 0x40 too.
+        let short = conn.state.medius_version > 108 || conn.state.early;
+        let size = if short { 0x40 } else { 0x48 };
+        w.pad(size - (width::MESSAGE_ID + 3 + 4 + 4 + NAME));
         Self::send(conn, lobby::ADD_TO_BUDDY_LIST_CONFIRMATION_RESPONSE, &mut w);
     }
 
@@ -277,9 +295,10 @@ impl Mls {
             .i32(0)
             .i32(world);
         w.i32(account.map_or(0, |a| a.account_id))
-            .string(account.map_or("", |a| &a.account_name), NAME)
-            .u8(1)
-            .pad(3);
+            .string(account.map_or("", |a| &a.account_name), NAME);
+        if !conn.state.early {
+            w.u8(1).pad(3);
+        }
         drop(data);
         Self::send(conn, lobby::FIND_PLAYER_RESPONSE, &mut w);
     }
@@ -555,8 +574,12 @@ impl Mls {
                 }
                 data.mark_dirty();
             }
-            code
+            (code, id)
         };
+        let (code, id) = code;
+        if code == status::MEDIUS_SUCCESS {
+            self.push_clan(id, Event::Removed, player);
+        }
         Self::send_status(conn, body, lobby::REMOVE_PLAYER_FROM_CLAN_RESPONSE, code);
     }
 
@@ -593,6 +616,10 @@ impl Mls {
             }
             status::MEDIUS_SUCCESS
         });
+        if code == status::MEDIUS_SUCCESS {
+            let clan = self.shared.store.lock().accounts.get(&target).map_or(0, |a| a.clan_id);
+            self.push_clan(clan, Event::Added, target);
+        }
         Self::send_status(conn, body, lobby::ADD_PLAYER_TO_CLAN_RESPONSE, code);
     }
 
@@ -708,6 +735,10 @@ impl Mls {
             }
             code
         };
+        if code == status::MEDIUS_SUCCESS && response == invitation::CLAN_INVITATION_ACCEPT {
+            let clan = self.shared.store.lock().accounts.get(&me).map_or(0, |a| a.clan_id);
+            self.push_clan(clan, Event::Added, me);
+        }
         Self::send_status(conn, body, lobby::RESPOND_TO_CLAN_INVITATION_RESPONSE, code);
     }
 
@@ -729,8 +760,16 @@ impl Mls {
     fn invitations_sent(&self, conn: &Conn, body: &[u8]) {
         let data = self.shared.store.lock();
         let clan = Self::my_clan(&data, conn);
-        let mut sent: Vec<_> =
-            data.invitations.values().filter(|i| Some(i.clan_id) == clan).cloned().collect();
+        // Only the open ones: SOCOM: Combined Assault lists every row as
+        // "Invite to NAME" on its roster, even players who joined.
+        let mut sent: Vec<_> = data
+            .invitations
+            .values()
+            .filter(|i| {
+                Some(i.clan_id) == clan && i.status == invitation::CLAN_INVITATION_UNDECIDED
+            })
+            .cloned()
+            .collect();
         sent.sort_by_key(|i| i.invitation_id);
         let rows = page(&sent, int(body, SESSION_BODY), int(body, SESSION_BODY + 4));
         Self::send_list(
