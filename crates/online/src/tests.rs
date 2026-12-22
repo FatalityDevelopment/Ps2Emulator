@@ -577,11 +577,13 @@ fn nat_patch_and_the_gateway_rules() {
     // NAT: our address and port, the port big-endian.
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    udp.send_to(&[1, 2, 3, 4], address("NAT")).unwrap();
-    let mut echo = [0u8; 16];
-    let n = udp.recv(&mut echo).unwrap();
     let port = udp.local_addr().unwrap().port();
-    assert_eq!(&echo[..n], &[127, 0, 0, 1, (port >> 8) as u8, port as u8]);
+    for name in ["NAT", "NAT (SOCOM 1)"] {
+        udp.send_to(&[1, 2, 3, 4], address(name)).unwrap();
+        let mut echo = [0u8; 16];
+        let n = udp.recv(&mut echo).unwrap();
+        assert_eq!(&echo[..n], &[127, 0, 0, 1, (port >> 8) as u8, port as u8]);
+    }
 
     let get = |path: &str| {
         let mut socket = TcpStream::connect(address("Patch")).unwrap();
@@ -708,6 +710,7 @@ fn nat_patch_and_the_gateway_rules() {
     assert_eq!(services.tcp.get(&80), Some(&address("Patch")));
     assert_eq!(services.tcp.get(&10071), Some(&address("MUIS")));
     assert_eq!(services.udp.get(&10069), Some(&address("NAT")));
+    assert_eq!(services.udp.get(&10070), Some(&address("NAT (SOCOM 1)")));
     assert!(!services.tcp.contains_key(&443), "DNAS is off in this test");
 
     drop(online);

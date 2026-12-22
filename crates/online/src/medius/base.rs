@@ -22,6 +22,11 @@
 //! CLIENT_CONNECT_READY_TCP     → CONNECT_COMPLETE + SERVER_ECHO
 //! ```
 //!
+//! The first PS2 clients (protocol 1.6 and 1.7: SOCOM 1) connect as v108
+//! does, but the connect ends at CONNECT_ACCEPT_TCP: they know the server
+//! messages up to SERVER_CRYPTKEY_GAME (0x14) and drop the connection on
+//! any later one ([`Peer::knows`]).
+//!
 //! Both bind a game-world (DME) connection to its slot by the access key
 //! in CLIENT_CONNECT_TCP ([`Handler::on_bind`]) and tell the handler once
 //! CONNECT_COMPLETE is out ([`Handler::on_connect_complete`]).
@@ -86,6 +91,8 @@ pub(crate) struct Peer {
     /// encrypted under that (SOCOM: Combined Assault drops what comes under
     /// the server context before it has a game key).
     newer: std::sync::atomic::AtomicBool,
+    /// A client of the first protocol ([`ClientState::early`]).
+    early: std::sync::atomic::AtomicBool,
     out: mpsc::UnboundedSender<Out>,
     shared: Arc<Shared>,
     probe: Arc<Probe>,
@@ -114,8 +121,19 @@ impl Peer {
         *self.key.lock().expect("key lock")
     }
 
+    /// Whether the client knows messages of `kind`. An early one takes only
+    /// 0x02..=0x14 (SOCOM 1's dispatcher, EE 0x00432848) and answers any
+    /// other (CONNECT_COMPLETE, a cheat query, a memory poke) by hanging up.
+    fn knows(&self, kind: u8) -> bool {
+        !self.early.load(Ordering::Relaxed)
+            || (rt::CLIENT_APP_BROADCAST..=rt::SERVER_CRYPTKEY_GAME).contains(&kind)
+    }
+
     /// Sends `packet` as it is (plaintext, or already encrypted).
     pub(crate) fn send_raw(&self, packet: &Packet) {
+        if !self.knows(packet.kind) {
+            return;
+        }
         self.log_out(packet, if packet.hash.is_some() { " (already encrypted)" } else { "" });
         self.queue(packet);
     }
@@ -145,6 +163,9 @@ impl Peer {
 
     /// Sends `packet`, encrypted under `context` once there is a session key.
     pub(crate) fn send(&self, mut packet: Packet, context: u8) {
+        if !self.knows(packet.kind) {
+            return;
+        }
         let context =
             if self.newer.load(Ordering::Relaxed) { context::CLIENT_SESSION } else { context };
         if let (Some(key), None) = (self.key(), packet.hash) {
@@ -201,6 +222,9 @@ pub(crate) enum PlayerStatus {
 #[derive(Debug)]
 pub(crate) struct ClientState {
     pub(crate) medius_version: u16,
+    /// The client speaks the first protocol (1.6 or 1.7, as SOCOM 1's
+    /// CLIENT_CONNECT_TCP says); `medius_version` stays 108.
+    pub(crate) early: bool,
     pub(crate) app_id: i32,
     pub(crate) crypt_key_received: bool,
     /// The game key sent to a newer client that made no key exchange, for
@@ -244,6 +268,7 @@ impl Default for ClientState {
     fn default() -> Self {
         Self {
             medius_version: 108,
+            early: false,
             app_id: 0,
             crypt_key_received: false,
             game_key: None,
@@ -396,6 +421,7 @@ async fn client<H: Handler>(
         server: name,
         key: Mutex::new(None),
         newer: std::sync::atomic::AtomicBool::new(false),
+        early: std::sync::atomic::AtomicBool::new(false),
         out,
         shared: Arc::clone(&shared),
         probe: Arc::clone(&probe),
@@ -700,11 +726,17 @@ fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared
         return true;
     }
     let old = conn.state.medius_version < 109;
+    conn.state.early = old && is_early(payload);
+    conn.peer.early.store(conn.state.early, Ordering::Relaxed);
     if payload.len() >= 4 {
         let mut r = Reader::new(payload);
         let target = r.u32();
         // SOCOM II packs the world into the high byte (`0x44D20801`: world 0x44).
-        conn.state.world_id = Some(if old { (target >> 24) as i32 } else { target as i32 });
+        conn.state.world_id = Some(match (conn.state.early, old) {
+            (true, _) => early_world(payload),
+            (false, true) => (target >> 24) as i32,
+            (false, false) => target as i32,
+        });
         if old {
             r.skip(1);
         }
@@ -772,6 +804,18 @@ fn connect_tcp<H: Handler>(handler: &H, conn: &mut Conn, packet: &Packet, shared
     true
 }
 
+/// Whether an old client's CLIENT_CONNECT_TCP, `[1][protocol minor][revision]
+/// [world][...]`, is from before v108: SOCOM 1 sends `01 06 1A`, SOCOM II
+/// `01 08 ..`.
+fn is_early(payload: &[u8]) -> bool {
+    matches!(payload, [1, 0..=7, ..])
+}
+
+/// The world an early client's CLIENT_CONNECT_TCP names: `[01 06 1A][world:2]`.
+fn early_world(payload: &[u8]) -> i32 {
+    payload.get(3..5).map_or(0, |w| i32::from(u16::from_le_bytes([w[0], w[1]])))
+}
+
 /// Whether a CLIENT_CONNECT_TCP before any key exchange is the real
 /// connect: a newer client (it said hello) that sent its target and AppId.
 fn connects_in_the_clear(state: &ClientState, payload: &[u8]) -> bool {
@@ -782,10 +826,14 @@ fn connects_in_the_clear(state: &ClientState, payload: &[u8]) -> bool {
 /// [scert id:4][port:4][pad:4]` (23 bytes, from a 2012 MUIS capture);
 /// newer: `[player:2][scert id:4][count:2][ip: 16-byte string]` (24 bytes:
 /// SOCOM: Combined Assault's parser at EE 0x00849940 refuses anything
-/// shorter and never sends CLIENT_CONNECT_READY_TCP).
+/// shorter and never sends CLIENT_CONNECT_READY_TCP). An early client reads
+/// v108's, with the address as a 16-byte string (SOCOM 1, EE 0x00432AC8; it
+/// wants a protocol minor of at least 6).
 fn connect_accept(state: &ClientState, player_id: u16, player_count: u16, ip: Ipv4Addr) -> Packet {
     let mut w = Writer::new();
-    if state.medius_version <= 108 {
+    if state.early {
+        w.bytes(&[0x01, 0x06, 0x1A]).u16(player_id).u16(player_count).string(&ip.to_string(), 16);
+    } else if state.medius_version <= 108 {
         w.bytes(&[0x01, 0x08, 0x10]).u16(player_id).u16(player_count).bytes(&ip.octets());
         w.u32(state.scert_id).u32(0).u32(0);
     } else {
@@ -865,6 +913,26 @@ mod tests {
         assert_eq!(&packet.payload[..8], &[7, 0, 5, 0, 0, 0, 1, 0]);
         assert_eq!(&packet.payload[8..20], b"192.168.1.20");
         assert!(packet.payload[20..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn an_early_client_is_told_from_v108_by_its_connect() {
+        // The start of SOCOM 1's connect to world 1, and of SOCOM II's to 0x44.
+        assert!(is_early(&[0x01, 0x06, 0x1A, 0x01, 0x00, 0x22, 0x28, 0x00, 0x00]));
+        assert!(!is_early(&[0x01, 0x08, 0xD2, 0x44, 0x00, 0xE8, 0x28, 0x00, 0x00]));
+        assert!(!is_early(&[]));
+        // Its worlds are two bytes: the lobby, and US EAST's copy for SOCOM 1.
+        assert_eq!(early_world(&[0x01, 0x06, 0x1A, 0x01, 0x00, 0x22, 0x28, 0x00, 0x00]), 1);
+        assert_eq!(early_world(&[0x01, 0x06, 0x1A, 0x44, 0x20, 0x22, 0x28, 0x00, 0x00]), 0x2044);
+    }
+
+    #[test]
+    fn connect_accept_has_a_text_address_for_an_early_client() {
+        let state = ClientState { early: true, ..ClientState::default() };
+        let packet = connect_accept(&state, 7, 2, Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(packet.payload.len(), 23);
+        assert_eq!(&packet.payload[..7], &[0x01, 0x06, 0x1A, 7, 0, 2, 0]);
+        assert_eq!(&packet.payload[7..20], b"192.168.1.20\0");
     }
 
     #[test]

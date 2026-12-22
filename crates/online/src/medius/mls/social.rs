@@ -28,7 +28,7 @@ const STATS: usize = width::ACCOUNT_STATS;
 const CLAN_NAME: usize = width::CLAN_NAME;
 const CLAN_MESSAGE: usize = width::CLAN_MESSAGE;
 /// MediusSortOrder::MEDIUS_ASCENDING.
-const ASCENDING: i32 = 0;
+pub(super) const ASCENDING: i32 = 0;
 const DEFAULT_BAN_MINUTES: i32 = 120;
 
 fn online_state(w: &mut Writer, data: &Data, account: i32) {
@@ -48,7 +48,7 @@ fn stat(stats: Option<&Vec<i32>>, index: i32) -> i32 {
 }
 
 /// Rows `start` (1-based) onward, `size` of them (0: all).
-fn page<T: Clone>(rows: &[T], start: i32, size: i32) -> Vec<T> {
+pub(super) fn page<T: Clone>(rows: &[T], start: i32, size: i32) -> Vec<T> {
     let skip = usize::try_from(start - 1).unwrap_or(0);
     let take = usize::try_from(size).ok().filter(|&n| n > 0).unwrap_or(usize::MAX);
     rows.iter().skip(skip).take(take).cloned().collect()
@@ -88,6 +88,7 @@ impl Mls {
     pub(super) fn social(&self, conn: &mut Conn, kind: u8, body: &[u8]) -> bool {
         match kind {
             lobby::GET_BUDDY_LIST_EXTRA_INFO => self.buddy_list(conn, body),
+            lobby::GET_BUDDY_LIST => self.early_buddy_list(conn, body),
             lobby::ADD_TO_BUDDY_LIST => self.list_change(conn, body, true, true),
             lobby::REMOVE_FROM_BUDDY_LIST => self.list_change(conn, body, true, false),
             lobby::GET_IGNORE_LIST => self.ignore_list(conn, body),
@@ -95,6 +96,8 @@ impl Mls {
             lobby::REMOVE_FROM_IGNORE_LIST => self.list_change(conn, body, false, false),
             lobby::ACCOUNT_GET_ID => self.account_get_id(conn, body),
             lobby::FIND_PLAYER => self.find_player(conn, body),
+            lobby::LADDER_LIST => self.early_ladder_list(conn, body),
+            lobby::LADDER_POSITION => self.early_ladder_position(conn, body),
             lobby::LADDER_LIST_EXTRA_INFO0 => self.ladder_list(conn, body),
             lobby::LADDER_POSITION_EXTRA_INFO => self.ladder_position(conn, body),
             lobby::CLAN_LADDER_LIST => self.clan_ladder_list(conn, body),
@@ -254,7 +257,9 @@ impl Mls {
         // SOCOM II's library reads 0x48 bytes; SOCOM: Combined Assault's
         // (Medius 1.11, handler EE 0x86A7C0) ends at the name, 0x40, and a
         // longer reply misaligns everything after it and drops the session.
-        let size = if conn.state.medius_version > 108 { 0x40 } else { 0x48 };
+        // SOCOM 1's is 0x40 too.
+        let short = conn.state.medius_version > 108 || conn.state.early;
+        let size = if short { 0x40 } else { 0x48 };
         w.pad(size - (width::MESSAGE_ID + 3 + 4 + 4 + NAME));
         Self::send(conn, lobby::ADD_TO_BUDDY_LIST_CONFIRMATION_RESPONSE, &mut w);
     }
@@ -290,9 +295,10 @@ impl Mls {
             .i32(0)
             .i32(world);
         w.i32(account.map_or(0, |a| a.account_id))
-            .string(account.map_or("", |a| &a.account_name), NAME)
-            .u8(1)
-            .pad(3);
+            .string(account.map_or("", |a| &a.account_name), NAME);
+        if !conn.state.early {
+            w.u8(1).pad(3);
+        }
         drop(data);
         Self::send(conn, lobby::FIND_PLAYER_RESPONSE, &mut w);
     }
