@@ -401,6 +401,61 @@ fn native_register_jumps_match_the_interpreter() {
     assert_eq!((vu.mac, vu.status, vu.clip), (reference.mac, reference.status, reference.clip));
 }
 
+/// A branch sees the value an integer register had before the pair in
+/// front of it wrote it, also when that pair is the delay slot ending the
+/// block before, and when it wrote the register twice in a row.
+#[test]
+fn native_branches_after_late_integer_writes_match_the_interpreter() {
+    let (vu, memory) = setup();
+    let add = |register: u32, value: u32| lo(0x08, 0, register, register, value); // IADDIU
+    let branch = |register: u32| lo(0x29, 0, 0, register, 2); // IBNE → past the next two pairs
+    for first in 1..3 {
+        for second in 1..3 {
+            for tested in 1..3 {
+                for gap in 0..2 {
+                    let mut program = vec![
+                        (NOP_UPPER, lo(0x20, 0, 0, 0, 1)), // B → pair 2
+                        (NOP_UPPER, add(first, 1)),        // delay slot
+                        (NOP_UPPER, add(second, 0xffff & 0x7ff)),
+                    ];
+                    program.extend(std::iter::repeat_n((NOP_UPPER, NOP_LOWER), gap));
+                    program.extend([
+                        (NOP_UPPER, branch(tested)),
+                        (NOP_UPPER, NOP_LOWER),
+                        (NOP_UPPER, add(3, 1)), // skipped if taken
+                        (NOP_UPPER, lo(0x20, 0, 0, 0, 1)),
+                        (NOP_UPPER, add(tested, 5)),
+                        (NOP_UPPER, branch(tested)), // first pair of its block
+                        (NOP_UPPER, NOP_LOWER),
+                        (NOP_UPPER, add(4, 1)),
+                    ]);
+                    let (mut native, mut native_memory) = (vu.clone(), memory.clone());
+                    let (mut reference, mut reference_memory) = (vu.clone(), memory.clone());
+                    reference.set_native(false);
+                    for _ in 0..2 {
+                        run(&mut native, &mut native_memory, &program);
+                        run(&mut reference, &mut reference_memory, &program);
+                        assert_eq!(native.vi, reference.vi, "{first} {second} {tested} {gap}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flag_words_keep_mac_and_status_flags() {
+    use super::pipeline::{flag_word, group_flags, split_flag_word};
+    for mac in [0, 1, 0x8421, 0x00f0, 0x1000, 0xffff, 0x0800] {
+        for status in 0..0x1000 {
+            assert_eq!(split_flag_word(flag_word(mac, status)), (mac, status), "{mac:#x}");
+        }
+        // An FMAC result's word is its MAC flags.
+        assert_eq!(flag_word(mac, group_flags(mac)), u64::from(mac));
+    }
+    assert_eq!(group_flags(0x4020), 0b1010);
+}
+
 /// Blocks run one after another, each linking the exit it left through
 /// to the next, in an arena that fills every few blocks: the exit the
 /// block before left through goes with the arena when compiling the next

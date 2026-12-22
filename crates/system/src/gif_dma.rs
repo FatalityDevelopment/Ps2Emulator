@@ -62,10 +62,32 @@ impl System {
         }
     }
 
+    /// Sends the part of the current block that lies in one piece in main
+    /// RAM, outside the MFIFO: what [`System::next_chain_data`] would read
+    /// one quadword at a time. Returns whether there was any.
+    fn send_gif_run(&mut self) -> bool {
+        let bus = &mut self.bus;
+        let channel = &mut bus.dmac.channels[GIF];
+        let ram = bus.ram.as_slice();
+        let start = channel.madr as usize;
+        if start % 16 != 0 || start >= ram.len() {
+            return false;
+        }
+        let count = (channel.qwc as usize).min((ram.len() - start) / 16);
+        channel.madr += 16 * count as u32;
+        channel.qwc -= count as u32;
+        bus.gif_dma.mfifo_empty = false;
+        bus.graphics.write_gif_block(ps2_gs::GifPath::Path3, &ram[start..start + 16 * count]);
+        true
+    }
+
     /// Sends blocks until the chain ends (`true`) or the MFIFO runs dry.
     fn send_gif_chain(&mut self, ring: Option<Ring>) -> bool {
         for _ in 0..MAX_TAGS {
             while self.bus.dmac.channels[GIF].qwc > 0 {
+                if ring.is_none() && self.send_gif_run() {
+                    continue;
+                }
                 let Some(qword) = self.next_chain_data(GIF, ring) else { return false };
                 self.bus.graphics.write_gif(ps2_gs::GifPath::Path3, qword);
             }

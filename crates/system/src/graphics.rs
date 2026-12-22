@@ -138,6 +138,26 @@ impl Graphics {
         }
     }
 
+    /// Applies `ops` in order.
+    fn apply_all(&mut self, ops: &[Op]) {
+        let mut rest = ops;
+        while let Some((&op, after)) = rest.split_first() {
+            let Op::Gif(path, _) = op else {
+                self.apply(op);
+                rest = after;
+                continue;
+            };
+            // GIF data comes in runs.
+            let gif = |op: &Op| match op {
+                Op::Gif(other, qword) if *other == path => Some(*qword),
+                _ => None,
+            };
+            let run = rest.iter().position(|op| gif(op).is_none()).unwrap_or(rest.len());
+            self.gs.write_gif_run(path, rest[..run].iter().filter_map(gif), false);
+            rest = &rest[run..];
+        }
+    }
+
     /// Runs a VU1 microprogram to its end (VUs run ahead of the EE, as
     /// PCSX2's instant VU1 does). `XGKICK` sends packets from VU1 memory
     /// to the GIF as PATH1.
@@ -160,14 +180,11 @@ impl Graphics {
 /// `XGKICK`: streams one GIF packet from VU1 data memory at quadword
 /// `addr` (wrapping) until its `EOP` tag's data ends.
 fn xgkick(gs: &mut Gs, memory: &VuMemory, addr: u32) {
-    for n in 0..memory.data_qwords() {
-        let words = memory.read_qword(addr as usize + n);
-        let qword = words.iter().rev().fold(0u128, |q, &w| (q << 32) | u128::from(w));
-        gs.write_gif(GifPath::Path1, qword);
-        if gs.gif_end_of_packet(GifPath::Path1) {
-            break;
-        }
-    }
+    let qwords = (0..memory.data_qwords()).map(|n| {
+        let [x, y, z, w] = memory.read_qword(addr as usize + n).map(u128::from);
+        x | y << 32 | z << 64 | w << 96
+    });
+    gs.write_gif_run(GifPath::Path1, qwords, true);
 }
 
 /// What the EE side sends the worker.
@@ -208,9 +225,8 @@ impl Worker {
                         Message::Take(taken) => graphics = Some(taken),
                         Message::Run(mut ops) => {
                             let graphics = graphics.as_mut().expect("the worker has the state");
-                            for op in ops.drain(..) {
-                                graphics.apply(op);
-                            }
+                            graphics.apply_all(&ops);
+                            ops.clear();
                             applied.fetch_sub(1, Ordering::Release);
                             // Dropped instead if the EE side has enough.
                             let _ = send_spare.try_send(ops);
@@ -342,6 +358,29 @@ impl GraphicsPort {
         self.note_gif();
     }
 
+    /// GIF data for the GS: the whole quadwords of `bytes`, as
+    /// [`GraphicsPort::write_gif`] for each, but queued together.
+    pub fn write_gif_block(&mut self, path: GifPath, bytes: &[u8]) {
+        let quad = |bytes: &[u8]| u128::from_le_bytes(bytes.try_into().expect("16 bytes"));
+        if self.worker.is_none() {
+            for qword in bytes.chunks_exact(16) {
+                self.write_gif(path, quad(qword));
+            }
+            return;
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let room = 16 * BATCH.saturating_sub(self.ops.len()).max(1);
+            let (now, later) = rest.split_at(room.min(rest.len()));
+            self.ops.extend(now.chunks_exact(16).map(|qword| Op::Gif(path, quad(qword))));
+            if self.ops.len() >= BATCH {
+                self.send();
+            }
+            rest = later;
+        }
+        self.note_gif();
+    }
+
     /// Starts a VU1 microprogram at `pc` (`None`: where VU1 stopped) with
     /// VIF1's `TOP`/`ITOP`.
     pub fn start_microprogram(&mut self, pc: Option<u32>, top: u32, itop: u32) {
@@ -390,6 +429,7 @@ impl GraphicsPort {
 
     /// Leaves vertical blank.
     pub fn vblank_end(&mut self) {
+        self.mask.vblank_end();
         self.push(Op::VblankEnd);
     }
 
@@ -426,6 +466,18 @@ impl GraphicsPort {
     /// Where VIF1's writes to VU1 memory go.
     pub(crate) fn vu1_writes(&mut self) -> Vu1Writes<'_> {
         Vu1Writes(self)
+    }
+
+    /// Nothing is with the worker or waiting to go to it.
+    #[cfg(test)]
+    pub(crate) fn is_home(&self) -> bool {
+        self.home.is_some() && self.ops.is_empty()
+    }
+
+    /// `CSR` without its event bits, which GIF data still queued may set:
+    /// known without waiting for the worker.
+    pub fn csr_without_events(&self) -> u64 {
+        self.mask.csr_without_events()
     }
 
     /// After the GS was replaced (a loaded state): follows its `IMR` and

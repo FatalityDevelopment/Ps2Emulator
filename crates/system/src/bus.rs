@@ -75,6 +75,8 @@ const KPUTCHAR: u32 = 0x1000_f180;
 /// taken for a spin (PCSX2's value), so the EE always runs a little
 /// between batches and a loop sees what the last one changed.
 const SPIN_GRACE: u64 = 8;
+/// The GS's `CSR`, from [`GS_BASE`].
+const GS_CSR: u32 = 0x1000;
 
 /// The EE system bus: memories and memory-mapped devices.
 #[derive(Debug)]
@@ -126,6 +128,10 @@ pub struct SystemBus {
     pub(crate) now: u64,
     /// EE cycle of the last event batch.
     pub(crate) last_events: u64,
+    /// Address of the instruction the EE interprets now, if known: not in
+    /// a branch delay slot, where the words after it are not what runs
+    /// next.
+    pub(crate) ee_pc: Option<u32>,
     /// The EE is spinning on `INTC_STAT`: the next event batch moves the
     /// EE clock to the next event (see [`Self::note_intc_poll`]).
     pub(crate) idle: bool,
@@ -200,6 +206,7 @@ impl SystemBus {
             scheduler: Scheduler::default(),
             now: 0,
             last_events: 0,
+            ee_pc: None,
             idle: false,
             mch: Mch::default(),
             console: Vec::new(),
@@ -641,10 +648,47 @@ impl SystemBus {
         }
     }
 
+    /// Whether the EE's current instruction is an `LD` whose value it cuts
+    /// down to `CSR.FIELD` at once:
+    ///
+    /// ```text
+    /// ld    v0, 0(v1)
+    /// dsrl  v0, v0, 13
+    /// andi  v0, v0, 1
+    /// ```
+    ///
+    /// Sony's `sceGsSyncV` does, once a frame. The event bits of `CSR` need
+    /// everything queued for VU1 and the GS to finish first, which would
+    /// hold the EE back for most of a frame only to drop them.
+    #[cold]
+    fn only_field_is_used(&self) -> bool {
+        const FIELD_SHIFT: u32 = 13;
+        let Some(pc) = self.ee_pc else { return false };
+        let ram = self.ram.as_slice();
+        let word = |n: u32| {
+            let at = (pc & 0x1fff_ffff) as usize + 4 * n as usize;
+            ram.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+        };
+        let (Some(load), Some(shift), Some(mask)) = (word(0), word(1), word(2)) else {
+            return false;
+        };
+        let register = load >> 16 & 0x1f;
+        load >> 26 == 0x37
+            && register != 0
+            // DSRL register, register, 13
+            && shift == register << 16 | register << 11 | FIELD_SHIFT << 6 | 0x3a
+            // ANDI register, register, 1
+            && mask == 0x0c << 26 | register << 21 | register << 16 | 1
+    }
+
     /// GS privileged registers are 64-bit; narrower accesses use halves.
     fn gs_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let offset = addr - GS_BASE;
         let mut out = [0u8; N];
+        if N == 8 && offset == GS_CSR && self.only_field_is_used() {
+            out.copy_from_slice(&self.graphics.csr_without_events().to_le_bytes());
+            return out;
+        }
         match N {
             8 | 16 => {
                 for (k, chunk) in out.chunks_exact_mut(8).enumerate() {

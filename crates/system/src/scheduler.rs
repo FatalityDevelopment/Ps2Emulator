@@ -72,9 +72,11 @@ ps2_state::fields!(Scheduler { deadlines, next });
 impl Scheduler {
     /// Schedules (or reschedules) `event` at absolute cycle `at`.
     pub fn schedule(&mut self, event: Event, at: u64) {
-        self.deadlines[event.slot()] = at;
-        self.next = self.next.min(at);
-        if at > self.next {
+        let before = std::mem::replace(&mut self.deadlines[event.slot()], at);
+        if self.next != 0 && before > self.next {
+            // Another event is the earliest one so far.
+            self.next = self.next.min(at);
+        } else {
             self.recompute();
         }
     }

@@ -168,13 +168,17 @@ impl Decoded {
     fn new(lower: u32, upper: u32) -> Self {
         let immediate = upper & (1 << 31) != 0;
         let upper_info = pipeline::upper_info(upper);
-        let lower_info =
+        let mut lower_info =
             if immediate { pipeline::OpInfo::default() } else { pipeline::lower_info(lower) };
         // The upper operation's VF destination is known from its encoding
         // (register 0 never conflicts: the lower one never targets it).
         let upper_vf = upper_info.vf_write.0;
         let conflict = lower::vf_destination(lower).is_some_and(|t| t == usize::from(upper_vf))
             || (upper_info.writes_clip && lower::writes_clip(lower));
+        if conflict {
+            // (LQI and LQD: the operation is dropped, its VI write too.)
+            lower_info.vi_late = 0;
+        }
         Self {
             lower_word: lower,
             upper_word: upper,

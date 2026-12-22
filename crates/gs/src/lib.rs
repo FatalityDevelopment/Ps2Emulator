@@ -123,16 +123,21 @@ pub struct Gs {
     presented: FrameSlot,
 }
 
-/// A copy of the GS's `IMR` kept beside the GS by a caller that queues
-/// work for it elsewhere (a thread): it follows the privileged writes the
-/// caller makes, so it says without asking the GS whether an event can
-/// interrupt.
+/// A copy of the GS's `IMR` and `CSR.FIELD` kept beside the GS by a caller
+/// that queues work for it elsewhere (a thread): it follows the privileged
+/// writes and vertical blanks the caller sends, so it says without asking
+/// the GS whether an event can interrupt, and which field is shown. (The
+/// other bits of `CSR` change with the GIF data drawn.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InterruptMask(u64);
+pub struct InterruptMask {
+    imr: u64,
+    /// `CSR.FIELD`, in place.
+    field: u64,
+}
 
 impl Default for InterruptMask {
     fn default() -> Self {
-        Self(IMR_RESET)
+        Self { imr: IMR_RESET, field: 0 }
     }
 }
 
@@ -140,8 +145,8 @@ impl InterruptMask {
     /// Follows [`Gs::write64`].
     pub fn write64(&mut self, offset: u32, value: u64) {
         match offset & !7 {
-            reg::CSR if value & csr::RESET != 0 => self.0 = IMR_RESET,
-            reg::IMR => self.0 = value & IMR_WRITABLE,
+            reg::CSR if value & csr::RESET != 0 => *self = Self::default(),
+            reg::IMR => self.imr = value & IMR_WRITABLE,
             _ => {}
         }
     }
@@ -152,20 +157,31 @@ impl InterruptMask {
         match offset & !7 {
             reg::CSR => self.write64(offset, shifted),
             // The upper half holds no mask bits.
-            reg::IMR if offset & 4 == 0 => self.0 = shifted & IMR_WRITABLE,
+            reg::IMR if offset & 4 == 0 => self.imr = shifted & IMR_WRITABLE,
             _ => {}
         }
+    }
+
+    /// Follows [`Gs::vblank_end`].
+    pub fn vblank_end(&mut self) {
+        self.field ^= csr::FIELD;
+    }
+
+    /// `CSR` as [`Gs::read64`] returns it, but for the event bits, which
+    /// read as zero.
+    pub fn csr_without_events(&self) -> u64 {
+        self.field | csr::CONSTANT
     }
 
     /// GIF data can raise the GS interrupt: `SIGNAL` or `FINISH` is
     /// unmasked.
     pub fn gif_events(&self) -> bool {
-        self.0 & (IMR_SIGMSK | IMR_FINISHMSK) != IMR_SIGMSK | IMR_FINISHMSK
+        self.imr & (IMR_SIGMSK | IMR_FINISHMSK) != IMR_SIGMSK | IMR_FINISHMSK
     }
 
     /// Vertical sync raises the GS interrupt ([`Gs::vblank_start`]).
     pub fn vsync(&self) -> bool {
-        self.0 & IMR_VSMSK == 0
+        self.imr & IMR_VSMSK == 0
     }
 }
 
@@ -257,9 +273,9 @@ impl Gs {
         self.interrupt_mask().vsync()
     }
 
-    /// `IMR`, to start an [`InterruptMask`] from.
+    /// `IMR` and the field, to start an [`InterruptMask`] from.
     pub fn interrupt_mask(&self) -> InterruptMask {
-        InterruptMask(self.imr)
+        InterruptMask { imr: self.imr, field: self.csr & csr::FIELD }
     }
 
     /// Where [`Gs::present`] puts frames, for a caller to read them from
@@ -284,6 +300,47 @@ impl Gs {
             GifOutput::Register(register, value) => self.apply_register(register, value),
             GifOutput::Image(data) => self.renderer.write_transfer(&data.to_le_bytes()),
         });
+        self.gif[path as usize] = gif;
+    }
+
+    /// [`Gs::write_gif`] for each of `qwords` in turn, up to the end of a
+    /// packet if `one_packet` ([`Gs::gif_end_of_packet`]).
+    pub fn write_gif_run(
+        &mut self,
+        path: GifPath,
+        qwords: impl Iterator<Item = u128>,
+        one_packet: bool,
+    ) {
+        let mut gif = self.gif[path as usize];
+        // Image data goes on a few lines at a time.
+        let mut image = [0; 512];
+        let mut held = 0;
+        for qword in qwords {
+            self.record(Input::Gif(path, qword));
+            gif.write(qword, &mut |item| match item {
+                GifOutput::Register(register, value) => {
+                    if held > 0 {
+                        self.renderer.write_transfer(&image[..held]);
+                        held = 0;
+                    }
+                    self.apply_register(register, value);
+                }
+                GifOutput::Image(data) => {
+                    image[held..held + 16].copy_from_slice(&data.to_le_bytes());
+                    held += 16;
+                    if held == image.len() {
+                        self.renderer.write_transfer(&image);
+                        held = 0;
+                    }
+                }
+            });
+            if one_packet && gif.end_of_packet() {
+                break;
+            }
+        }
+        if held > 0 {
+            self.renderer.write_transfer(&image[..held]);
+        }
         self.gif[path as usize] = gif;
     }
 
@@ -643,6 +700,44 @@ mod tests {
         assert_eq!(gs.memory().read_32(0, 1, 1, 1), 0x4444_4444);
     }
 
+    /// GIF data fed as a run does what it does a quadword at a time: image
+    /// data of any length between registers, packets ending inside the run,
+    /// and a packet going on in the next run.
+    #[test]
+    fn a_run_of_gif_data_does_the_same_as_its_quadwords() {
+        use crate::{draw::reg as gp, gif::tests::tag};
+        let ad = |register: u8, value: u64| u128::from(value) | (u128::from(register) << 64);
+        let mut data = Vec::new();
+        for (n, rows) in [1_u32, 7, 8, 9, 40].into_iter().enumerate() {
+            data.extend([
+                tag(4, false, None, 0, &[0xe]),
+                ad(gp::BITBLTBUF, (n as u64 * 256) << 32 | 1 << 48),
+                ad(gp::TRXPOS, 0),
+                ad(gp::TRXREG, 16 | u64::from(rows) << 32),
+                ad(gp::TRXDIR, 0),
+                tag(4 * rows, true, None, 2, &[0]),
+            ]);
+            data.extend((0..4 * rows).map(|q| u128::from(q + 1) * (1 << 96 | 1 << 64 | 0x1_0001)));
+        }
+        let mut single = Gs::default();
+        for &qword in &data {
+            single.write_gif(GifPath::Path3, qword);
+        }
+        for split in [0, 3, 6, 11, 50, data.len()] {
+            let mut run = Gs::default();
+            for part in [&data[..split], &data[split..]] {
+                run.write_gif_run(GifPath::Path3, part.iter().copied(), false);
+            }
+            assert!(run.memory().as_words() == single.memory().as_words(), "split at {split}");
+        }
+        // Up to the end of the first packet only.
+        let mut first = Gs::default();
+        first.write_gif_run(GifPath::Path1, data.iter().copied(), true);
+        assert!(first.gif_end_of_packet(GifPath::Path1));
+        assert_eq!(first.memory().read_32(0, 1, 0, 0), 0x1_0001);
+        assert_eq!(first.memory().read_32(256, 1, 0, 0), 0);
+    }
+
     #[test]
     fn csr_reset_keeps_local_memory() {
         let mut gs = Gs::default();
@@ -734,6 +829,12 @@ mod tests {
                 mask.write32(offset, value as u32);
             }
             assert_eq!(mask, gs.interrupt_mask(), "after {value:#x} to {offset:#x}");
+            if seed >> 60 & 3 == 0 {
+                gs.vblank_end();
+                mask.vblank_end();
+            }
+            let csr = gs.read64(reg::CSR);
+            assert_eq!(mask.csr_without_events(), csr & !csr::EVENTS);
         }
     }
 
