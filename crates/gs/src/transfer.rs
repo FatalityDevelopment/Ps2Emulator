@@ -172,10 +172,12 @@ impl Transfers {
         let bits = psm::bits_per_pixel(upload.buffer.psm);
         let mask = (1u64 << bits) - 1;
         let end_y = ((self.trxpos >> 48) & 0x7ff) as u32 + upload.height_px;
-        if memory.is_none() && upload.pending_bits == 0 && upload.width_px != 0 && bits == 8 {
-            // Whole bytes are whole pixels: only the position moves.
+        let sent = 8 * bytes.len() as u64;
+        let whole = upload.pending_bits == 0 && sent % u64::from(bits) == 0;
+        if memory.is_none() && whole && upload.width_px != 0 {
+            // Whole pixels: only the position moves.
             let row = u64::from(upload.width_px);
-            let done = u64::from(upload.x - upload.x0) + bytes.len() as u64;
+            let done = u64::from(upload.x - upload.x0) + sent / u64::from(bits);
             let rows_left = u64::from(end_y.saturating_sub(upload.y));
             if done / row >= rows_left {
                 self.upload = None;

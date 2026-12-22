@@ -28,14 +28,25 @@ unsafe impl Send for Code {}
 unsafe impl Sync for Code {}
 
 /// The entry trampoline at the start of every region, a System V
-/// `fn(state, memory, second, entry) -> u64`: it saves `rbx`, puts the
+/// `fn(state, memory, second, entry) -> u64`: it saves every callee-saved
+/// register blocks use (`rbx`, `rbp` and `r12` to `r15`), puts the
 /// second memory's pointer there for the block (which only reads it), calls
 /// the block at `entry` with the state and memory pointers still in `rdi`
-/// and `rsi`, restores `rbx` and returns the block's result.
-const TRAMPOLINE: [u8; 8] = [
+/// and `rsi`, restores those registers and returns the block's result.
+const TRAMPOLINE: [u8; 26] = [
     0x53, // push rbx
+    0x55, // push rbp
+    0x41, 0x54, // push r12
+    0x41, 0x55, // push r13
+    0x41, 0x56, // push r14
+    0x41, 0x57, // push r15
     0x48, 0x89, 0xd3, // mov rbx, rdx
     0xff, 0xd1, // call rcx
+    0x41, 0x5f, // pop r15
+    0x41, 0x5e, // pop r14
+    0x41, 0x5d, // pop r13
+    0x41, 0x5c, // pop r12
+    0x5d, // pop rbp
     0x5b, // pop rbx
     0xc3, // ret
 ];
@@ -109,9 +120,10 @@ impl Code {
     /// exactly `memory.len()` bytes of memory and exactly `second.len()`
     /// bytes of second memory: a System V `fn(*mut u64, *mut u8) -> u64`
     /// that also takes the second memory's pointer in `rbx`, reads and
-    /// writes only those slots and bytes, writes caller-saved registers
-    /// only (it reads `rbx`, never writes it; every SSE register is
-    /// caller-saved in System V, and it leaves `MXCSR` alone), uses no
+    /// writes only those slots and bytes, writes only caller-saved
+    /// registers, `rbp` and `r12` to `r15` (it reads `rbx`, never writes
+    /// it; every SSE register is caller-saved in System V, and it leaves
+    /// `MXCSR` alone), uses no
     /// stack and returns.
     /// It may continue, through the arena's link table, into other such
     /// code for the same slots and bytes: the table only ever points at the
@@ -120,7 +132,8 @@ impl Code {
     ///
     /// It is called through [`TRAMPOLINE`], written at offset 0 by
     /// [`Code::new`] and never overwritten (code is written after
-    /// [`Code::RESERVED`]), which saves `rbx`, sets it and restores it, so
+    /// [`Code::RESERVED`]), which saves `rbx`, `rbp` and `r12` to `r15`,
+    /// sets `rbx` and restores them all, so
     /// the call keeps every register the System V convention says it must.
     pub(crate) fn run_verified(
         &self,

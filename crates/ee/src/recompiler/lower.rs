@@ -3,17 +3,19 @@
 //! Each instruction is lowered on its own: operands are loaded from their
 //! GPR slots and results stored back. A GPR slot holds the low doubleword,
 //! which is all non-MMI instructions read or write, so the upper halves
-//! are preserved for free.
+//! are preserved for free. A last pass ([`cache_registers`]) then keeps
+//! recently used slots in host registers.
+
+use std::collections::{HashMap, HashSet};
 
 use ps2_jit::{Label, Op, Region, Temp, Width};
 
 use super::{
-    BRANCH_TAKEN, BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, COP1_USABLE,
-    DELAY_SLOT,
+    BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, COP1_USABLE, DELAY_SLOT,
 };
 use crate::{
-    Instruction, SCRATCHPAD_SIZE,
-    cpu::{FPU_SLOT, HI_SLOT, LO_SLOT, sign_extend32},
+    Instruction,
+    cpu::{ARCH_SLOTS, FPU_SLOT, HI_SLOT, LO_SLOT, sign_extend32},
     fpu::{self, FCR0_REVISION, FCR31_WRITABLE, SIGN, flag},
     memory::SCRATCHPAD_BASE,
 };
@@ -23,6 +25,11 @@ const B: Temp = Temp(1);
 const C: Temp = Temp(2);
 const D: Temp = Temp(3);
 const E: Temp = Temp(4);
+/// Whether the block's branch is taken ([`Taken`]), kept across its delay
+/// slot.
+const TAKEN: Temp = Temp(5);
+/// The temporaries [`cache_registers`] uses.
+const CACHING: [Temp; 5] = [Temp(6), Temp(7), Temp(8), Temp(9), Temp(10)];
 
 /// Slot of FPR `n`.
 const fn fpr(n: usize) -> usize {
@@ -60,8 +67,15 @@ pub(super) struct Lowered {
 /// `start` at once if the budget is shorter; exits after fewer
 /// instructions give the difference back.
 pub(super) fn block(words: &[u32], start: u32, ram: usize) -> Option<Lowered> {
-    let mut builder =
-        Builder { ops: Vec::new(), stubs: Vec::new(), labels: 0, ram, start, length_at: 0 };
+    let mut builder = Builder {
+        ops: Vec::new(),
+        stubs: Vec::new(),
+        labels: 0,
+        ram,
+        start,
+        length_at: 0,
+        cold: Vec::new(),
+    };
     builder.take_budget();
     for (k, &word) in words.iter().enumerate() {
         let pc = start.wrapping_add(4 * k as u32);
@@ -94,10 +108,20 @@ enum Stub {
     /// After `count` instructions, continues at `pc` through a link.
     Link { count: usize, pc: u32 },
     /// Leaves before the delay slot (instruction `count`, at `slot`): its
-    /// branch has been executed and decided.
-    DelaySlot { count: usize, slot: u32 },
+    /// branch has been executed and decided. A register target (`None`) is
+    /// in [`BRANCH_TARGET`] already.
+    DelaySlot { count: usize, slot: u32, taken: Taken, target: Option<u32> },
     /// The block does not fit the budget: returns before running.
     NoRoom,
+}
+
+/// What [`TAKEN`] says about a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// Nothing: it is always taken.
+    Always,
+    IfZero,
+    IfNotZero,
 }
 
 /// When a branch is taken.
@@ -190,6 +214,8 @@ impl Branch {
 
 struct Builder {
     ops: Vec<Op>,
+    /// Rarely run code, placed after the block's.
+    cold: Vec<Op>,
     /// Side exits, emitted after the block's code.
     stubs: Vec<(Label, Stub)>,
     labels: u16,
@@ -202,13 +228,14 @@ struct Builder {
 }
 
 impl Builder {
-    fn mark(&self) -> (usize, usize) {
-        (self.ops.len(), self.stubs.len())
+    fn mark(&self) -> (usize, usize, usize) {
+        (self.ops.len(), self.cold.len(), self.stubs.len())
     }
 
     /// Drops what was lowered since `mark`.
-    fn reset(&mut self, (ops, stubs): (usize, usize)) {
+    fn reset(&mut self, (ops, cold, stubs): (usize, usize, usize)) {
         self.ops.truncate(ops);
+        self.cold.truncate(cold);
         self.stubs.truncate(stubs);
     }
 
@@ -233,11 +260,8 @@ impl Builder {
         let no_room = self.stub(Stub::NoRoom);
         self.op(Op::Load(A, BUDGET));
         self.length_at = self.ops.len();
-        self.op(Op::Const(B, 0));
-        self.op(Op::Move(C, A));
-        self.op(Op::SetLessUnsigned(C, B));
-        self.op(Op::JumpIfNotZero(C, no_room));
-        self.op(Op::Sub(A, B));
+        self.op(Op::AddImmediate(A, 0));
+        self.op(Op::JumpIfNegative(A, no_room));
         self.op(Op::Store(BUDGET, A));
     }
 
@@ -245,8 +269,7 @@ impl Builder {
     fn give_back(&mut self, cycles: usize) {
         if cycles != 0 {
             self.op(Op::Load(A, BUDGET));
-            self.op(Op::Const(B, cycles as u64));
-            self.op(Op::Add(A, B));
+            self.op(Op::AddImmediate(A, cycles as i32));
             self.op(Op::Store(BUDGET, A));
         }
     }
@@ -269,8 +292,15 @@ impl Builder {
 
     /// Sets the block's length to `len` and appends the side exits.
     fn finish(mut self, len: usize) -> Lowered {
-        self.ops[self.length_at] = Op::Const(B, len as u64);
+        self.ops[self.length_at] = Op::AddImmediate(A, -(len as i32));
+        let cold = std::mem::take(&mut self.cold);
+        self.ops.extend(cold);
+        // Most instructions cannot leave: their exits are left out.
+        let used = jump_targets(&self.ops);
         for (label, stub) in std::mem::take(&mut self.stubs) {
+            if !used.contains(&label) {
+                continue;
+            }
             self.op(Op::Label(label));
             match stub {
                 Stub::Return { count, pc } => {
@@ -281,13 +311,15 @@ impl Builder {
                     self.give_back(len - count);
                     self.op(Op::Link(pc));
                 }
-                Stub::DelaySlot { count, slot } => {
+                Stub::DelaySlot { count, slot, taken, target } => {
                     self.give_back(len - count);
-                    // Taken: the slot runs next, then the target (which
-                    // stays in its slot).
+                    // Taken: the slot runs next, then the target.
                     let not_taken = self.label();
-                    self.op(Op::Load(A, BRANCH_TAKEN));
-                    self.op(Op::JumpIfZero(A, not_taken));
+                    self.jump_unless(taken, not_taken);
+                    if let Some(target) = target {
+                        self.op(Op::Const(A, u64::from(target)));
+                        self.op(Op::Store(BRANCH_TARGET, A));
+                    }
                     self.op(Op::Const(A, DELAY_SLOT | u64::from(slot)));
                     self.op(Op::Return(A));
                     // Not taken: the slot is an ordinary instruction.
@@ -300,7 +332,7 @@ impl Builder {
                 }
             }
         }
-        Lowered { ops: self.ops, len: len as u32 }
+        Lowered { ops: cache_registers(self.ops), len: len as u32 }
     }
 
     /// `temp = GPR[r]` (low doubleword).
@@ -331,8 +363,18 @@ impl Builder {
     /// `A = GPR[rs] op immediate`.
     fn immediate(&mut self, i: Instruction, value: u64, op: fn(Temp, Temp) -> Op) {
         self.get(A, i.rs());
-        self.op(Op::Const(B, value));
-        self.op(op(A, B));
+        let short = i32::try_from(value as i64).ok();
+        let op = match (op(A, B), short) {
+            (Op::Add(..), Some(value)) => Op::AddImmediate(A, value),
+            (Op::And(..), Some(value)) => Op::AndImmediate(A, value),
+            (Op::Or(..), Some(value)) => Op::OrImmediate(A, value),
+            (Op::Xor(..), Some(value)) => Op::XorImmediate(A, value),
+            (op, _) => {
+                self.op(Op::Const(B, value));
+                op
+            }
+        };
+        self.op(op);
     }
 
     /// `A = GPR[rt]` prepared by `extend`, shifted by `GPR[rs] & mask`.
@@ -568,17 +610,17 @@ impl Builder {
                 self.memory_access(4, false, exit, |l, region| {
                     let width = Width::Word;
                     l.op(Op::LoadMemory { temp: B, address: A, width, signed: false, region });
-                    l.op(Op::Store(fpr(rt), B));
                 });
+                self.op(Op::Store(fpr(rt), B));
             }
             0x37 => self.load(i, Width::Double, false, exit),
             0x39 => {
                 // SWC1
                 self.require_cop1(exit);
                 self.address(i);
+                self.op(Op::Load(E, fpr(rt)));
                 self.memory_access(4, true, exit, |l, region| {
-                    l.op(Op::Load(B, fpr(rt)));
-                    l.op(Op::StoreMemory { address: A, value: B, width: Width::Word, region });
+                    l.op(Op::StoreMemory { address: A, value: E, width: Width::Word, region });
                 });
             }
             0x3f => self.store(i, Width::Double, exit),
@@ -1050,127 +1092,111 @@ impl Builder {
         self.op(Op::ZeroExtend32(A));
     }
 
-    /// Leaves through `exit` unless the `bytes`-wide access at virtual
-    /// address `A` is aligned and maps to main RAM, where `A` is then the
-    /// offset (the scratchpad and the kernel window map above RAM).
-    fn require_ram(&mut self, bytes: u32, exit: Label) {
-        let outside = PHYSICAL_MASK & !(self.ram as u32 - 1);
-        self.op(Op::Move(B, A));
-        self.op(Op::Const(C, u64::from(outside | (bytes - 1))));
-        self.op(Op::And(B, C));
-        self.op(Op::JumpIfNotZero(B, exit));
-        self.op(Op::Const(C, self.ram as u64 - 1));
-        self.op(Op::And(A, C));
-    }
-
-    /// Leaves through `exit` if RAM offset `A` lies in a code line compiled
+    /// Leaves through `exit` if RAM address `A` lies in a code line compiled
     /// code was built from: the interpreter's store then reports the
     /// write. (Accesses are aligned and at most 16 bytes, so they stay in
-    /// one line.)
+    /// one line; the table index drops the address bits above RAM.) Uses
+    /// `B` and `C`.
     fn require_data_line(&mut self, exit: Label) {
         let line_bits = CODE_LINE_SIZE.trailing_zeros() as u8;
-        self.op(Op::Move(B, A));
-        self.op(Op::ShiftRight(B, line_bits));
-        self.op(Op::Move(C, B));
+        self.op(Op::Move(C, A));
+        self.op(Op::ShiftRight(C, line_bits));
+        self.op(Op::Move(B, C));
         self.op(Op::ShiftRight(C, 6));
         self.op(Op::LoadIndexed { temp: C, base: CODE_LINES, len: CODE_LINE_SLOTS, index: C });
         self.op(Op::ShiftRightBy(C, B));
-        self.op(Op::Const(D, 1));
-        self.op(Op::And(C, D));
-        self.op(Op::JumpIfNotZero(C, exit));
+        self.op(Op::JumpIfAnySet(C, 1, exit));
     }
 
     /// Emits `access` for the `bytes`-wide access at virtual address `A`
-    /// where it lands, as [`Ee::translate`] maps it: in the scratchpad
-    /// (`0x7000_0000..0x8000_0000`, mirrored) with `A` its offset and
-    /// [`Region::Second`], or in main RAM with `A` the RAM offset and
-    /// [`Region::Main`] after [`Builder::require_ram`] (and for a store
-    /// [`Builder::require_data_line`]; code never runs from the
-    /// scratchpad, so its stores need no check). A misaligned access or
-    /// any other address leaves through `exit`.
+    /// where it lands, as [`Ee::translate`] maps it: in main RAM with
+    /// [`Region::Main`], for a store after [`Builder::require_data_line`],
+    /// or in the scratchpad (`0x7000_0000..0x8000_0000`, mirrored) with
+    /// [`Region::Second`] (code never runs from there, so its stores need
+    /// no check). Memory operations wrap `A` to the region. A misaligned
+    /// access or any other address leaves through `exit`.
+    ///
+    /// The scratchpad's part lies out of line: its addresses have a bit
+    /// above RAM set, so RAM accesses need a single test. `access` must
+    /// only move data between temporaries and memory; `D` and `E` keep
+    /// their values up to it, `B` and `C` do not.
     fn memory_access(
         &mut self,
         bytes: u32,
         store: bool,
         exit: Label,
-        mut access: impl FnMut(&mut Self, Region),
+        access: impl Fn(&mut Self, Region),
     ) {
-        let scratchpad = self.label();
-        let done = self.label();
-        self.op(Op::Move(B, A));
-        self.op(Op::ShiftRight(B, 28));
-        self.op(Op::Const(C, u64::from(SCRATCHPAD_BASE >> 28)));
-        self.op(Op::Xor(B, C));
-        self.op(Op::JumpIfZero(B, scratchpad));
-        self.require_ram(bytes, exit);
+        let (elsewhere, done) = (self.label(), self.label());
+        let outside = PHYSICAL_MASK & !(self.ram as u32 - 1);
+        self.op(Op::JumpIfAnySet(A, outside | (bytes - 1), elsewhere));
         if store {
             self.require_data_line(exit);
         }
         access(self, Region::Main);
-        self.op(Op::Jump(done));
-        self.op(Op::Label(scratchpad));
-        if bytes > 1 {
-            self.op(Op::Move(B, A));
-            self.op(Op::Const(C, u64::from(bytes - 1)));
-            self.op(Op::And(B, C));
-            self.op(Op::JumpIfNotZero(B, exit));
-        }
-        self.op(Op::Const(C, (SCRATCHPAD_SIZE - 1) as u64));
-        self.op(Op::And(A, C));
-        access(self, Region::Second);
         self.op(Op::Label(done));
+
+        let main = std::mem::take(&mut self.ops);
+        self.op(Op::Label(elsewhere));
+        self.op(Op::Move(B, A));
+        self.op(Op::ShiftRight(B, 28));
+        self.op(Op::XorImmediate(B, (SCRATCHPAD_BASE >> 28) as i32));
+        self.op(Op::JumpIfNotZero(B, exit));
+        if bytes > 1 {
+            self.op(Op::JumpIfAnySet(A, bytes - 1, exit));
+        }
+        access(self, Region::Second);
+        self.op(Op::Jump(done));
+        let cold = std::mem::replace(&mut self.ops, main);
+        self.cold.extend(cold);
     }
 
     fn load(&mut self, i: Instruction, width: Width, signed: bool, exit: Label) {
         self.address(i);
         self.memory_access(width.bytes() as u32, false, exit, |l, region| {
             l.op(Op::LoadMemory { temp: B, address: A, width, signed, region });
-            l.set(i.rt(), B);
         });
+        self.set(i.rt(), B);
     }
 
     fn store(&mut self, i: Instruction, width: Width, exit: Label) {
         self.address(i);
+        self.get(E, i.rt());
         self.memory_access(width.bytes() as u32, true, exit, |l, region| {
-            l.get(B, i.rt());
-            l.op(Op::StoreMemory { address: A, value: B, width, region });
+            l.op(Op::StoreMemory { address: A, value: E, width, region });
         });
     }
 
     /// `A` = the quadword address of `LQ`/`SQ` (low four bits ignored).
     fn quad_address(&mut self, i: Instruction) {
         self.address(i);
-        self.op(Op::Const(B, u64::from(!0xfu32)));
-        self.op(Op::And(A, B));
+        self.op(Op::AndImmediate(A, !0xf));
     }
 
     fn load_quad(&mut self, i: Instruction, exit: Label) {
         self.quad_address(i);
-        let rt = i.rt();
         self.memory_access(1, false, exit, |l, region| {
             let width = Width::Double;
             l.op(Op::LoadMemory { temp: B, address: A, width, signed: false, region });
-            l.op(Op::Const(C, 8));
-            l.op(Op::Add(A, C));
+            l.op(Op::AddImmediate(A, 8));
             l.op(Op::LoadMemory { temp: C, address: A, width, signed: false, region });
-            if rt != 0 {
-                l.op(Op::Store(2 * rt, B));
-                l.op(Op::Store(2 * rt + 1, C));
-            }
         });
+        if i.rt() != 0 {
+            self.op(Op::Store(2 * i.rt(), B));
+            self.op(Op::Store(2 * i.rt() + 1, C));
+        }
     }
 
     fn store_quad(&mut self, i: Instruction, exit: Label) {
         self.quad_address(i);
         let rt = i.rt();
+        self.get(D, rt);
+        self.op(if rt == 0 { Op::Const(E, 0) } else { Op::Load(E, 2 * rt + 1) });
         self.memory_access(1, true, exit, |l, region| {
             let width = Width::Double;
-            l.get(B, rt);
-            l.op(Op::StoreMemory { address: A, value: B, width, region });
-            l.op(Op::Const(C, 8));
-            l.op(Op::Add(A, C));
-            l.op(if rt == 0 { Op::Const(B, 0) } else { Op::Load(B, 2 * rt + 1) });
-            l.op(Op::StoreMemory { address: A, value: B, width, region });
+            l.op(Op::StoreMemory { address: A, value: D, width, region });
+            l.op(Op::AddImmediate(A, 8));
+            l.op(Op::StoreMemory { address: A, value: E, width, region });
         });
     }
 
@@ -1191,75 +1217,66 @@ impl Builder {
             let exit = self.stub(Stub::Return { count: k, pc });
             self.require_cop1(exit);
         }
-        // Decide first: the link may overwrite an operand.
-        match branch.condition {
-            Always => self.op(Op::Const(A, 1)),
+        // Decide first: the link or the delay slot may overwrite an operand.
+        // `TAKEN` keeps the decision across the slot, whose instruction
+        // does not use it: the branch is taken when it is zero, or when it
+        // is not.
+        let taken = match branch.condition {
+            Always => Taken::Always,
             FpuFalse | FpuTrue => {
-                self.op(Op::Load(A, FCR31));
-                self.op(Op::ShiftRight(A, flag::C.trailing_zeros() as u8));
-                self.op(Op::Const(B, 1));
-                self.op(Op::And(A, B));
-                if branch.condition == FpuFalse {
-                    self.op(Op::Xor(A, B));
-                }
+                self.op(Op::Load(TAKEN, FCR31));
+                self.op(Op::AndImmediate(TAKEN, flag::C as i32));
+                if branch.condition == FpuFalse { Taken::IfZero } else { Taken::IfNotZero }
             }
             Equal | NotEqual => {
-                self.binary(i, Op::Xor);
-                if branch.condition == Equal {
-                    self.op(Op::Const(B, 1));
-                    self.op(Op::SetLessUnsigned(A, B));
+                self.get(TAKEN, i.rs());
+                if i.rt() != 0 {
+                    self.get(B, i.rt());
+                    self.op(Op::Xor(TAKEN, B));
                 }
+                if branch.condition == Equal { Taken::IfZero } else { Taken::IfNotZero }
             }
             LessOrEqualZero | GreaterThanZero => {
-                self.op(Op::Const(A, 0));
+                self.op(Op::Const(TAKEN, 0));
                 self.get(B, i.rs());
-                self.op(Op::SetLess(A, B));
-                if branch.condition == LessOrEqualZero {
-                    self.op(Op::Const(B, 1));
-                    self.op(Op::Xor(A, B));
-                }
+                self.op(Op::SetLess(TAKEN, B));
+                if branch.condition == LessOrEqualZero { Taken::IfZero } else { Taken::IfNotZero }
             }
             LessThanZero | GreaterOrEqualZero => {
-                self.get(A, i.rs());
-                self.op(Op::ShiftRight(A, 63));
-                if branch.condition == GreaterOrEqualZero {
-                    self.op(Op::Const(B, 1));
-                    self.op(Op::Xor(A, B));
-                }
+                self.get(TAKEN, i.rs());
+                self.op(Op::ShiftRight(TAKEN, 63));
+                let zero = branch.condition == GreaterOrEqualZero;
+                if zero { Taken::IfZero } else { Taken::IfNotZero }
             }
-        }
-        self.op(Op::Store(BRANCH_TAKEN, A));
+        };
         let target = match branch.destination {
             Destination::Relative => Some(slot.wrapping_add(i.branch_offset())),
             Destination::Region => Some((slot & 0xf000_0000) | (i.target() << 2)),
             Destination::Register => None,
         };
-        match target {
-            Some(target) => self.op(Op::Const(C, u64::from(target))),
-            None => {
-                self.get(C, i.rs());
-                self.op(Op::ZeroExtend32(C));
-            }
+        if target.is_none() {
+            self.get(C, i.rs());
+            self.op(Op::ZeroExtend32(C));
+            self.op(Op::Store(BRANCH_TARGET, C));
         }
-        self.op(Op::Store(BRANCH_TARGET, C));
         if let Some(link) = branch.link {
             self.op(Op::Const(D, u64::from(pc.wrapping_add(8))));
             self.set(link, D);
         }
         if branch.likely {
             let skip = self.stub(Stub::Link { count: k + 1, pc: pc.wrapping_add(8) });
-            self.op(Op::JumpIfZero(A, skip));
+            self.jump_unless(taken, skip);
         }
 
-        let slot_exit = self.stub(Stub::DelaySlot { count: k + 1, slot });
+        let slot_exit = self.stub(Stub::DelaySlot { count: k + 1, slot, taken, target });
         if !self.plain(delay, slot_exit) {
             return false;
         }
 
-        if branch.condition != Always {
+        // A likely branch that is not taken has left already.
+        if !branch.likely {
             let not_taken = self.stub(Stub::Link { count: k + 2, pc: pc.wrapping_add(8) });
-            self.op(Op::Load(A, BRANCH_TAKEN));
-            self.op(Op::JumpIfZero(A, not_taken));
+            self.jump_unless(taken, not_taken);
         }
         match target {
             Some(target) => self.op(Op::Link(target)),
@@ -1272,4 +1289,126 @@ impl Builder {
         }
         true
     }
+
+    /// Continues at `label` if a branch is not taken.
+    fn jump_unless(&mut self, taken: Taken, label: Label) {
+        match taken {
+            Taken::Always => {}
+            Taken::IfZero => self.op(Op::JumpIfNotZero(TAKEN, label)),
+            Taken::IfNotZero => self.op(Op::JumpIfZero(TAKEN, label)),
+        }
+    }
+}
+
+/// The labels `ops` jump to.
+fn jump_targets(ops: &[Op]) -> HashSet<Label> {
+    ops.iter().filter_map(jump_target).collect()
+}
+
+fn jump_target(op: &Op) -> Option<Label> {
+    match *op {
+        Op::Jump(label)
+        | Op::JumpIfZero(_, label)
+        | Op::JumpIfNotZero(_, label)
+        | Op::JumpIfAnySet(_, _, label)
+        | Op::JumpIfNegative(_, label) => Some(label),
+        _ => None,
+    }
+}
+
+/// The architectural slot each caching temporary holds at some point.
+type Cached = [Option<usize>; CACHING.len()];
+
+/// Keeps registers in the [`CACHING`] temporaries, which lowering leaves
+/// alone: loads of a slot whose value one holds become moves.
+///
+/// Every store still goes to its slot, so the state is complete wherever
+/// the block leaves, and a caching temporary always equals the slot it
+/// stands for. Where paths join, only what all of them agree on is kept;
+/// if a jump back (from code out of line) disagrees with what was assumed
+/// at its label, `ops` are returned as they were.
+fn cache_registers(ops: Vec<Op>) -> Vec<Op> {
+    // Whether the next access of the slot each op accesses is a load.
+    let mut loaded_next = vec![false; ops.len()];
+    let mut next = [false; ARCH_SLOTS];
+    for (op, loaded_next) in ops.iter().zip(&mut loaded_next).rev() {
+        match *op {
+            Op::Load(_, slot) if slot < ARCH_SLOTS => {
+                *loaded_next = std::mem::replace(&mut next[slot], true);
+            }
+            Op::Store(slot, _) if slot < ARCH_SLOTS => {
+                *loaded_next = std::mem::replace(&mut next[slot], false);
+            }
+            _ => {}
+        }
+    }
+    let join = |a: Cached, b: Cached| -> Cached {
+        std::array::from_fn(|k| if a[k] == b[k] { a[k] } else { None })
+    };
+    let mut out = Vec::with_capacity(ops.len() + ops.len() / 4);
+    // `None` where control flow does not arrive.
+    let mut now: Option<Cached> = Some([None; CACHING.len()]);
+    let mut at_label = HashMap::<Label, Cached>::new();
+    let mut passed = HashSet::<Label>::new();
+    let mut used = [0; CACHING.len()];
+    for (n, &op) in ops.iter().enumerate() {
+        if let Some(label) = jump_target(&op) {
+            let state = now.unwrap_or_default();
+            if passed.contains(&label) {
+                let assumed = at_label[&label];
+                if assumed.iter().zip(&state).any(|(a, s)| a.is_some() && a != s) {
+                    return ops;
+                }
+            } else {
+                at_label.entry(label).and_modify(|a| *a = join(*a, state)).or_insert(state);
+            }
+        }
+        match op {
+            Op::Label(label) => {
+                let arriving = at_label.get(&label).copied();
+                let state = match (now, arriving) {
+                    (Some(a), Some(b)) => join(a, b),
+                    (a, b) => a.or(b).unwrap_or_default(),
+                };
+                passed.insert(label);
+                at_label.insert(label, state);
+                now = Some(state);
+                out.push(op);
+            }
+            Op::Load(_, slot) | Op::Store(slot, _) if slot < ARCH_SLOTS => {
+                let state = now.get_or_insert_default();
+                let held = state.iter().position(|&s| s == Some(slot));
+                let temp = match (op, held) {
+                    (Op::Load(temp, _), Some(k)) => {
+                        used[k] = n;
+                        out.push(Op::Move(temp, CACHING[k]));
+                        continue;
+                    }
+                    (Op::Load(temp, _) | Op::Store(_, temp), _) => temp,
+                    _ => unreachable!("matched above"),
+                };
+                out.push(op);
+                if loaded_next[n] {
+                    let free = held.or_else(|| state.iter().position(Option::is_none));
+                    // The one unused for longest makes room.
+                    let k = free.unwrap_or_else(|| {
+                        (0..CACHING.len()).min_by_key(|&k| used[k]).expect("some temporaries")
+                    });
+                    (state[k], used[k]) = (Some(slot), n);
+                    out.push(Op::Move(CACHING[k], temp));
+                } else if let Some(k) = held {
+                    state[k] = None;
+                }
+            }
+            // Lowering uses no vectors; they would span two slots.
+            Op::LoadVector(..) | Op::StoreVector(..) => return ops,
+            _ => {
+                out.push(op);
+                if matches!(op, Op::Jump(_) | Op::Return(_) | Op::Link(_) | Op::Dispatch(_)) {
+                    now = None;
+                }
+            }
+        }
+    }
+    out
 }
