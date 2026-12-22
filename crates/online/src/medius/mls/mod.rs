@@ -8,6 +8,7 @@
 //! room connection gets are marked so.
 
 mod debug;
+mod early;
 mod presence;
 mod social;
 
@@ -146,6 +147,8 @@ struct Entry {
 
 pub(crate) struct Mls {
     shared: Arc<Shared>,
+    /// Logs in early clients, which use one port for login and lobby.
+    login: mas::Mas,
     clients: Mutex<HashMap<u64, Lobbyist>>,
     /// Default games' Medius IDs (`room << 8 | 2 + index`) to their DME world.
     default_worlds: Mutex<HashMap<i32, i32>>,
@@ -179,6 +182,7 @@ fn fixed(src: Option<&[u8]>, length: usize) -> Vec<u8> {
 impl Mls {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         Self {
+            login: mas::Mas { shared: Arc::clone(&shared) },
             shared,
             clients: Mutex::new(HashMap::new()),
             default_worlds: Mutex::new(HashMap::new()),
@@ -291,12 +295,13 @@ impl Mls {
         if rooms.is_empty() {
             rooms = crate::config::retail_rooms();
         }
+        let offset = if app_id == early::SOCOM_1 { early::ROOM_OFFSET } else { 0 };
         let mut data = self.shared.store.lock();
         rooms
             .iter()
             .map(|room| {
                 let channel = data.channel_or_create(
-                    room.world_id,
+                    room.world_id + offset,
                     &room.name,
                     app_id,
                     i32::from(room.max_players),
@@ -472,6 +477,13 @@ impl Handler for Mls {
     }
 
     fn on_medius(&self, conn: &mut Conn, message_class: u8, kind: u8, body: &[u8]) {
+        if conn.state.early
+            && message_class == class::MESSAGE_CLASS_LOBBY
+            && mas::is_login_message(kind)
+        {
+            self.login.on_medius(conn, message_class, kind, body);
+            return;
+        }
         self.resolve_account(conn, body);
         if message_class == class::MESSAGE_CLASS_LOBBY {
             if self.social(conn, kind, body) {
@@ -753,6 +765,10 @@ impl Mls {
         conn.state.community_reached = true;
         let extra = kind == lobby::CHANNEL_LIST_EXTRA_INFO0;
         let rooms = self.rooms(conn.state.app_id);
+        if conn.state.early {
+            self.early_channel_list(conn, body, &rooms);
+            return;
+        }
         for (i, room) in rooms.iter().enumerate() {
             let last = u8::from(i == rooms.len() - 1);
             let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
@@ -966,7 +982,8 @@ impl Mls {
         let room =
             conn.state.world_id.and_then(|w| self.shared.store.lock().channels.get(&w).cloned());
         let mut entries = Vec::new();
-        if let Some(room) = &room {
+        // The default games are SOCOM II's maps.
+        if let Some(room) = room.as_ref().filter(|_| !conn.state.early) {
             for index in 0..self.shared.config.default_games.len() {
                 let players = self.default_world_players(room.channel_id << 8 | (index as i32 + 2));
                 entries.extend(self.default_game_entry(index, room, players));
@@ -993,6 +1010,10 @@ impl Mls {
                 continue;
             }
             entries.push(Self::player_game_entry(&game, room.as_ref(), players));
+        }
+        if conn.state.early {
+            Self::early_game_list(conn, body, &entries);
+            return;
         }
         if entries.is_empty() {
             let mut w = mas::status_reply(body, status::MEDIUS_NO_RESULT);
@@ -1025,10 +1046,12 @@ impl Mls {
         let game_level = r.i32();
         let name = r.string(width::GAME_NAME);
         let password = r.string(width::GAME_PASSWORD);
-        let spectator_password = r.string(width::GAME_PASSWORD);
+        // An early client has no spectators, and always three generic fields.
+        let spectator_password =
+            if conn.state.early { String::new() } else { r.string(width::GAME_PASSWORD) };
         let skill = r.i32();
         let rules = r.i32();
-        let count = (r.remaining() / 4).saturating_sub(2).min(8);
+        let count = if conn.state.early { 3 } else { (r.remaining() / 4).saturating_sub(2).min(8) };
         let mut generic = [0i32; 8];
         for field in generic.iter_mut().take(count) {
             *field = r.i32();
@@ -1103,7 +1126,8 @@ impl Mls {
         let mut session = r.string(width::SESSION_KEY);
         r.skip(2);
         let world_id = r.i32();
-        let join = r.i32();
+        // An early client only joins to play.
+        let join = if conn.state.early { join_type::MEDIUS_JOIN_AS_PLAYER } else { r.i32() };
         let password = r.string(width::GAME_PASSWORD);
         if session.is_empty() {
             session.clone_from(&conn.state.session_key);
@@ -1534,14 +1558,11 @@ impl Mls {
         w.i32(if code == status::MEDIUS_SUCCESS { conn.state.app_id } else { 0 })
             .string(app_name, width::APP_NAME)
             .i32(0);
-        w.i32(id)
-            .string(&world_name, 64)
-            .i32(world_status)
-            .i32(players)
-            .i32(max)
-            .i32(games)
-            .u8(1)
-            .pad(3);
+        w.i32(id).string(&world_name, 64).i32(world_status);
+        if !conn.state.early {
+            w.i32(players).i32(max).i32(games);
+        }
+        w.u8(1).pad(3);
         self.shared.log.info(
             NAME,
             format!(

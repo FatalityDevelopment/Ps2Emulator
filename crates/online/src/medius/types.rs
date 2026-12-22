@@ -92,6 +92,8 @@ pub(crate) mod lobby {
     pub(crate) const FIND_PLAYER_RESPONSE: u8 = 0x3A;
     pub(crate) const CHAT_MESSAGE: u8 = 0x3B;
     pub(crate) const CHAT_FWD_MESSAGE: u8 = 0x3C;
+    pub(crate) const GET_BUDDY_LIST: u8 = 0x3D;
+    pub(crate) const GET_BUDDY_LIST_RESPONSE: u8 = 0x3E;
     pub(crate) const ADD_TO_BUDDY_LIST: u8 = 0x3F;
     pub(crate) const ADD_TO_BUDDY_LIST_RESPONSE: u8 = 0x40;
     pub(crate) const REMOVE_FROM_BUDDY_LIST: u8 = 0x41;
@@ -161,6 +163,10 @@ pub(crate) mod lobby {
     pub(crate) const PICK_LOCATION_RESPONSE: u8 = 0x8F;
     pub(crate) const GET_CLAN_MEMBER_LIST: u8 = 0x90;
     pub(crate) const GET_CLAN_MEMBER_LIST_RESPONSE: u8 = 0x91;
+    pub(crate) const LADDER_POSITION: u8 = 0x92;
+    pub(crate) const LADDER_POSITION_RESPONSE: u8 = 0x93;
+    pub(crate) const LADDER_LIST: u8 = 0x94;
+    pub(crate) const LADDER_LIST_RESPONSE: u8 = 0x95;
     pub(crate) const CHAT_TOGGLE: u8 = 0x96;
     pub(crate) const CHAT_TOGGLE_RESPONSE: u8 = 0x97;
     pub(crate) const TEXT_FILTER: u8 = 0x98;
@@ -296,6 +302,8 @@ pub(crate) fn lobby_name(kind: u8) -> &'static str {
         0x3A => "FIND_PLAYER_RESPONSE",
         0x3B => "CHAT_MESSAGE",
         0x3C => "CHAT_FWD_MESSAGE",
+        0x3D => "GET_BUDDY_LIST",
+        0x3E => "GET_BUDDY_LIST_RESPONSE",
         0x3F => "ADD_TO_BUDDY_LIST",
         0x40 => "ADD_TO_BUDDY_LIST_RESPONSE",
         0x41 => "REMOVE_FROM_BUDDY_LIST",
@@ -361,6 +369,10 @@ pub(crate) fn lobby_name(kind: u8) -> &'static str {
         0x8F => "PICK_LOCATION_RESPONSE",
         0x90 => "GET_CLAN_MEMBER_LIST",
         0x91 => "GET_CLAN_MEMBER_LIST_RESPONSE",
+        0x92 => "LADDER_POSITION",
+        0x93 => "LADDER_POSITION_RESPONSE",
+        0x94 => "LADDER_LIST",
+        0x95 => "LADDER_LIST_RESPONSE",
         0x96 => "CHAT_TOGGLE",
         0x97 => "CHAT_TOGGLE_RESPONSE",
         0x98 => "TEXT_FILTER",
@@ -516,6 +528,7 @@ pub(crate) mod invitation {
 
 /// `MediusJoinType`.
 pub(crate) mod join_type {
+    pub(crate) const MEDIUS_JOIN_AS_PLAYER: i32 = 0;
     pub(crate) const MEDIUS_JOIN_AS_SPECTATOR: i32 = 1;
     pub(crate) const MEDIUS_JOIN_AS_MASS_SPECTATOR: i32 = 2;
 }

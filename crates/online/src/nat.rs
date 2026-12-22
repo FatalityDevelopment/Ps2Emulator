@@ -11,7 +11,11 @@ use tokio::net::UdpSocket;
 
 use crate::{Shared, status::Probe, traffic::Direction};
 
-const NAME: &str = "NAT";
+pub(crate) const NAME: &str = "NAT";
+pub(crate) const EARLY_NAME: &str = "NAT (SOCOM 1)";
+/// The UDP port SOCOM 1 has built in for its voice chat's query (EE
+/// 0x003511D4); later games are told [`crate::Config::nat_port`].
+pub(crate) const EARLY_PORT: u16 = 10070;
 
 /// The reply to a datagram from `from`.
 pub(crate) fn reply(from: SocketAddr) -> [u8; 6] {

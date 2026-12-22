@@ -281,18 +281,23 @@ impl Online {
 
     fn start_nat(&mut self) {
         let shared = Arc::clone(&self.shared);
-        let probe = self.probe(
-            "NAT",
-            "Address discovery for peer-to-peer play",
-            "UDP",
-            shared.config.nat_port,
-        );
-        if shared.config.nat_port == 0 {
-            probe.set_state(State::Disabled);
-            return;
-        }
-        if let Some(socket) = self.listen_udp(&probe) {
-            self.runtime.spawn(nat::serve(socket, shared, probe));
+        let port = shared.config.nat_port;
+        for (name, description, port) in [
+            (nat::NAME, "Address discovery for peer-to-peer play", port),
+            (
+                nat::EARLY_NAME,
+                "Address discovery for SOCOM 1's voice chat",
+                if port == 0 { 0 } else { nat::EARLY_PORT },
+            ),
+        ] {
+            let probe = self.probe(name, description, "UDP", port);
+            if port == 0 {
+                probe.set_state(State::Disabled);
+                continue;
+            }
+            if let Some(socket) = self.listen_udp(&probe) {
+                self.runtime.spawn(nat::serve(socket, Arc::clone(&shared), probe));
+            }
         }
     }
 

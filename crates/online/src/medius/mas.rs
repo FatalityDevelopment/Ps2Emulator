@@ -51,12 +51,13 @@ impl Handler for Mas {
             (class::MESSAGE_CLASS_LOBBY, lobby::VERSION_SERVER) => version_server(conn, body),
             (class::MESSAGE_CLASS_LOBBY, lobby::GET_WORLD_SECURITY_LEVEL) => {
                 let mut w = status_reply(body, status::MEDIUS_SUCCESS);
-                if conn.state.medius_version > 108 {
+                if conn.state.medius_version > 108 || conn.state.early {
                     // [world:4][app type:4] from the request (after the
                     // padded message ID and session key), then the level:
                     // the 40 bytes SOCOM: Combined Assault reads.
                     let mut r = Reader::new(body);
-                    r.skip(24 + width::SESSION_KEY + 3);
+                    // An early client packs both after the unpadded message ID.
+                    r.skip(if conn.state.early { 40 } else { 24 + width::SESSION_KEY + 3 });
                     let (world, app_type) = (r.i32(), r.i32());
                     w.i32(world).i32(app_type);
                 }
@@ -150,6 +151,21 @@ pub(crate) fn policy(shared: &Shared, conn: &mut Conn, body: &[u8]) {
     let mut w = status_reply(body, status::MEDIUS_SUCCESS);
     w.string(&shared.config.eula_text, width::POLICY).u8(1).pad(3);
     conn.peer.send_app_plain(class::MESSAGE_CLASS_LOBBY, lobby::POLICY_RESPONSE, &w.finish());
+}
+
+/// Whether MAS answers this lobby message for an early client whose login
+/// server is the lobby's port (SOCOM 1 connects to 10075 for both).
+pub(crate) fn is_login_message(kind: u8) -> bool {
+    matches!(
+        kind,
+        lobby::SESSION_BEGIN
+            | lobby::ACCOUNT_LOGIN
+            | lobby::ACCOUNT_REGISTRATION
+            | lobby::ACCOUNT_LOGOUT
+            | lobby::ANONYMOUS_LOGIN
+            | lobby::GET_MY_IP
+            | lobby::GET_WORLD_SECURITY_LEVEL
+    )
 }
 
 impl Mas {
@@ -287,6 +303,9 @@ impl Mas {
     fn register(&self, conn: &mut Conn, body: &[u8]) {
         let mut r = Reader::new(body);
         r.skip(width::MESSAGE_ID + width::SESSION_KEY);
+        if conn.state.early {
+            r.skip(2 + 4); // [pad:2][account type:4]
+        }
         let name = r.string(width::ACCOUNT_NAME);
         let password = r.string(width::PASSWORD);
         let created = {
@@ -349,8 +368,15 @@ impl Mas {
     }
 
     fn get_my_ip(&self, conn: &mut Conn, body: &[u8]) {
-        let mut w = status_reply(body, status::MEDIUS_SUCCESS);
-        w.string(&conn.peer.ip().to_string(), width::IP);
+        let ip = conn.peer.ip().to_string();
+        let mut w = Writer::new();
+        if conn.state.early {
+            // [message ID:21][address:20][pad:3][status:4]
+            w.bytes(&message_id(body)).string(&ip, width::IP).pad(3).i32(status::MEDIUS_SUCCESS);
+        } else {
+            w = status_reply(body, status::MEDIUS_SUCCESS);
+            w.string(&ip, width::IP);
+        }
         conn.peer.send_app_plain(
             class::MESSAGE_CLASS_LOBBY,
             lobby::GET_MY_IP_RESPONSE,
