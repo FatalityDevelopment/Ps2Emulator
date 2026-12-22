@@ -11,7 +11,11 @@ use std::{
     collections::HashMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -66,6 +70,8 @@ pub(crate) struct Nat {
     config: Config,
     ps2_mac: [u8; 6],
     to_ps2: Sender<Vec<u8>>,
+    /// Frames sent to the PS2 and not yet taken.
+    waiting: Arc<AtomicUsize>,
     udp: HashMap<u16, UdpAssociation>,
     tcp: HashMap<TcpKey, Session>,
     connects: (Sender<Connected>, Receiver<Connected>),
@@ -74,13 +80,19 @@ pub(crate) struct Nat {
 }
 
 impl Nat {
-    pub(crate) fn new(config: Config, services: Services, to_ps2: Sender<Vec<u8>>) -> Self {
+    pub(crate) fn new(
+        config: Config,
+        services: Services,
+        to_ps2: Sender<Vec<u8>>,
+        waiting: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             resolver: Resolver::new(services.clone(), config.gateway),
             services,
             config,
             ps2_mac: BROADCAST_MAC,
             to_ps2,
+            waiting,
             udp: HashMap::new(),
             tcp: HashMap::new(),
             connects: mpsc::channel(),
@@ -94,7 +106,9 @@ impl Nat {
     }
 
     fn send_frame(&self, ethertype: u16, payload: &[u8]) {
-        let _ = self.to_ps2.send(ethernet(self.ps2_mac, GATEWAY_MAC, ethertype, payload));
+        if self.to_ps2.send(ethernet(self.ps2_mac, GATEWAY_MAC, ethertype, payload)).is_ok() {
+            self.waiting.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn send_ip(&self, source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, payload: &[u8]) {

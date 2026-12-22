@@ -40,7 +40,7 @@ pub(crate) struct ChainState {
     /// follows its data, so a drained ring ends with `TADR == SPR_FROM.MADR`).
     end_tag: bool,
     /// Paused on an empty MFIFO; `D_STAT.MEIS` has been raised for it.
-    mfifo_empty: bool,
+    pub(crate) mfifo_empty: bool,
     /// Paused by stall control; `D_STAT.SIS` has been raised for it.
     stalled: bool,
 }

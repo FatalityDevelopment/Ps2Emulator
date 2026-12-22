@@ -65,6 +65,8 @@ mod command {
 /// Mode IDs reported in byte 1 of every response.
 mod mode {
     pub(super) const DIGITAL: u8 = 0x41;
+    /// Buttons and both sticks, no pressures (DualShock analog).
+    pub(super) const ANALOG: u8 = 0x73;
     pub(super) const DUALSHOCK2: u8 = 0x79;
     pub(super) const CONFIG: u8 = 0xf3;
 }
@@ -210,7 +212,7 @@ impl DualShock2 {
                 8 => 0x5a,
                 _ => 0x00,
             },
-            command::BUTTON_QUERY if self.mode == mode::DUALSHOCK2 => match index {
+            command::BUTTON_QUERY if self.mode != mode::DIGITAL => match index {
                 3 | 4 => 0xff,
                 5 => 0x03,
                 8 => 0x5a,
@@ -226,11 +228,12 @@ impl DualShock2 {
             }
             command::MODE_SWITCH => {
                 match index {
+                    // 0 digital, 1 analog: the mode the pad answers with
+                    // once config ends. Games that set the main mode this
+                    // way (libpad's padSetMainMode) wait to see 0x73.
                     3 => {
                         self.analog_light = byte != 0;
-                        if !self.analog_light {
-                            self.mode = mode::DIGITAL;
-                        }
+                        self.mode = if self.analog_light { mode::ANALOG } else { mode::DIGITAL };
                     }
                     4 => self.analog_locked = byte == 0x03,
                     _ => {}
@@ -377,6 +380,30 @@ mod tests {
         assert_eq!(reply[4..8], [0x7f, 0x7f, 0x00, 0xff], "right x/y, left x/y");
         assert_eq!(reply[12], 0xff, "triangle pressure");
         assert_eq!(reply[13], 0x00, "circle released");
+    }
+
+    /// SOCOM: U.S. Navy SEALs' padman sets analog mode with 0x44 and polls
+    /// until the pad answers 0x73; a pad left digital made it retry
+    /// forever, and the game never read a button.
+    #[test]
+    fn mode_switch_to_analog_answers_0x73() {
+        let mut pad = DualShock2::default();
+        packet(&mut pad, &[0x43, 0x00, 0x01, 0x00]);
+        assert_eq!(packet(&mut pad, &[0x44, 0x00, 0x01, 0x03, 0, 0, 0, 0])[0], mode::CONFIG);
+        packet(&mut pad, &[0x43, 0x00, 0x00, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a]);
+        assert!(pad.analog_light());
+
+        pad.input.set(Button::Cross, true);
+        let reply = packet(&mut pad, &[0x42, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(reply[..4], [mode::ANALOG, 0x5a, 0xff, !(1 << 6)]);
+        assert_eq!(reply[4..8], [0x7f; 4], "sticks centred");
+
+        // Back to digital the same way.
+        packet(&mut pad, &[0x43, 0x00, 0x01, 0x00]);
+        packet(&mut pad, &[0x44, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+        packet(&mut pad, &[0x43, 0x00, 0x00, 0x00]);
+        assert_eq!(packet(&mut pad, &[0x42, 0, 0, 0])[0], mode::DIGITAL);
+        assert!(!pad.analog_light());
     }
 
     #[test]

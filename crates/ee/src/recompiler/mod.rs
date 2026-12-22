@@ -67,11 +67,10 @@ const MAX_RAM: usize = 32 << 20;
 const CODE_LINES: usize = ARCH_SLOTS;
 /// Slots of that bitmap.
 const CODE_LINE_SLOTS: usize = MAX_RAM / CODE_LINE_SIZE / 64;
-/// Slot holding whether the branch of the block is taken (non-zero),
-/// kept across its delay slot.
-const BRANCH_TAKEN: usize = CODE_LINES + CODE_LINE_SLOTS;
-/// Slot holding the branch target, kept across the delay slot.
-const BRANCH_TARGET: usize = BRANCH_TAKEN + 1;
+/// Slot holding the branch target of a block that leaves before its delay
+/// slot, or jumps to a register. (The slot before it is unused; it keeps
+/// save states' layout.)
+const BRANCH_TARGET: usize = CODE_LINES + CODE_LINE_SLOTS + 1;
 /// Slot holding the cycles blocks may still run.
 const BUDGET: usize = BRANCH_TARGET + 1;
 /// Slot holding whether COP1 is usable (non-zero), set before blocks run:
@@ -481,7 +480,10 @@ impl Ee {
         recompiler: &mut Recompiler,
         stop: u64,
     ) -> Result<(), EeError> {
-        let stop = stop.min(self.cop0.next_event);
+        // A due check that takes no interrupt changes nothing blocks see;
+        // left to `step`, it would cost an interpreted instruction.
+        let interrupted = self.cop0.settle();
+        let stop = if interrupted { 0 } else { stop.min(self.cop0.next_event) };
         if !self.branch_pending && self.cop0.cycle < stop && recompiler.run(self, bus, stop) {
             return Ok(());
         }

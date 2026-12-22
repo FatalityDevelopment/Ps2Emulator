@@ -82,27 +82,36 @@ pub(crate) enum Packed {
     FloatToInt,
     /// `cvtdq2ps` (one operand).
     IntToFloat,
+    /// `packssdw`.
+    PackWords,
+    /// `packsswb`.
+    PackBytes,
+    /// `pshufb` (SSSE3).
+    ShuffleBytes,
 }
 
 impl Packed {
-    /// The mandatory prefix (if any) and the opcode byte after `0x0f`.
-    const fn encoding(self) -> (Option<u8>, u8) {
+    /// The mandatory prefix (if any) and the opcode bytes after `0x0f`.
+    const fn encoding(self) -> (Option<u8>, &'static [u8]) {
         match self {
-            Self::FloatAdd => (None, 0x58),
-            Self::FloatSub => (None, 0x5c),
-            Self::FloatMul => (None, 0x59),
-            Self::FloatDiv => (None, 0x5e),
-            Self::FloatSqrt => (None, 0x51),
-            Self::And => (Some(0x66), 0xdb),
-            Self::AndNot => (Some(0x66), 0xdf),
-            Self::Or => (Some(0x66), 0xeb),
-            Self::Xor => (Some(0x66), 0xef),
-            Self::Add => (Some(0x66), 0xfe),
-            Self::Sub => (Some(0x66), 0xfa),
-            Self::Equal => (Some(0x66), 0x76),
-            Self::Greater => (Some(0x66), 0x66),
-            Self::FloatToInt => (Some(0xf3), 0x5b),
-            Self::IntToFloat => (None, 0x5b),
+            Self::FloatAdd => (None, &[0x58]),
+            Self::FloatSub => (None, &[0x5c]),
+            Self::FloatMul => (None, &[0x59]),
+            Self::FloatDiv => (None, &[0x5e]),
+            Self::FloatSqrt => (None, &[0x51]),
+            Self::And => (Some(0x66), &[0xdb]),
+            Self::AndNot => (Some(0x66), &[0xdf]),
+            Self::Or => (Some(0x66), &[0xeb]),
+            Self::Xor => (Some(0x66), &[0xef]),
+            Self::Add => (Some(0x66), &[0xfe]),
+            Self::Sub => (Some(0x66), &[0xfa]),
+            Self::Equal => (Some(0x66), &[0x76]),
+            Self::Greater => (Some(0x66), &[0x66]),
+            Self::FloatToInt => (Some(0xf3), &[0x5b]),
+            Self::IntToFloat => (None, &[0x5b]),
+            Self::PackWords => (Some(0x66), &[0x6b]),
+            Self::PackBytes => (Some(0x66), &[0x63]),
+            Self::ShuffleBytes => (Some(0x66), &[0x38, 0x00]),
         }
     }
 }
@@ -149,6 +158,8 @@ pub(crate) enum Condition {
     Below = 2,
     Zero = 4,
     NotZero = 5,
+    /// The sign flag is set.
+    Negative = 8,
     /// Signed less than.
     Less = 0xc,
 }
@@ -359,6 +370,34 @@ impl Assembler {
         self.code.extend(immediate.to_le_bytes());
     }
 
+    /// `add destination, immediate` (sign-extended to 64 bits).
+    pub(crate) fn add_immediate(&mut self, destination: Reg, immediate: i32) {
+        let register = destination as u8;
+        self.code.extend([0x48 | (register >> 3), 0x81, 0xc0 | (register & 7)]);
+        self.code.extend(immediate.to_le_bytes());
+    }
+
+    /// `xor destination, immediate` (sign-extended to 64 bits).
+    pub(crate) fn xor_immediate(&mut self, destination: Reg, immediate: i32) {
+        let register = destination as u8;
+        self.code.extend([0x48 | (register >> 3), 0x81, 0xf0 | (register & 7)]);
+        self.code.extend(immediate.to_le_bytes());
+    }
+
+    /// `or destination, immediate` (sign-extended to 64 bits).
+    pub(crate) fn or_immediate(&mut self, destination: Reg, immediate: i32) {
+        let register = destination as u8;
+        self.code.extend([0x48 | (register >> 3), 0x81, 0xc8 | (register & 7)]);
+        self.code.extend(immediate.to_le_bytes());
+    }
+
+    /// `test register, immediate` on the low 32 bits.
+    pub(crate) fn test_immediate32(&mut self, register: Reg, immediate: u32) {
+        let register = register as u8;
+        self.code.extend([0x40 | (register >> 3), 0xf7, 0xc0 | (register & 7)]);
+        self.code.extend(immediate.to_le_bytes());
+    }
+
     /// `destination = condition ? 1 : 0` from the flags, through `cl`.
     pub(crate) fn set_if(&mut self, condition: Condition, destination: Reg) {
         // setcc cl
@@ -434,7 +473,7 @@ impl Assembler {
     /// The packed `operation` on `destination` and `source`.
     pub(crate) fn packed(&mut self, operation: Packed, destination: Xmm, source: Xmm) {
         let (prefix, opcode) = operation.encoding();
-        self.sse_registers(prefix, &[opcode], destination.0, source.0);
+        self.sse_registers(prefix, opcode, destination.0, source.0);
     }
 
     /// Shifts each lane of `register` by `count` (< 32).
@@ -471,6 +510,11 @@ impl Assembler {
     /// `movmskps destination, source`: bit `k` is the top bit of lane `k`.
     pub(crate) fn sign_mask(&mut self, destination: Reg, source: Xmm) {
         self.sse_registers(None, &[0x50], destination as u8, source.0);
+    }
+
+    /// `pmovmskb destination, source`: bit `k` is the top bit of byte `k`.
+    pub(crate) fn byte_mask(&mut self, destination: Reg, source: Xmm) {
+        self.sse_registers(Some(0x66), &[0xd7], destination as u8, source.0);
     }
 
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, AsmError> {
@@ -657,6 +701,22 @@ mod tests {
         );
         // and rcx, 0x7f
         assert_eq!(
+            assemble(|a| a.add_immediate(Reg::R12, -2)),
+            [0x49, 0x81, 0xc4, 0xfe, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(
+            assemble(|a| a.xor_immediate(Reg::Rdx, 7)),
+            [0x48, 0x81, 0xf2, 0x07, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            assemble(|a| a.or_immediate(Reg::R9, 7)),
+            [0x49, 0x81, 0xc9, 0x07, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            assemble(|a| a.test_immediate32(Reg::R8, 3)),
+            [0x41, 0xf7, 0xc0, 0x03, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
             assemble(|a| a.and_immediate(Reg::Rcx, 0x7f)),
             [0x48, 0x81, 0xe1, 0x7f, 0, 0, 0]
         );
@@ -743,6 +803,14 @@ mod tests {
         assert_eq!(assemble(|a| a.vector_from(x2, Reg::R8)), [0x66, 0x41, 0x0f, 0x6e, 0xd0]);
         assert_eq!(assemble(|a| a.lane_zero(Reg::Rax, Xmm(0))), [0x66, 0x0f, 0x7e, 0xc0]);
         assert_eq!(assemble(|a| a.sign_mask(Reg::R9, x12)), [0x45, 0x0f, 0x50, 0xcc]);
+        // pmovmskb r9d, xmm12 / packssdw, packsswb and pshufb xmm2, xmm3
+        assert_eq!(assemble(|a| a.byte_mask(Reg::R9, x12)), [0x66, 0x45, 0x0f, 0xd7, 0xcc]);
+        assert_eq!(assemble(|a| a.packed(Packed::PackWords, x2, x3)), [0x66, 0x0f, 0x6b, 0xd3]);
+        assert_eq!(assemble(|a| a.packed(Packed::PackBytes, x2, x3)), [0x66, 0x0f, 0x63, 0xd3]);
+        assert_eq!(
+            assemble(|a| a.packed(Packed::ShuffleBytes, x2, x3)),
+            [0x66, 0x0f, 0x38, 0x00, 0xd3]
+        );
     }
 
     #[test]

@@ -8,11 +8,24 @@ use crate::x64::{
 };
 
 /// Number of temporaries a block can use.
-pub const TEMPS: usize = 6;
+pub const TEMPS: usize = 11;
 
-/// The host registers of the temporaries: all caller-saved in the System V
-/// convention the block is called with, so none needs saving.
-const TEMP_REGISTERS: [Reg; TEMPS] = [Reg::Rax, Reg::Rdx, Reg::R8, Reg::R9, Reg::R10, Reg::R11];
+/// The host registers of the temporaries: caller-saved in the System V
+/// convention the block is called with, or saved by the entry trampoline
+/// (`memory.rs`).
+const TEMP_REGISTERS: [Reg; TEMPS] = [
+    Reg::Rax,
+    Reg::Rdx,
+    Reg::R8,
+    Reg::R9,
+    Reg::R10,
+    Reg::R11,
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+    Reg::Rbp,
+];
 /// The register holding the state pointer (the first argument).
 const STATE: Reg = Reg::Rdi;
 /// The register holding the memory pointer (the second argument).
@@ -86,6 +99,15 @@ pub enum Lanes {
     /// The source's `i32` lanes converted to `f32`, rounded to nearest (one
     /// operand).
     IntToFloat,
+    /// The lanes of `destination`, then those of `source`, as eight 16-bit
+    /// integers, saturated.
+    PackWords,
+    /// The 16-bit integers of `destination`, then those of `source`, as
+    /// sixteen bytes, saturated.
+    PackBytes,
+    /// Byte `k` becomes byte `source[k] & 15` of `destination`, or zero if
+    /// the top bit of `source[k]` is set.
+    ShuffleBytes,
 }
 
 impl Lanes {
@@ -106,6 +128,9 @@ impl Lanes {
             Self::Greater => Packed::Greater,
             Self::FloatToInt => Packed::FloatToInt,
             Self::IntToFloat => Packed::IntToFloat,
+            Self::PackWords => Packed::PackWords,
+            Self::PackBytes => Packed::PackBytes,
+            Self::ShuffleBytes => Packed::ShuffleBytes,
         }
     }
 }
@@ -205,6 +230,14 @@ pub enum Op {
     Move(Temp, Temp),
     /// `destination += source`.
     Add(Temp, Temp),
+    /// `temp += immediate` (sign-extended).
+    AddImmediate(Temp, i32),
+    /// `temp &= immediate` (sign-extended).
+    AndImmediate(Temp, i32),
+    /// `temp |= immediate` (sign-extended).
+    OrImmediate(Temp, i32),
+    /// `temp ^= immediate` (sign-extended).
+    XorImmediate(Temp, i32),
     /// `destination -= source`.
     Sub(Temp, Temp),
     /// `destination *= source` (the low 64 bits of the product).
@@ -312,6 +345,8 @@ pub enum Op {
     Splat(Vector, Temp),
     /// `temp` gets the top bit of lane `k` of `vector` as bit `k`.
     SignMask(Temp, Vector),
+    /// `temp` gets the top bit of byte `k` of `vector` as bit `k`.
+    ByteMask(Temp, Vector),
     /// `temp = vector` lane `lane` (< 4), zero-extended.
     Extract(Temp, Vector, u8),
     /// Marks the position jumps to this label go to.
@@ -322,6 +357,10 @@ pub enum Op {
     JumpIfZero(Temp, Label),
     /// Continues at the label if `temp` is not zero.
     JumpIfNotZero(Temp, Label),
+    /// Continues at the label if any bit of `mask` is set in `temp`.
+    JumpIfAnySet(Temp, u32, Label),
+    /// Continues at the label if `temp`, as an `i64`, is negative.
+    JumpIfNegative(Temp, Label),
     /// Leaves the block with `temp` as its result.
     Return(Temp),
     /// Leaves the block for the block this exit is linked to
@@ -437,8 +476,9 @@ const MAX_LINKS: usize = (1 << 31) - 1;
 
 /// Entries of an arena's dispatch table ([`Op::Dispatch`]), a power of
 /// two: a key is looked up at entry `(key >> 2) % DISPATCH_ENTRIES`, so
-/// word addresses spread over all of them.
-pub const DISPATCH_ENTRIES: usize = 8192;
+/// word addresses spread over all of them. Games keep some 20,000 blocks:
+/// with fewer entries than that, hot blocks push each other out.
+pub const DISPATCH_ENTRIES: usize = 32768;
 
 /// Bytes the arena keeps at the start of its code for the dispatch table's
 /// miss stub, a lone `ret`.
@@ -808,7 +848,8 @@ fn has_sse41() -> bool {
 /// [`SECOND`], see `memory.rs`) that reads and writes only slots below
 /// `layout.slots`, bytes below `layout.memory` of the memory and bytes
 /// below `layout.second` of the second memory, writes only
-/// [`TEMP_REGISTERS`], [`SCRATCH`] and the SSE registers (all caller-saved),
+/// [`TEMP_REGISTERS`], [`SCRATCH`] and the SSE registers (all caller-saved
+/// or saved by the entry trampoline),
 /// uses no stack, jumps only inside
 /// itself, through its slots of the link table `links` (whose targets
 /// [`Arena`] keeps to its own stubs and blocks of the same layout) or
@@ -903,6 +944,10 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
             Op::Add(destination, source) => {
                 assembler.alu(Alu::Add, register(destination)?, register(source)?);
             }
+            Op::AddImmediate(temp, value) => assembler.add_immediate(register(temp)?, value),
+            Op::AndImmediate(temp, value) => assembler.and_immediate(register(temp)?, value),
+            Op::OrImmediate(temp, value) => assembler.or_immediate(register(temp)?, value),
+            Op::XorImmediate(temp, value) => assembler.xor_immediate(register(temp)?, value),
             Op::Sub(destination, source) => {
                 assembler.alu(Alu::Sub, register(destination)?, register(source)?);
             }
@@ -999,6 +1044,10 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
                 assembler.move_vector(vector(destination)?, vector(source)?);
             }
             Op::Lanes(operation, destination, source) => {
+                // (SSE4.1 comes with SSSE3, which has the byte shuffle.)
+                if operation == Lanes::ShuffleBytes && !has_sse41() {
+                    return Err(Error::UnsupportedHost);
+                }
                 assembler.packed(operation.packed(), vector(destination)?, vector(source)?);
             }
             Op::LaneShift(kind, target, bits) => {
@@ -1027,6 +1076,7 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
                 assembler.shuffle(destination, destination, 0);
             }
             Op::SignMask(temp, source) => assembler.sign_mask(register(temp)?, vector(source)?),
+            Op::ByteMask(temp, source) => assembler.byte_mask(register(temp)?, vector(source)?),
             Op::Extract(temp, source, lane) => {
                 if lane >= 4 {
                     return Err(Error::BadLane(lane));
@@ -1052,6 +1102,18 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
                 };
                 assembler.alu(Alu::Test, register, register);
                 assembler.jump_if(condition, label);
+            }
+            Op::JumpIfAnySet(temp, mask, label) => {
+                let register = register(temp)?;
+                let label = target(&mut assembler, label);
+                assembler.test_immediate32(register, mask);
+                assembler.jump_if(Condition::NotZero, label);
+            }
+            Op::JumpIfNegative(temp, label) => {
+                let register = register(temp)?;
+                let label = target(&mut assembler, label);
+                assembler.alu(Alu::Test, register, register);
+                assembler.jump_if(Condition::Negative, label);
             }
             Op::Return(temp) => {
                 let register = register(temp)?;
@@ -1148,7 +1210,7 @@ mod tests {
             compile(&[], Layout { slots: 0, memory: 24, second: 0 }),
             Err(Error::BadMemorySize(24))
         );
-        assert_eq!(compile(&[Op::Const(Temp(6), 0)], slots(1)), Err(Error::NoSuchTemp(6)));
+        assert_eq!(compile(&[Op::Const(Temp(11), 0)], slots(1)), Err(Error::NoSuchTemp(11)));
         assert_eq!(compile(&[Op::ShiftLeft(A, 64)], slots(1)), Err(Error::ShiftTooLong(64)));
         assert_eq!(compile(&[Op::Jump(Label(1))], slots(1)), Err(Error::UnboundLabel));
         let twice = [Op::Label(Label(1)), Op::Label(Label(1))];
@@ -1256,8 +1318,52 @@ mod tests {
             Block::compile(&ops, slots(2 * TEMPS)).unwrap().run(&mut state, &mut [], &mut []);
             let value = |n: u64| 0x1_0000_0001 * (n + 1);
             let expected: Vec<u64> =
-                (0..6).map(value).chain([5, 4, 3, 3, 4, 5].map(value)).collect();
+                (0..11).map(value).chain([10, 9, 8, 7, 6, 5, 6, 7, 8, 9, 10].map(value)).collect();
             assert_eq!(state.to_vec(), expected);
+        }
+
+        #[test]
+        fn immediates_are_sign_extended_and_tests_choose_the_path() {
+            for start in [0, 1, 6, 0xffff_ffff, 1 << 40, 1 << 63, u64::MAX] {
+                let (clear, positive) = (Label(1), Label(2));
+                let ops = [
+                    Op::Load(A, 0),
+                    Op::Move(B, A),
+                    Op::AddImmediate(B, -3),
+                    Op::Store(1, B),
+                    Op::Move(B, A),
+                    Op::AndImmediate(B, -4),
+                    Op::Store(2, B),
+                    Op::Move(B, A),
+                    Op::OrImmediate(B, 0x70),
+                    Op::Store(3, B),
+                    Op::Move(B, A),
+                    Op::XorImmediate(B, -1),
+                    Op::Store(4, B),
+                    Op::Const(B, 1),
+                    Op::JumpIfAnySet(A, 6, clear),
+                    Op::Const(B, 0),
+                    Op::Label(clear),
+                    Op::Store(5, B),
+                    Op::Const(B, 1),
+                    Op::JumpIfNegative(A, positive),
+                    Op::Const(B, 0),
+                    Op::Label(positive),
+                    Op::Store(6, B),
+                ];
+                let mut state = [start, 0, 0, 0, 0, 0, 0];
+                Block::compile(&ops, slots(7)).unwrap().run(&mut state, &mut [], &mut []);
+                let expected = [
+                    start,
+                    start.wrapping_sub(3),
+                    start & !3,
+                    start | 0x70,
+                    !start,
+                    u64::from(start & 6 != 0),
+                    start >> 63,
+                ];
+                assert_eq!(state, expected, "{start:#x}");
+            }
         }
 
         #[test]

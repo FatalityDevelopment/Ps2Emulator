@@ -274,6 +274,18 @@ impl Ee {
         self.cop0.cycle = self.cop0.cycle.max(cycle.min(self.cop0.next_event));
     }
 
+    /// The cycle of the next COP0 event: a `Count`/`Compare` match, or now
+    /// if interrupts are to be looked at.
+    pub fn next_event(&self) -> u64 {
+        self.cop0.next_event
+    }
+
+    /// The GPRs, `LO`, `HI` and the FPU's registers, to compare two
+    /// moments.
+    pub fn registers(&self) -> &[u64] {
+        &self.state[..ARCH_SLOTS]
+    }
+
     /// Drives the INT0 line (interrupt controller, `Cause.IP2`).
     pub fn set_int0(&mut self, active: bool) {
         self.cop0.set_pending(cause::IP2, active);
