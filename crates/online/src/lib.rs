@@ -24,6 +24,7 @@ mod medius;
 mod nat;
 mod patch;
 pub mod status;
+mod svo;
 #[cfg(test)]
 mod tests;
 pub mod traffic;
@@ -32,6 +33,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 
 use tokio::{net::TcpListener, runtime::Runtime};
@@ -53,6 +55,8 @@ pub(crate) struct Shared {
     pub(crate) worlds: medius::world::Worlds,
     /// Who sees the traffic, if anyone.
     pub(crate) tap: traffic::MaybeTap,
+    /// When the servers started: the clock every console in a game shares.
+    pub(crate) started: Instant,
 }
 
 /// The running servers.
@@ -112,6 +116,7 @@ impl Online {
             store,
             worlds: medius::world::Worlds::default(),
             tap,
+            started: Instant::now(),
         });
         {
             let data = shared.store.lock();
@@ -276,18 +281,23 @@ impl Online {
 
     fn start_nat(&mut self) {
         let shared = Arc::clone(&self.shared);
-        let probe = self.probe(
-            "NAT",
-            "Address discovery for peer-to-peer play",
-            "UDP",
-            shared.config.nat_port,
-        );
-        if shared.config.nat_port == 0 {
-            probe.set_state(State::Disabled);
-            return;
-        }
-        if let Some(socket) = self.listen_udp(&probe) {
-            self.runtime.spawn(nat::serve(socket, shared, probe));
+        let port = shared.config.nat_port;
+        for (name, description, port) in [
+            (nat::NAME, "Address discovery for peer-to-peer play", port),
+            (
+                nat::EARLY_NAME,
+                "Address discovery for SOCOM 1's voice chat",
+                if port == 0 { 0 } else { nat::EARLY_PORT },
+            ),
+        ] {
+            let probe = self.probe(name, description, "UDP", port);
+            if port == 0 {
+                probe.set_state(State::Disabled);
+                continue;
+            }
+            if let Some(socket) = self.listen_udp(&probe) {
+                self.runtime.spawn(nat::serve(socket, Arc::clone(&shared), probe));
+            }
         }
     }
 
@@ -471,8 +481,10 @@ impl Drop for Online {
 }
 
 /// The names consoles find the servers by, answered with `server`: the
-/// configured mappings, DNAS (or the external DNAS server) and Medius
-/// (`*.pdonline.scea.com`, which also serves the patch).
+/// configured mappings, DNAS (or the external DNAS server) and Medius:
+/// `*.pdonline.scea.com` (SOCOM II, which also serves the patch) and
+/// `*.online.scea.com` (later games: SOCOM CA asks for
+/// `socomca.ps2.online.scea.com`).
 fn name_rules(shared: &Shared, server: Ipv4Addr) -> ps2_net::Services {
     let mut services = ps2_net::Services::default();
     let config = &shared.config;
@@ -495,9 +507,14 @@ fn name_rules(shared: &Shared, server: Ipv4Addr) -> ps2_net::Services {
     } else {
         services.names.push(("dnas.playstation.org".into(), server));
     }
-    services.names.push(("pdonline.scea.com".into(), server));
+    for medius in MEDIUS_DOMAINS {
+        services.names.push((medius.into(), server));
+    }
     services
 }
+
+/// The domains the Medius servers are found under.
+const MEDIUS_DOMAINS: [&str; 2] = ["pdonline.scea.com", "online.scea.com"];
 
 /// The first IPv4 address `host` resolves to.
 fn resolve_host(host: &str) -> Option<Ipv4Addr> {

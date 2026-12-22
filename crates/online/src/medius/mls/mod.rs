@@ -8,6 +8,8 @@
 //! room connection gets are marked so.
 
 mod debug;
+mod early;
+mod presence;
 mod social;
 
 use std::{
@@ -29,6 +31,66 @@ use crate::{Shared, crypto::hex, log::now_ms};
 const NAME: &str = "MLS";
 /// Players a default (server-hosted) game holds.
 const DEFAULT_GAME_MAX_PLAYERS: i32 = 24;
+
+/// How far above its briefing room the room's co-op twin's world id is.
+const COOP_ROOM_OFFSET: i32 = 0x1000;
+
+/// How many briefing rooms get a co-op twin.
+const COOP_ROOMS: usize = 4;
+
+/// SOCOM: Combined Assault's default games: a name, the game level (its
+/// game type table id: the medleys are 100..=106, and a level its table
+/// lacks, or a co-op one, keeps the game out of a multiplayer room's list),
+/// and the stats its WorldReport carries: `[49 00 00 7F 00][last:1][00 00]`
+/// then `[id:1][0B 06 7F 07 00 00 00]` per map. A medley's maps are the first
+/// 15 of its mode in the console's table order; Suppression's matches a game
+/// made in the console byte for byte.
+const CA_DEFAULT_GAMES: &[(&str, i32, &str)] = &[
+    (
+        "Suppression Medley",
+        100,
+        "4900007F000E0000640B067F070000006B0B067F07000000710B067F07000000720B067F07000000\
+         760B067F07000000770B067F070000007D0B067F070000007E0B067F07000000830B067F07000000\
+         840B067F07000000870B067F07000000880B067F070000008D0B067F07000000700B067F07000000\
+         920B067F07",
+    ),
+    (
+        "Breach Medley",
+        104,
+        "4900007F00060000680B067F07000000780B067F07000000850B067F07000000890B067F07000000\
+         8E0B067F070000009E0B067F07000000970B067F07",
+    ),
+    (
+        "Control Medley",
+        106,
+        "4900007F000A00006A0B067F070000006C0B067F07000000730B067F07000000790B067F07000000\
+         810B067F070000008A0B067F070000008F0B067F07000000940B067F070000009F0B067F07000000\
+         980B067F07000000A30B067F07",
+    ),
+    (
+        "Convoy Medley",
+        105,
+        "4900007F00030000690B067F070000006D0B067F07000000740B067F07000000800B067F07",
+    ),
+    (
+        "Demolition Medley",
+        103,
+        "4900007F00080000670B067F070000006E0B067F07000000750B067F070000007A0B067F07000000\
+         8B0B067F07000000950B067F07000000A00B067F07000000990B067F07000000A40B067F07",
+    ),
+    (
+        "Extraction Medley",
+        101,
+        "4900007F00070000650B067F070000007C0B067F07000000820B067F07000000860B067F07000000\
+         8C0B067F07000000910B067F07000000900B067F07000000A50B067F07",
+    ),
+    (
+        "Escort Medley",
+        102,
+        "4900007F00040000660B067F070000006F0B067F070000009A0B067F070000007B0B067F07000000\
+         A80B067F07",
+    ),
+];
 /// A player-made game whose DME world is gone is dropped after this.
 const ORPHAN_GAME_GRACE: Duration = Duration::from_secs(60);
 const RETAIL_LOBBY_VERSION: &str = "Medius Lobby Server Version 1.52.0019";
@@ -45,6 +107,9 @@ struct Lobbyist {
     world_id: Option<i32>,
     /// Whether this connection counts in the account's presence.
     present: bool,
+    /// SOCOM: Combined Assault's friend and clan-member subscriptions on
+    /// this connection, see [`presence`].
+    subscriptions: Vec<presence::Subscription>,
 }
 
 /// A host's WorldReport0 about its game.
@@ -82,6 +147,8 @@ struct Entry {
 
 pub(crate) struct Mls {
     shared: Arc<Shared>,
+    /// Logs in early clients, which use one port for login and lobby.
+    login: mas::Mas,
     clients: Mutex<HashMap<u64, Lobbyist>>,
     /// Default games' Medius IDs (`room << 8 | 2 + index`) to their DME world.
     default_worlds: Mutex<HashMap<i32, i32>>,
@@ -115,6 +182,7 @@ fn fixed(src: Option<&[u8]>, length: usize) -> Vec<u8> {
 impl Mls {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         Self {
+            login: mas::Mas { shared: Arc::clone(&shared) },
             shared,
             clients: Mutex::new(HashMap::new()),
             default_worlds: Mutex::new(HashMap::new()),
@@ -160,15 +228,20 @@ impl Mls {
         }
     }
 
-    /// Ties the connection to the account MAS logged in (by the access key
-    /// the client connected with) and counts it as present.
-    fn resolve_account(&self, conn: &mut Conn) {
+    /// Ties the connection to the account MAS logged in and counts it as
+    /// present: by the access key the client connected with or, when that
+    /// names no session (SOCOM: Combined Assault connects with an empty
+    /// one), by the session key a request carries after its message ID.
+    fn resolve_account(&self, conn: &mut Conn, body: &[u8]) {
         if conn.state.account_id.is_some() {
             return;
         }
         let mut data = self.shared.store.lock();
-        let Some((id, name)) = data
-            .account_by_session(&conn.state.access_key)
+        let carried = text(body, width::MESSAGE_ID, width::SESSION_KEY);
+        let Some((id, name)) = [conn.state.access_key.as_str(), carried.as_str()]
+            .into_iter()
+            .filter(|key| !key.is_empty())
+            .find_map(|key| data.account_by_session(key))
             .map(|a| (a.account_id, a.account_name.clone()))
         else {
             return;
@@ -178,16 +251,37 @@ impl Mls {
         let world = conn.state.world_id.unwrap_or(0);
         let lobby =
             data.channels.get(&world).map_or_else(|| "Community".to_owned(), |c| c.name.clone());
+        let was_online = data.presence.contains_key(&id);
         data.connected(id, world, &lobby);
         drop(data);
-        if let Some(entry) = self.clients.lock().expect("client lock").get_mut(&conn.peer.id) {
-            entry.account_id = Some(id);
-            entry.present = true;
+        self.with_client(conn, |c| {
+            c.account_id = Some(id);
+            c.present = true;
+        });
+        if !was_online {
+            self.push_presence(id);
         }
+        self.send_lists(conn, None);
         self.shared.log.info(
             NAME,
             format!("client {} is {name:?} (account {id}, world {world:#X})", conn.peer.id),
         );
+    }
+
+    /// Runs `f` on this connection's entry, registering it first: SOCOM:
+    /// Combined Assault's connections finish their handshake without
+    /// [`Handler::on_connect_complete`].
+    fn with_client<R>(&self, conn: &Conn, f: impl FnOnce(&mut Lobbyist) -> R) -> R {
+        let mut clients = self.clients.lock().expect("client lock");
+        let entry = clients.entry(conn.peer.id).or_insert_with(|| Lobbyist {
+            peer: Arc::clone(&conn.peer),
+            app_id: conn.state.app_id,
+            account_id: None,
+            world_id: conn.state.world_id,
+            present: false,
+            subscriptions: Vec::new(),
+        });
+        f(entry)
     }
 
     fn is_room_connection(&self, conn: &Conn) -> bool {
@@ -201,12 +295,13 @@ impl Mls {
         if rooms.is_empty() {
             rooms = crate::config::retail_rooms();
         }
+        let offset = if app_id == early::SOCOM_1 { early::ROOM_OFFSET } else { 0 };
         let mut data = self.shared.store.lock();
         rooms
             .iter()
             .map(|room| {
                 let channel = data.channel_or_create(
-                    room.world_id,
+                    room.world_id + offset,
                     &room.name,
                     app_id,
                     i32::from(room.max_players),
@@ -217,6 +312,40 @@ impl Mls {
                 channel.clone()
             })
             .collect()
+    }
+
+    /// The rooms a newer (v111) console lists: every briefing room, then a
+    /// co-op twin of the first [`COOP_ROOMS`] open to every rank (co-op sees
+    /// little play), [`COOP_ROOM_OFFSET`] above it with generic field level 1. SOCOM: Combined Assault puts a room with a non-zero level on
+    /// its co-op briefing screen and one with level 0 on the multiplayer one
+    /// (EE 0x005CC014); both screens send the same list request. A twin is
+    /// named "<room> CO-OP": the console keeps its rooms by name (EE
+    /// 0x005CBC28), so a twin of the same name would replace its room.
+    fn rooms_v111(&self, app_id: i32) -> Vec<Channel> {
+        let rooms = self.rooms(app_id);
+        // Rooms open to every rank: the low half of generic field 1 is the
+        // rank mask, 0 for the regional rooms.
+        let open = rooms.iter().filter(|r| r.generic_fields[0] & 0xFFFF == 0);
+        let picks: Vec<&Channel> = if open.clone().next().is_some() {
+            open.take(COOP_ROOMS).collect()
+        } else {
+            rooms.iter().take(COOP_ROOMS).collect()
+        };
+        let mut data = self.shared.store.lock();
+        let coop: Vec<Channel> = picks
+            .into_iter()
+            .map(|room| {
+                let id = room.channel_id + COOP_ROOM_OFFSET;
+                let name = format!("{} CO-OP", room.name);
+                let channel = data.channel_or_create(id, &name, app_id, room.max_players);
+                channel.security_level = room.security_level;
+                channel.password.clone_from(&room.password);
+                channel.generic_fields = room.generic_fields;
+                channel.generic_field_level = 1;
+                channel.clone()
+            })
+            .collect();
+        rooms.into_iter().chain(coop).collect()
     }
 
     fn room_players(&self, room: i32) -> i32 {
@@ -309,9 +438,10 @@ impl Handler for Mls {
                 account_id: None,
                 world_id: conn.state.world_id,
                 present: false,
+                subscriptions: Vec::new(),
             },
         );
-        self.resolve_account(conn);
+        self.resolve_account(conn, &[]);
     }
 
     fn on_session(&self, conn: &mut Conn) {
@@ -337,12 +467,24 @@ impl Handler for Mls {
             }
             if entry.is_some_and(|e| e.present) {
                 data.disconnected(account);
+                let offline = !data.presence.contains_key(&account);
+                drop(data);
+                if offline {
+                    self.push_presence(account);
+                }
             }
         }
     }
 
     fn on_medius(&self, conn: &mut Conn, message_class: u8, kind: u8, body: &[u8]) {
-        self.resolve_account(conn);
+        if conn.state.early
+            && message_class == class::MESSAGE_CLASS_LOBBY
+            && mas::is_login_message(kind)
+        {
+            self.login.on_medius(conn, message_class, kind, body);
+            return;
+        }
+        self.resolve_account(conn, body);
         if message_class == class::MESSAGE_CLASS_LOBBY {
             if self.social(conn, kind, body) {
                 return;
@@ -440,6 +582,7 @@ impl Mls {
             lobby::ACCOUNT_UPDATE_STATS => self.update_stats(conn, body),
             lobby::UPDATE_LADDER_STATS => self.update_ladder(conn, body),
             lobby::FILE_LIST_FILES => self.file_list(conn, body),
+            lobby::FILE_DOWNLOAD => self.file_download(conn, body),
             lobby::POLICY => mas::policy(&self.shared, conn, body),
             lobby::GET_CLAN_MEMBER_LIST => {
                 let mut w = mas::status_reply(body, status::MEDIUS_NO_RESULT);
@@ -483,6 +626,9 @@ impl Mls {
                     &w.finish(),
                 );
             }
+            lobby_ext::CHANNEL_LIST_EXTRA_INFO if conn.state.medius_version > 108 => {
+                self.channel_list_v111(conn, body);
+            }
             lobby_ext::CHANNEL_LIST_EXTRA_INFO => {
                 let mut channels: Vec<Channel> = {
                     let data = self.shared.store.lock();
@@ -513,6 +659,21 @@ impl Mls {
                     );
                 }
             }
+            lobby_ext::GAME_LIST_EXTRA_INFO if conn.state.medius_version > 108 => {
+                self.game_list_v111(conn, body);
+            }
+            // SetLobbyWorldFilter: the 52-byte reply echoes the request's filter.
+            0x31 => {
+                let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
+                let mut filter = body.get(24..).unwrap_or_default().to_vec();
+                filter.resize(24, 0);
+                w.bytes(&filter);
+                conn.peer.send_app(class::MESSAGE_CLASS_LOBBY_EXT, 0x32, &w.finish());
+            }
+            // SOCOM CA's buddy-update subscription (answered by pushes) and
+            // the matching request its client sends before it reconnects.
+            presence::SUBSCRIBE => self.subscribe(conn, body),
+            0x21 => {}
             lobby_ext::GAME_LIST_EXTRA_INFO | lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE => {
                 let games: Vec<Game> =
                     self.shared.store.lock().games(conn.state.app_id).cloned().collect();
@@ -559,7 +720,8 @@ impl Mls {
                     &w.finish(),
                 );
             }
-            lobby_ext::DNAS_SIGNATURE_POST | lobby_ext::WORLD_REPORT => {}
+            lobby_ext::WORLD_REPORT => self.world_report_ext(conn, body),
+            lobby_ext::DNAS_SIGNATURE_POST => {}
             lobby_ext::VOTE_TO_BAN_PLAYER_REQUEST => {
                 self.shared.log.info(
                     NAME,
@@ -576,7 +738,8 @@ impl Mls {
                     &w.finish(),
                 );
             }
-            _ => self.shared.log.debug(NAME, || format!("unhandled lobby-ext message {kind:#04X}")),
+            kind if super::mas::lobby_ext_info(conn, kind, body) => {}
+            _ => self.shared.log.info(NAME, format!("unhandled lobby-ext message {kind:#04X}")),
         }
     }
 
@@ -602,6 +765,10 @@ impl Mls {
         conn.state.community_reached = true;
         let extra = kind == lobby::CHANNEL_LIST_EXTRA_INFO0;
         let rooms = self.rooms(conn.state.app_id);
+        if conn.state.early {
+            self.early_channel_list(conn, body, &rooms);
+            return;
+        }
         for (i, room) in rooms.iter().enumerate() {
             let last = u8::from(i == rooms.len() - 1);
             let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
@@ -625,6 +792,117 @@ impl Mls {
                 Self::send_plain(conn, lobby::CHANNEL_LIST_RESPONSE, &mut w);
             }
         }
+    }
+
+    /// ChannelList_ExtraInfo for SOCOM: Combined Assault (lobby ext 0x1F,
+    /// `[message ID:21][pad:1][page:2][page size:2]`): one lobby 0xED per
+    /// room of [`Self::rooms_v111`], the 132 bytes its callback (EE
+    /// 0x005CBBD0) copies: `[...status][world:4][players:2][max:2][security
+    /// level:2][pad:2][generic fields:4x4][generic field level:4][0:4]
+    /// [name:64][end of list:1][pad:3]`.
+    fn channel_list_v111(&self, conn: &mut Conn, body: &[u8]) {
+        conn.state.community_reached = true;
+        let rooms = self.rooms_v111(conn.state.app_id);
+        for (i, room) in rooms.iter().enumerate() {
+            let last = u8::from(i == rooms.len() - 1);
+            let mut w = mas::status_reply(body, status::MEDIUS_SUCCESS);
+            w.i32(room.channel_id)
+                .u16(self.room_players(room.channel_id) as u16)
+                .u16(room.max_players as u16)
+                .u16(room.security_level as u16)
+                .pad(2);
+            let [a, b, c] = room.generic_fields;
+            w.i32(a).i32(b).i32(c).i32(0);
+            w.i32(room.generic_field_level).i32(0);
+            w.string(&room.name, 64).u8(last).pad(3);
+            Self::send(conn, lobby::CHANNEL_LIST_EXTRA_INFO_RESPONSE, &mut w);
+        }
+    }
+
+    /// GameList_ExtraInfo for SOCOM: Combined Assault: lobby ext 0x38 per
+    /// game, the 420 bytes its callback (EE 0x005CA6E0) reads: `[...status]
+    /// [world:4][players:2][min:2][max:2][pad:2][game level:4][skill:4]
+    /// [rules:4][generic fields:8x4][security level:4][world status:4][host
+    /// type:4][name:64][stats:256][end of list:1][pad:3]`. No games: one
+    /// entry with MEDIUS_NO_RESULT, which ends its list.
+    fn game_list_v111(&self, conn: &mut Conn, body: &[u8]) {
+        let mut games: Vec<Game> =
+            self.shared.store.lock().games(conn.state.app_id).cloned().collect();
+        games.retain(|game| {
+            let alive = game
+                .dme_world_id
+                .is_some_and(|id| self.shared.worlds.lock().alive(id, game.game_id));
+            alive || !self.drop_if_orphaned(game)
+        });
+        games.extend(self.default_games_v111(conn.state.world_id.unwrap_or(0)));
+        let entry = |code: i32, game: Option<&Game>, last: bool| {
+            let mut w = mas::status_reply(body, code);
+            let g = game.cloned().unwrap_or_default();
+            w.i32(g.game_id)
+                .u16(g.players.len() as u16)
+                .u16(g.min_players as u16)
+                .u16(g.max_players as u16)
+                .pad(2);
+            w.i32(g.game_level).i32(g.player_skill_level).i32(g.rules_set);
+            for field in g.generic_fields {
+                w.i32(field);
+            }
+            w.pad(16);
+            let security = i32::from(!g.password.is_empty());
+            w.i32(security).i32(g.status as i32).i32(g.host_type);
+            let mut stats = g.stats.clone();
+            stats.resize(256, 0);
+            w.string(&g.name, 64).bytes(&stats).u8(u8::from(last)).pad(3);
+            w
+        };
+        if games.is_empty() {
+            let mut w = entry(status::MEDIUS_NO_RESULT, None, true);
+            conn.peer.send_app(
+                class::MESSAGE_CLASS_LOBBY_EXT,
+                lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE,
+                &w.finish(),
+            );
+        }
+        for (i, g) in games.iter().enumerate() {
+            let mut w = entry(status::MEDIUS_SUCCESS, Some(g), i == games.len() - 1);
+            conn.peer.send_app(
+                class::MESSAGE_CLASS_LOBBY_EXT,
+                lobby_ext::GAME_LIST_EXTRA_INFO_RESPONSE,
+                &w.finish(),
+            );
+        }
+    }
+
+    /// SOCOM: Combined Assault's default games in briefing room `room`:
+    /// world `room << 8 | slot` (slots from 2, as SOCOM II's), named
+    /// `Name$~Room` and carrying the map rotation stats its WorldReport
+    /// sends for that medley.
+    fn default_games_v111(&self, room: i32) -> Vec<Game> {
+        let Some(channel) = self.shared.store.lock().channels.get(&room).cloned() else {
+            return Vec::new();
+        };
+        if channel.generic_field_level != 0 {
+            // A co-op room: the medleys are multiplayer games.
+            return Vec::new();
+        }
+        CA_DEFAULT_GAMES
+            .iter()
+            .enumerate()
+            .map(|(i, (name, level, stats))| Game {
+                game_id: room << 8 | (i as i32 + 2),
+                name: format!("{name}$~{}", channel.name),
+                app_id: channel.app_id,
+                lobby_channel_id: room,
+                min_players: 2,
+                max_players: 32,
+                game_level: *level,
+                generic_fields: [room, 1, 0, 0],
+                stats: (0..stats.len() / 2)
+                    .filter_map(|i| u8::from_str_radix(&stats[2 * i..2 * i + 2], 16).ok())
+                    .collect(),
+                ..Game::default()
+            })
+            .collect()
     }
 
     fn join_channel(&self, conn: &mut Conn, body: &[u8]) {
@@ -679,6 +957,22 @@ impl Mls {
         Self::send(conn, lobby::JOIN_CHANNEL_RESPONSE, &mut w);
     }
 
+    /// Removes `game`, whose DME world is gone, once it is older than
+    /// [`ORPHAN_GAME_GRACE`] (its host may still be connecting). Returns
+    /// whether it was removed.
+    fn drop_if_orphaned(&self, game: &Game) -> bool {
+        let age = Duration::from_millis(now_ms().saturating_sub(game.created_ms));
+        if age <= ORPHAN_GAME_GRACE {
+            return false;
+        }
+        self.shared.store.lock().games.remove(&game.game_id);
+        self.shared.log.info(
+            NAME,
+            format!("game {:#X} {:?} removed (its DME world is gone)", game.game_id, game.name),
+        );
+        true
+    }
+
     fn game_list(&self, conn: &mut Conn, kind: u8, body: &[u8]) {
         let response = if kind == lobby::GAME_LIST_EXTRA_INFO0 {
             lobby::GAME_LIST_EXTRA_INFO_RESPONSE0
@@ -688,7 +982,8 @@ impl Mls {
         let room =
             conn.state.world_id.and_then(|w| self.shared.store.lock().channels.get(&w).cloned());
         let mut entries = Vec::new();
-        if let Some(room) = &room {
+        // The default games are SOCOM II's maps.
+        if let Some(room) = room.as_ref().filter(|_| !conn.state.early) {
             for index in 0..self.shared.config.default_games.len() {
                 let players = self.default_world_players(room.channel_id << 8 | (index as i32 + 2));
                 entries.extend(self.default_game_entry(index, room, players));
@@ -705,16 +1000,7 @@ impl Mls {
                     _ => (false, game.players.len() as i32),
                 }
             };
-            let age = Duration::from_millis(now_ms().saturating_sub(game.created_ms));
-            if !alive && age > ORPHAN_GAME_GRACE {
-                self.shared.store.lock().games.remove(&game.game_id);
-                self.shared.log.info(
-                    NAME,
-                    format!(
-                        "game {:#X} {:?} removed (its DME world is gone)",
-                        game.game_id, game.name
-                    ),
-                );
+            if !alive && self.drop_if_orphaned(&game) {
                 continue;
             }
             if let Some(room) = &room
@@ -724,6 +1010,10 @@ impl Mls {
                 continue;
             }
             entries.push(Self::player_game_entry(&game, room.as_ref(), players));
+        }
+        if conn.state.early {
+            Self::early_game_list(conn, body, &entries);
+            return;
         }
         if entries.is_empty() {
             let mut w = mas::status_reply(body, status::MEDIUS_NO_RESULT);
@@ -756,10 +1046,12 @@ impl Mls {
         let game_level = r.i32();
         let name = r.string(width::GAME_NAME);
         let password = r.string(width::GAME_PASSWORD);
-        let spectator_password = r.string(width::GAME_PASSWORD);
+        // An early client has no spectators, and always three generic fields.
+        let spectator_password =
+            if conn.state.early { String::new() } else { r.string(width::GAME_PASSWORD) };
         let skill = r.i32();
         let rules = r.i32();
-        let count = (r.remaining() / 4).saturating_sub(2).min(8);
+        let count = if conn.state.early { 3 } else { (r.remaining() / 4).saturating_sub(2).min(8) };
         let mut generic = [0i32; 8];
         for field in generic.iter_mut().take(count) {
             *field = r.i32();
@@ -834,7 +1126,8 @@ impl Mls {
         let mut session = r.string(width::SESSION_KEY);
         r.skip(2);
         let world_id = r.i32();
-        let join = r.i32();
+        // An early client only joins to play.
+        let join = if conn.state.early { join_type::MEDIUS_JOIN_AS_PLAYER } else { r.i32() };
         let password = r.string(width::GAME_PASSWORD);
         if session.is_empty() {
             session.clone_from(&conn.state.session_key);
@@ -969,6 +1262,49 @@ impl Mls {
         Self::send_plain(conn, lobby::PLAYER_INFO_RESPONSE, &mut w);
     }
 
+    /// WorldReport as SOCOM: Combined Assault sends it (lobby ext 0x30, 384
+    /// bytes): `[world:4][players:4][name:64][stats:256][min:4][max:4]
+    /// [game level:4][skill:4][rules:4][generic fields:8x4][world status:4]`.
+    /// Its stats hold the map rotation; they are logged when they change, so
+    /// a game made in the console gives the bytes for a default game.
+    fn world_report_ext(&self, conn: &Conn, body: &[u8]) {
+        let mut r = Reader::new(body);
+        let world = r.i32();
+        let report = WorldReport {
+            player_count: r.i32(),
+            game_name: r.string(64),
+            game_stats: r.bytes(256),
+            min_players: r.i32(),
+            max_players: r.i32(),
+            game_level: r.i32(),
+            player_skill_level: r.i32(),
+            rules_set: r.i32(),
+            generic: [r.i32(), r.i32(), r.i32()],
+            world_status: {
+                r.skip(5 * 4);
+                r.i32()
+            },
+        };
+        let changed = self
+            .reports
+            .lock()
+            .expect("report lock")
+            .get(&world)
+            .is_none_or(|old| old.game_stats != report.game_stats);
+        if changed {
+            let used = report.game_stats.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            self.shared.log.info(
+                NAME,
+                format!(
+                    "WorldReport {world:#X} {:?} stats: {}",
+                    report.game_name,
+                    crate::crypto::hex(&report.game_stats[..used])
+                ),
+            );
+        }
+        self.apply_report(conn, world, report);
+    }
+
     fn world_report(&self, conn: &Conn, body: &[u8]) {
         let mut r = Reader::new(body);
         r.skip(width::SESSION_KEY + 3);
@@ -985,6 +1321,10 @@ impl Mls {
             generic: [r.i32(), r.i32(), r.i32()],
             world_status: r.i32(),
         };
+        self.apply_report(conn, world, report);
+    }
+
+    fn apply_report(&self, conn: &Conn, world: i32, report: WorldReport) {
         if let Some(game) = self.shared.store.lock().games.get_mut(&world) {
             game.name.clone_from(&report.game_name);
             game.stats.clone_from(&report.game_stats);
@@ -1145,6 +1485,22 @@ impl Mls {
         Self::send(conn, lobby::FILE_LIST_FILES_RESPONSE, &mut w);
     }
 
+    /// FileDownload: no file is kept, so the one reply ends the transfer
+    /// with an error. SOCOM: Combined Assault loads the player's profile
+    /// this way on the way into its online community (CLobbyFileIO); its
+    /// callback (EE 0x005F0900) reads `[data:464][start:4][size:4]
+    /// [packet:4][transfer status:4][callback status:4][message ID:21]
+    /// [pad:3]` and takes any status but 0 as the load failing with it.
+    fn file_download(&self, conn: &Conn, body: &[u8]) {
+        const ID_AT: usize = 172;
+        const XFER_ERROR: i32 = 3;
+        let id = fixed(body.get(ID_AT..ID_AT + width::MESSAGE_ID), width::MESSAGE_ID);
+        let mut w = Writer::new();
+        w.pad(464).i32(0).i32(0).i32(0).i32(XFER_ERROR).i32(-1).bytes(&id).pad(3);
+        self.shared.log.info(NAME, format!("FileDownload {:?}: no such file", text(body, 0, 128)));
+        Self::send(conn, lobby::FILE_DOWNLOAD_RESPONSE, &mut w);
+    }
+
     fn games_in_room(&self, room: i32, app_id: i32) -> i32 {
         let games: Vec<(i32, Option<i32>)> = self
             .shared
@@ -1202,14 +1558,11 @@ impl Mls {
         w.i32(if code == status::MEDIUS_SUCCESS { conn.state.app_id } else { 0 })
             .string(app_name, width::APP_NAME)
             .i32(0);
-        w.i32(id)
-            .string(&world_name, 64)
-            .i32(world_status)
-            .i32(players)
-            .i32(max)
-            .i32(games)
-            .u8(1)
-            .pad(3);
+        w.i32(id).string(&world_name, 64).i32(world_status);
+        if !conn.state.early {
+            w.i32(players).i32(max).i32(games);
+        }
+        w.u8(1).pad(3);
         self.shared.log.info(
             NAME,
             format!(
@@ -1355,6 +1708,17 @@ impl Mls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socom_ca_default_games_are_whole_map_entries() {
+        for (name, level, stats) in CA_DEFAULT_GAMES {
+            assert!((100..=106).contains(level), "{name}");
+            assert!(stats.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+            // An 8-byte header, then 8-byte map entries (the last may end early).
+            assert!(stats.len() / 2 > 8 && stats.len() / 2 <= 256, "{name}");
+            assert!(stats.starts_with("4900007F"), "{name}");
+        }
+    }
 
     #[test]
     fn fields_read_safely() {

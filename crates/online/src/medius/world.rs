@@ -249,7 +249,9 @@ impl Data {
                 spectator,
                 connected: false,
                 joined: false,
-                recv_flag: recv::SINGLE | recv::LIST,
+                // Everything until the client says otherwise (CLIENT_SET_RECV_FLAG):
+                // a newer one may need the host's broadcasts before it sets it.
+                recv_flag: recv::BROADCAST | recv::SINGLE | recv::LIST,
                 medius_version: 108,
                 peer: None,
                 public_key: vec![0; 64],
