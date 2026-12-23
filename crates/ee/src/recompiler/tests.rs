@@ -1,6 +1,8 @@
 //! Differential tests: compiled blocks must leave exactly the state the
 //! interpreter does.
 
+use ps2_vu::{Vu, VuMemory};
+
 use super::*;
 use crate::cop0::reg;
 
@@ -10,20 +12,31 @@ const RAM: usize = 1 << 20;
 const CODE: u32 = 0x8001_0000;
 /// Data area base (KSEG0, physical `0x20000`).
 const DATA: u32 = 0x8002_0000;
-/// Kernel mode, COP0/1 usable, normal exception vectors.
-const STATUS_KERNEL: u32 = 0x3000_0000;
+/// Kernel mode, COP0/1/2 usable, normal exception vectors.
+const STATUS_KERNEL: u32 = 0x7000_0000;
+/// `mfc0 zero, Status`, which ends a run of blocks.
+const END_RUN: u32 = (0x10 << 26) | (12 << 11);
 
-/// RAM with per-page write counts; everything above RAM reads as zero.
+/// RAM reporting writes to code, and a VU0; everything above RAM reads as
+/// zero.
 #[derive(Clone)]
 struct CountingBus {
     ram: Vec<u8>,
     watched: Vec<bool>,
     written: Vec<usize>,
+    vu: Vu,
+    vu_memory: VuMemory,
 }
 
 impl CountingBus {
     fn new() -> Self {
-        Self { ram: vec![0; RAM], watched: vec![false; RAM / CODE_LINE_SIZE], written: Vec::new() }
+        Self {
+            ram: vec![0; RAM],
+            watched: vec![false; RAM / CODE_LINE_SIZE],
+            written: Vec::new(),
+            vu: Vu::default(),
+            vu_memory: VuMemory::vu0(),
+        }
     }
 
     fn put(&mut self, vaddr: u32, words: &[u32]) {
@@ -60,6 +73,10 @@ impl Bus for CountingBus {
     access!(read32, write32, u32);
     access!(read64, write64, u64);
     access!(read128, write128, u128);
+
+    fn vu0(&mut self) -> Option<(&mut Vu, &mut VuMemory)> {
+        Some((&mut self.vu, &mut self.vu_memory))
+    }
 
     fn ram(&mut self) -> Option<&mut [u8]> {
         Some(&mut self.ram)
@@ -110,12 +127,42 @@ const fn i(op: u32, rs: u32, rt: u32, imm: u32) -> u32 {
 /// the program itself (stores there modify code).
 const BASES: [u32; 3] = [20, 21, 22];
 
+/// A random MMI instruction, defined or not: `sa` picks the operation of
+/// the four big groups, and is the count of the shifts.
+fn random_mmi(rng: &mut Rng, rs: u32, rt: u32, rd: u32) -> u32 {
+    let funct = rng.pick(&[
+        0x08, 0x09, 0x28, 0x29, 0x08, 0x09, 0x28, 0x29, 0x04, 0x1a, 0x1b, 0x30, 0x34, 0x36, 0x37,
+        0x3c, 0x3e, 0x3f,
+    ]);
+    // (0x05 of PMFHL and up are reserved.)
+    let sa = if funct == 0x30 { rng.below(5) } else { rng.below(32) };
+    (0x1c << 26) | r(rs, rt, rd, sa, funct)
+}
+
+/// A random COP2 instruction: transfers and macro operations.
+fn random_cop2(rng: &mut Rng, rt: u32) -> u32 {
+    let cop2 = 0x12 << 26;
+    let fields = rng.below(1 << 25) & !0x3f;
+    match rng.below(8) {
+        // QMFC2, CFC2, QMTC2, CTC2
+        0..=2 => cop2 | r(rng.pick(&[1, 2, 5, 6]), rt, rng.below(32), 0, 0),
+        // Upper operations, and the lower ones on integers.
+        3..=5 => cop2 | (1 << 25) | fields | rng.below(0x36),
+        // Those with an extended code, but not the undefined ones.
+        _ => {
+            let index = rng.pick(&[0x10, 0x14, 0x15, 0x1d, 0x1f, 0x30, 0x31, 0x38, 0x39, 0x3a]);
+            let index = if rng.below(2) == 0 { rng.below(0x30) } else { index };
+            cop2 | (1 << 25) | (fields & !0x7ff) | ((index >> 2) << 6) | 0x3c | (index & 3)
+        }
+    }
+}
+
 /// A random instruction of a program of `len` words, at word `at`.
 fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
     // Destinations avoid the base registers; sources may be anything.
     let dest = |rng: &mut Rng| rng.below(10);
     let src = |rng: &mut Rng| rng.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 31]);
-    match rng.below(100) {
+    match rng.below(112) {
         // Register-register ALU and shifts.
         0..=34 => {
             let funct = rng.pick(&[
@@ -133,11 +180,12 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
         // Loads and stores, mostly aligned.
         55..=79 => {
             let op = rng.pick(&[
-                0x1e, 0x1f, 0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x28, 0x29, 0x2b, 0x37, 0x3f,
+                0x1e, 0x1f, 0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x28, 0x29, 0x2b, 0x37, 0x3f, 0x1a,
+                0x1b, 0x22, 0x26, 0x2a, 0x2c, 0x2d, 0x2e, 0x36, 0x3e,
             ]);
             let base = rng.pick(&BASES);
             let width = match op {
-                0x20 | 0x24 | 0x28 => 1,
+                0x20 | 0x24 | 0x28 | 0x1a | 0x1b | 0x22 | 0x26 | 0x2a | 0x2c..=0x2e => 1,
                 0x21 | 0x25 | 0x29 => 2,
                 0x23 | 0x27 | 0x2b => 4,
                 _ => 8,
@@ -146,7 +194,11 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
             if rng.below(16) == 0 {
                 offset += 1;
             }
-            let rt = if op == 0x1f || op >= 0x28 && op != 0x37 { src(rng) } else { dest(rng) };
+            let rt = if op == 0x1f || (0x28..0x36).contains(&op) || op >= 0x3e {
+                src(rng)
+            } else {
+                dest(rng)
+            };
             i(op, base, rt, offset)
         }
         // Multiplies, HI/LO and the FPU's moves, loads, stores and compares.
@@ -213,13 +265,31 @@ fn random_instruction(rng: &mut Rng, at: u32, len: u32) -> u32 {
                 }
             }
         }
-        // Instructions left to the interpreter: PADDW, DIVU, DIV.S, SQRT.S.
-        _ => rng.pick(&[
-            (0x1c << 26) | r(4, 5, 6, 0x00, 0x08),
-            r(3, 4, 0, 0, 0x1b),
-            (0x11 << 26) | r(0x10, 2, 1, 3, 0x03),
-            (0x11 << 26) | r(0x10, 5, 0, 6, 0x04),
-        ]),
+        // Packed arithmetic, divides, and instructions left to the
+        // interpreter: COP2, RSQRT.S, MTSA, MFSA, MTSAH, MFC0.
+        96..=103 => {
+            let (rs, rt, rd) = (src(rng), src(rng), dest(rng));
+            random_mmi(rng, rs, rt, rd)
+        }
+        104..=107 => {
+            let rt = dest(rng);
+            random_cop2(rng, rt)
+        }
+        _ => {
+            let (fs, ft, fd) = (rng.below(32), rng.below(32), rng.below(32));
+            let funct = rng.pick(&[0x03, 0x04, 0x16]);
+            let (rs, rt, rd) = (src(rng), src(rng), dest(rng));
+            let (divide, imm) = (rng.pick(&[0x1a, 0x1b]), rng.next() as u32);
+            rng.pick(&[
+                r(rs, rt, 0, 0, divide),
+                (0x11 << 26) | r(0x10, ft, fs, fd, funct),
+                (0x11 << 26) | r(0x10, ft, fs, fd, funct),
+                r(rs, 0, 0, 0, 0x29),
+                r(0, 0, rd, 0, 0x28),
+                i(0x01, rs, 0x19, imm),
+                END_RUN,
+            ])
+        }
     }
 }
 
@@ -247,8 +317,12 @@ fn machine(program: &[u32], rng: &mut Rng) -> (Ee, CountingBus) {
     }
     ee.fpu_mut().set_acc(rng.next() as u32);
     ee.fpu_mut().set_control(31, rng.next() as u32);
+    for register in &mut bus.vu.vf[1..] {
+        *register = std::array::from_fn(|_| rng.next() as u32);
+    }
     if rng.below(8) == 0 {
-        ee.cop0.write(reg::STATUS, STATUS_KERNEL & !(1 << 29));
+        // (COP1 or COP2 unusable.)
+        ee.cop0.write(reg::STATUS, STATUS_KERNEL & !(1 << (29 + rng.below(2))));
     }
     // Settle COP0's event time, which starts out due.
     ee.cop0.service();
@@ -260,6 +334,9 @@ fn assert_same(interpreted: &(Ee, CountingBus), compiled: &(Ee, CountingBus), wh
     assert_eq!(format!("{:?}", interpreted.0), format!("{:?}", compiled.0), "{what}: CPU state");
     assert_eq!(interpreted.0.scratchpad, compiled.0.scratchpad, "{what}: scratchpad");
     assert!(interpreted.1.ram == compiled.1.ram, "{what}: RAM differs");
+    let vu = |machine: &(Ee, CountingBus)| format!("{:?}", machine.1.vu);
+    assert_eq!(vu(interpreted), vu(compiled), "{what}: VU0");
+    assert_eq!(interpreted.1.vu_memory.data, compiled.1.vu_memory.data, "{what}: VU0 memory");
 }
 
 /// Runs `cycles` cycles with the interpreter on one copy and with blocks
@@ -357,6 +434,103 @@ fn float_arithmetic_matches_the_interpreter_on_edge_values() {
 }
 
 #[test]
+fn packed_arithmetic_and_divides_match_the_interpreter() {
+    if !Recompiler::new().is_enabled() {
+        return;
+    }
+    let mut rng = Rng(17);
+    // Words whose lanes saturate, compare equal and differ in sign.
+    let words =
+        [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x7fff_8000, 0x80ff_7f01, 0x0001_fffe, 7];
+    let groups = [0x08, 0x09, 0x28, 0x29].into_iter().flat_map(|f| (0..32).map(move |sa| (f, sa)));
+    let shifts = [0x34, 0x36, 0x37, 0x3c, 0x3e, 0x3f];
+    let shifts = shifts.into_iter().flat_map(|f| (0..32).map(move |sa| (f, sa)));
+    let mmi: Vec<(u32, u32, u32)> =
+        groups.chain(shifts).map(|(f, sa)| (0x1c << 26, sa, f)).collect();
+    let divides = [(0, 0, 0x1a), (0, 0, 0x1b), (0x1c << 26, 0, 0x1a), (0x1c << 26, 0, 0x1b)];
+    let mut compiled = 0;
+    for (op, sa, funct) in mmi.into_iter().chain(divides) {
+        // The destination may be a source, or `$zero`.
+        let divides = matches!(funct, 0x1a | 0x1b);
+        for rd in [3, 1, 2, 0].into_iter().take(if divides { 1 } else { 4 }) {
+            // The result is used at once, low half and all.
+            let program = [
+                op | r(1, 2, if divides { 0 } else { rd }, sa, funct),
+                r(rd, 3, 4, 0, 0x2d), // daddu a0, rd, v1
+                r(0, 0, 5, 0, 0x10),  // mfhi  a1
+                r(0, 0, 6, 0, 0x12),  // mflo  a2
+            ];
+            let (mut ee, mut bus) = machine(&program, &mut rng);
+            ee.cop0.write(reg::STATUS, STATUS_KERNEL);
+            ee.cop0.service();
+            let mut recompiler = Recompiler::with_capacity(16 << 10);
+            for (n, &s) in words.iter().enumerate() {
+                for &t in &words {
+                    let mut quad = |low: u32| {
+                        (1..4).fold(u128::from(low), |quad, k| {
+                            quad | u128::from(rng.pick(&words)) << (32 * k)
+                        })
+                    };
+                    ee.set_gpr(1, quad(s));
+                    ee.set_gpr(2, quad(t));
+                    ee.set_hi(quad(n as u32));
+                    ee.set_lo(quad(6));
+                    ee.set_pc(CODE);
+                    ee.cop0.set_status(STATUS_KERNEL);
+                    ee.cop0.service();
+                    let mut reference = ee.clone();
+                    // Two blocks: these four and the NOPs after them.
+                    reference.run(&mut bus, 128).unwrap();
+                    let stop = ee.cycles() + 128;
+                    while ee.cycles() < stop {
+                        ee.step_compiled(&mut bus, &mut recompiler, stop).unwrap();
+                    }
+                    let what = format!("{:#010x} of {s:#x} and {t:#x}", program[0]);
+                    assert_eq!(reference.pc(), ee.pc(), "{what}: pc");
+                    assert_eq!(reference.registers(), ee.registers(), "{what}");
+                }
+            }
+            let all = 128 * (words.len() * words.len()) as u64;
+            compiled += usize::from(recompiler.executed() == all);
+        }
+    }
+    // 52 operations and 6 shifts by 32 counts, with four destinations, and the divides.
+    assert_eq!(compiled, 4 * (52 + 6 * 32) + 4);
+}
+
+#[test]
+fn self_contained_instructions_do_not_end_a_run() {
+    let mut recompiler = Recompiler::new();
+    if !recompiler.is_enabled() {
+        return;
+    }
+    let program = [
+        i(0x09, 0, 1, 1),  // addiu at, zero, 1
+        i(0x36, 20, 1, 0), // lqc2  vf1, 0(s4)
+        (0x12 << 26) | (0x1f << 21) | (1 << 16) | (1 << 11) | (2 << 6) | 0x28, // vadd vf2, vf1, vf1
+        i(0x05, 1, 0, 2),  // bnez  at, +2
+        i(0x3e, 20, 2, 16), // sqc2  vf2, 16(s4)  (delay slot)
+        0,                 // nop   (skipped)
+        i(0x2b, 22, 1, 0), // sw    at, 0(s6)    (over code)
+        i(0x09, 0, 2, 2),  // addiu v0, zero, 2
+        END_RUN,
+    ];
+    let mut rng = Rng(9);
+    let (mut ee, mut bus) = machine(&program, &mut rng);
+    ee.cop0.write(reg::STATUS, STATUS_KERNEL);
+    ee.cop0.service();
+    bus.put(DATA, &[1f32, 2.0, 3.0, 4.0].map(f32::to_bits));
+    let mut reference = (ee.clone(), bus.clone());
+    ee.step_compiled(&mut bus, &mut recompiler, 1000).unwrap();
+    assert_eq!((ee.pc(), ee.cycles()), (CODE + 32, 7), "one run up to the COP0 instruction");
+    assert_eq!(recompiler.executed(), 2, "the two addiu");
+    assert_eq!(bus.read32(0x2_001c), 8f32.to_bits());
+    assert_eq!(bus.read32(0x1_0000), 1, "stored over the first instruction");
+    reference.0.run(&mut reference.1, 7).unwrap();
+    assert_same(&reference, &(ee, bus), "the run");
+}
+
+#[test]
 fn random_programs_match_the_interpreter() {
     if !Recompiler::new().is_enabled() {
         return;
@@ -391,19 +565,18 @@ fn blocks_run_and_side_exits_resume_in_the_interpreter() {
     let program = [
         i(0x09, 0, 1, 5),      // addiu at, zero, 5
         i(0x2b, 20, 1, 0),     // sw    at, 0(s4)       (RAM)
-        i(0x2b, 23, 1, 0),     // sw    at, 0(s7)       (kernel window: side exit)
+        i(0x2b, 23, 1, 0),     // sw    at, 0(s7)       (past RAM: side exit)
         i(0x23, 20, 2, 0),     // lw    v0, 0(s4)
         i(0x05, 2, 0, 0xffff), // bnez  v0, -1 (to itself)
         i(0x09, 2, 2, 0xffff), // addiu v0, v0, -1      (delay slot)
     ];
     let mut rng = Rng(1);
     let (mut ee, mut bus) = machine(&program, &mut rng);
-    ee.set_gpr(23, 0xffff_8000);
+    ee.set_gpr(23, 0x1000_0000);
     ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
-    assert_eq!((ee.pc(), ee.cycles()), (CODE + 8, 2), "left before the kernel window store");
+    assert_eq!((ee.pc(), ee.cycles()), (CODE + 8, 2), "left before the store past RAM");
     ee.step_compiled(&mut bus, &mut recompiler, u64::MAX).unwrap();
     assert_eq!(ee.cycles(), 3, "the store was interpreted");
-    assert_eq!(bus.read32(0x7_8000), 5, "through the kernel window to RAM");
     ee.step_compiled(&mut bus, &mut recompiler, 5).unwrap();
     assert_eq!(ee.cycles(), 4, "the block does not fit before cycle 5: one step");
     let blocks = recompiler.blocks();
@@ -467,7 +640,7 @@ fn linked_blocks_run_without_returning() {
         0,                     // nop
         i(0x05, 2, 0, 0xfffc), // bnez  v0, loop
         0,                     // nop
-        r(2, 3, 0, 0, 0x1a),   // div   v0, v1 (interpreted: the chain ends)
+        END_RUN,               // mfc0  zero, Status
     ];
     let mut rng = Rng(3);
     let (mut ee, mut bus) = machine(&program, &mut rng);
@@ -531,7 +704,7 @@ fn register_jumps_run_on_in_native_code() {
         0,                     // nop
         i(0x05, 2, 0, 0xfffd), // bnez  v0, loop
         0,                     // nop
-        r(2, 3, 0, 0, 0x1a),   // div   v0, v1 (interpreted: the chain ends)
+        END_RUN,               // mfc0  zero, Status
         i(0x09, 2, 2, 0xffff), // addiu v0, v0, -1        <- function
         r(31, 0, 0, 0, 0x08),  // jr    ra
         i(0x09, 3, 3, 1),      // addiu v1, v1, 1

@@ -14,7 +14,7 @@ mod load_store;
 mod mmi;
 mod muldiv;
 
-use crate::{Bus, Ee, EeError, Exception, Instruction, cpu::sign_extend32};
+use crate::{Bus, Ee, EeError, Exception, Instruction, cpu::sign_extend32, memory::Target};
 
 type ExecResult = Result<(), EeError>;
 
@@ -80,6 +80,86 @@ impl Ee {
             _ => self.raise(Exception::ReservedInstruction),
         }
         Ok(())
+    }
+
+    /// Executes the next instruction if it is *self-contained*, and returns
+    /// whether it did: one whose effects stay in the registers (other than
+    /// COP0's), VU0, main RAM and the scratchpad. Neither the clock nor
+    /// any deadline, interrupt or device can tell when it ran, so the
+    /// recompiler runs it between blocks without going back to the host.
+    ///
+    /// Does what [`Ee::step`] does but for the clock, which the caller
+    /// moves on by a cycle; after a taken branch the next one is its delay
+    /// slot. An instruction that would raise an exception is
+    /// left to `step`, but for reserved encodings, which raise theirs here.
+    #[inline(never)]
+    pub(crate) fn step_self_contained<B: Bus>(&mut self, bus: &mut B) -> bool {
+        let pc = self.pc;
+        let Target::Physical(at) = self.translate(pc) else { return false };
+        if pc % 4 != 0 || bus.code_page(at).is_none() {
+            return false;
+        }
+        let i = Instruction(bus.read32(at));
+        if !self.is_self_contained(bus, i) {
+            return false;
+        }
+        self.current_pc = pc;
+        self.in_delay_slot = std::mem::take(&mut self.branch_pending);
+        self.pc = self.next_pc;
+        self.next_pc = self.pc.wrapping_add(4);
+        let result = match i.opcode() {
+            0x11 => {
+                self.cop1_group(i);
+                Ok(())
+            }
+            0x12 => self.cop2_group(bus, i),
+            0x1c => {
+                self.mmi(i);
+                Ok(())
+            }
+            0x36 => self.op_lqc2(bus, i),
+            0x3e => self.op_sqc2(bus, i),
+            _ => self.execute(bus, i),
+        };
+        debug_assert!(result.is_ok(), "self-contained instructions are implemented");
+        true
+    }
+
+    /// Whether `i` qualifies for [`Ee::step_self_contained`].
+    fn is_self_contained<B: Bus>(&mut self, bus: &mut B, i: Instruction) -> bool {
+        // Bytes the access must be aligned to; 1 where the instruction
+        // drops the low address bits itself.
+        let align = match i.opcode() {
+            // JR, JALR, DIV, DIVU, MFSA, MTSA.
+            0x00 => return matches!(i.funct(), 0x08 | 0x09 | 0x1a | 0x1b | 0x28 | 0x29),
+            // The branches, MTSAB, MTSAH.
+            0x01 => return matches!(i.rt(), 0x00..=0x03 | 0x10..=0x13 | 0x18 | 0x19),
+            // The other jumps and branches.
+            0x02..=0x07 | 0x14..=0x17 => return true,
+            0x11 => return self.cop0.coprocessor_usable(1),
+            // Not the control writes that reach VU1.
+            0x12 => {
+                let reaches_vu1 = i.rs() == 0x06 && matches!(i.rd(), 28 | 31);
+                return !reaches_vu1 && self.cop0.coprocessor_usable(2) && bus.vu0().is_some();
+            }
+            0x1c => return true,
+            // LWC1, SWC1.
+            0x31 | 0x39 if self.cop0.coprocessor_usable(1) => 4,
+            // LQC2, SQC2.
+            0x36 | 0x3e if self.cop0.coprocessor_usable(2) && bus.vu0().is_some() => 1,
+            // The left/right forms, LQ, SQ, and byte accesses.
+            0x1a | 0x1b | 0x1e | 0x1f | 0x20 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2a | 0x2c..=0x2e => 1,
+            0x21 | 0x25 | 0x29 => 2,
+            0x23 | 0x27 | 0x2b => 4,
+            0x37 | 0x3f => 8,
+            _ => return false,
+        };
+        let address = self.gpr32(i.rs()).wrapping_add(i.simm() as u32);
+        let memory = match self.translate(address) {
+            Target::Scratchpad(_) => true,
+            Target::Physical(at) => bus.ram().is_some_and(|ram| (at as usize) < ram.len()),
+        };
+        memory && address % align == 0
     }
 
     /// SPECIAL (opcode 0x00): register-register operations.

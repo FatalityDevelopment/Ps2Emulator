@@ -108,6 +108,79 @@ pub enum Lanes {
     /// Byte `k` becomes byte `source[k] & 15` of `destination`, or zero if
     /// the top bit of `source[k]` is set.
     ShuffleBytes,
+    /// Wrapping addition of bytes.
+    AddBytes,
+    /// Wrapping addition of 16-bit integers.
+    AddHalves,
+    /// Wrapping subtraction of bytes.
+    SubBytes,
+    /// Wrapping subtraction of 16-bit integers.
+    SubHalves,
+    /// Addition of signed bytes, saturated.
+    AddBytesSigned,
+    /// Addition of signed 16-bit integers, saturated.
+    AddHalvesSigned,
+    /// Subtraction of signed bytes, saturated.
+    SubBytesSigned,
+    /// Subtraction of signed 16-bit integers, saturated.
+    SubHalvesSigned,
+    /// Addition of unsigned bytes, saturated.
+    AddBytesUnsigned,
+    /// Addition of unsigned 16-bit integers, saturated.
+    AddHalvesUnsigned,
+    /// Subtraction of unsigned bytes, saturated.
+    SubBytesUnsigned,
+    /// Subtraction of unsigned 16-bit integers, saturated.
+    SubHalvesUnsigned,
+    /// All ones where the bytes are equal, else zero.
+    EqualBytes,
+    /// All ones where the 16-bit integers are equal, else zero.
+    EqualHalves,
+    /// All ones where `destination > source` as signed bytes, else zero.
+    GreaterBytes,
+    /// All ones where `destination > source` as `i16`, else zero.
+    GreaterHalves,
+    /// The larger of signed 16-bit integers.
+    MaxHalves,
+    /// The smaller of signed 16-bit integers.
+    MinHalves,
+    /// The signed 16-bit integers of `destination`, then those of `source`, as
+    /// sixteen unsigned bytes, saturated.
+    PackBytesUnsigned,
+    /// The bytes of the lower halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveLowBytes,
+    /// The halves of the lower halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveLowHalves,
+    /// The words of the lower halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveLowWords,
+    /// The doubles of the lower halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveLowDoubles,
+    /// The bytes of the upper halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveHighBytes,
+    /// The halves of the upper halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveHighHalves,
+    /// The words of the upper halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveHighWords,
+    /// The doubles of the upper halves of `destination` (even places)
+    /// and `source` (odd places).
+    InterleaveHighDoubles,
+}
+
+impl LaneShiftKind {
+    const fn shift(self) -> LaneShift {
+        match self {
+            Self::Left => LaneShift::Left,
+            Self::Right => LaneShift::Right,
+            Self::RightArithmetic => LaneShift::RightArithmetic,
+        }
+    }
 }
 
 impl Lanes {
@@ -131,11 +204,39 @@ impl Lanes {
             Self::PackWords => Packed::PackWords,
             Self::PackBytes => Packed::PackBytes,
             Self::ShuffleBytes => Packed::ShuffleBytes,
+            Self::AddBytes => Packed::AddBytes,
+            Self::AddHalves => Packed::AddHalves,
+            Self::SubBytes => Packed::SubBytes,
+            Self::SubHalves => Packed::SubHalves,
+            Self::AddBytesSigned => Packed::AddBytesSigned,
+            Self::AddHalvesSigned => Packed::AddHalvesSigned,
+            Self::SubBytesSigned => Packed::SubBytesSigned,
+            Self::SubHalvesSigned => Packed::SubHalvesSigned,
+            Self::AddBytesUnsigned => Packed::AddBytesUnsigned,
+            Self::AddHalvesUnsigned => Packed::AddHalvesUnsigned,
+            Self::SubBytesUnsigned => Packed::SubBytesUnsigned,
+            Self::SubHalvesUnsigned => Packed::SubHalvesUnsigned,
+            Self::EqualBytes => Packed::EqualBytes,
+            Self::EqualHalves => Packed::EqualHalves,
+            Self::GreaterBytes => Packed::GreaterBytes,
+            Self::GreaterHalves => Packed::GreaterHalves,
+            Self::MaxHalves => Packed::MaxHalves,
+            Self::MinHalves => Packed::MinHalves,
+            Self::PackBytesUnsigned => Packed::PackBytesUnsigned,
+            Self::InterleaveLowBytes => Packed::InterleaveLowBytes,
+            Self::InterleaveLowHalves => Packed::InterleaveLowHalves,
+            Self::InterleaveLowWords => Packed::InterleaveLowWords,
+            Self::InterleaveLowDoubles => Packed::InterleaveLowDoubles,
+            Self::InterleaveHighBytes => Packed::InterleaveHighBytes,
+            Self::InterleaveHighHalves => Packed::InterleaveHighHalves,
+            Self::InterleaveHighWords => Packed::InterleaveHighWords,
+            Self::InterleaveHighDoubles => Packed::InterleaveHighDoubles,
         }
     }
 }
 
-/// Shifts of each 32-bit lane ([`Op::LaneShift`]).
+/// Shifts of each 32-bit lane ([`Op::LaneShift`]) or 16-bit integer
+/// ([`Op::HalfShift`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneShiftKind {
     /// Towards the top, filling with zeros.
@@ -250,6 +351,16 @@ pub enum Op {
     FloatSub(Temp, Temp),
     /// As [`Op::FloatAdd`], multiplying.
     FloatMul(Temp, Temp),
+    /// As [`Op::FloatAdd`], dividing.
+    FloatDiv(Temp, Temp),
+    /// `destination` = the square root of `source`, both `f64` bits,
+    /// rounded to nearest.
+    FloatSqrt(Temp, Temp),
+    /// `temp` as an `i64` becomes the `f64` (bits) nearest to it.
+    IntToFloat(Temp),
+    /// `temp` as an `f64` (bits) becomes the `i64` it truncates to, or
+    /// `1 << 63` if that does not fit.
+    FloatToInt(Temp),
     /// `destination &= source`.
     And(Temp, Temp),
     /// `destination |= source`.
@@ -335,6 +446,11 @@ pub enum Op {
     Lanes(Lanes, Vector, Vector),
     /// Shifts each lane of `vector` by `count` (< 32).
     LaneShift(LaneShiftKind, Vector, u8),
+    /// Shifts each 16-bit integer of `vector` by `count` (< 16).
+    HalfShift(LaneShiftKind, Vector, u8),
+    /// 16-bit integer `k` of each half (of four) of `destination` becomes
+    /// integer `(order >> 2k) & 3` of the same half of `source`.
+    ShuffleHalves(Vector, Vector, u8),
     /// Lane `k` of `destination` becomes lane `(order >> 2k) & 3` of
     /// `source`.
     Shuffle(Vector, Vector, u8),
@@ -408,7 +524,7 @@ pub enum Error {
     UnsupportedHost,
     /// An operation names a vector that does not exist.
     NoSuchVector(u8),
-    /// A lane shift of 32 or more, or a lane past 3.
+    /// A shift as long as the lane or longer, or a lane past 3.
     BadLane(u8),
     /// A block using [`Op::Dispatch`] works on another layout than the
     /// arena's dispatch table.
@@ -964,6 +1080,14 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
             Op::FloatMul(destination, source) => {
                 assembler.scalar_double(0x59, register(destination)?, register(source)?);
             }
+            Op::FloatDiv(destination, source) => {
+                assembler.scalar_double(0x5e, register(destination)?, register(source)?);
+            }
+            Op::FloatSqrt(destination, source) => {
+                assembler.scalar_double(0x51, register(destination)?, register(source)?);
+            }
+            Op::IntToFloat(temp) => assembler.double_from_integer(register(temp)?),
+            Op::FloatToInt(temp) => assembler.integer_from_double(register(temp)?),
             Op::And(destination, source) => {
                 assembler.alu(Alu::And, register(destination)?, register(source)?);
             }
@@ -1054,12 +1178,16 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
                 if bits >= 32 {
                     return Err(Error::BadLane(bits));
                 }
-                let shift = match kind {
-                    LaneShiftKind::Left => LaneShift::Left,
-                    LaneShiftKind::Right => LaneShift::Right,
-                    LaneShiftKind::RightArithmetic => LaneShift::RightArithmetic,
-                };
-                assembler.lane_shift(shift, vector(target)?, bits);
+                assembler.lane_shift(kind.shift(), vector(target)?, bits);
+            }
+            Op::HalfShift(kind, target, bits) => {
+                if bits >= 16 {
+                    return Err(Error::BadLane(bits));
+                }
+                assembler.half_shift(kind.shift(), vector(target)?, bits);
+            }
+            Op::ShuffleHalves(destination, source, order) => {
+                assembler.shuffle_halves(vector(destination)?, vector(source)?, order);
             }
             Op::Shuffle(destination, source, order) => {
                 assembler.shuffle(vector(destination)?, vector(source)?, order);
@@ -1631,6 +1759,7 @@ mod tests {
                     .unwrap()
             };
             let (add, sub, mul) = (ops(Op::FloatAdd), ops(Op::FloatSub), ops(Op::FloatMul));
+            let (div, sqrt) = (ops(Op::FloatDiv), ops(Op::FloatSqrt));
             let mut values = vec![
                 0.0,
                 -0.0,
@@ -1658,7 +1787,27 @@ mod tests {
                     assert_eq!(run(&add).to_bits(), (x + y).to_bits(), "{x} + {y}");
                     assert_eq!(run(&sub).to_bits(), (x - y).to_bits(), "{x} - {y}");
                     assert_eq!(run(&mul).to_bits(), (x * y).to_bits(), "{x} * {y}");
+                    let same =
+                        |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+                    assert!(same(run(&div), x / y), "{x} / {y}");
+                    assert!(same(run(&sqrt), y.sqrt()), "sqrt {y}");
                 }
+            }
+        }
+
+        #[test]
+        fn integers_convert_to_floats_and_back() {
+            let one = |op: fn(Temp) -> Op| {
+                Block::compile(&[Op::Load(C, 0), op(C), Op::Return(C)], slots(1)).unwrap()
+            };
+            let (to, from) = (one(Op::IntToFloat), one(Op::FloatToInt));
+            for x in [0, 1, -1, 0xffff_ffff, i64::from(i32::MIN), (1 << 53) + 1, i64::MIN] {
+                let float = to.run(&mut [x as u64], &mut [], &mut []);
+                assert_eq!(float, (x as f64).to_bits(), "{x}");
+                assert_eq!(from.run(&mut [float], &mut [], &mut []) as i64, x as f64 as i64);
+            }
+            for (x, expected) in [(2.99, 2), (-2.99, -2), (1e300, i64::MIN), (f64::NAN, i64::MIN)] {
+                assert_eq!(from.run(&mut [f64::to_bits(x)], &mut [], &mut []) as i64, expected);
             }
         }
 
@@ -1759,6 +1908,136 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn byte_and_half_operations_match_rust() {
+            const V: Vector = Vector(1);
+            const W: Vector = Vector(12);
+            fn bytes(f: fn(u8, u8) -> u8, w: [u8; 16], v: [u8; 16]) -> [u8; 16] {
+                std::array::from_fn(|k| f(w[k], v[k]))
+            }
+            fn halves(f: fn(u16, u16) -> u16, w: [u8; 16], v: [u8; 16]) -> [u8; 16] {
+                let half = |x: [u8; 16], k: usize| u16::from_le_bytes([x[k & !1], x[k | 1]]);
+                std::array::from_fn(|k| f(half(w, k), half(v, k)).to_le_bytes()[k & 1])
+            }
+            /// Elements of `size` bytes from `from` on, `w`'s in the even
+            /// places.
+            fn interleave(size: usize, from: usize, w: [u8; 16], v: [u8; 16]) -> [u8; 16] {
+                std::array::from_fn(|k| {
+                    let (element, byte) = (k / size, k % size);
+                    let source = if element % 2 == 0 { w } else { v };
+                    source[from + element / 2 * size + byte]
+                })
+            }
+            type Reference = Box<dyn Fn([u8; 16], [u8; 16]) -> [u8; 16]>;
+            let b = |f: fn(u8, u8) -> u8| -> Reference { Box::new(move |w, v| bytes(f, w, v)) };
+            let h = |f: fn(u16, u16) -> u16| -> Reference { Box::new(move |w, v| halves(f, w, v)) };
+            let i =
+                |size, from| -> Reference { Box::new(move |w, v| interleave(size, from, w, v)) };
+            let cases: Vec<(Lanes, Reference)> = vec![
+                (Lanes::AddBytes, b(u8::wrapping_add)),
+                (Lanes::SubBytes, b(u8::wrapping_sub)),
+                (Lanes::AddBytesUnsigned, b(u8::saturating_add)),
+                (Lanes::SubBytesUnsigned, b(u8::saturating_sub)),
+                (Lanes::AddBytesSigned, b(|w, v| (w as i8).saturating_add(v as i8) as u8)),
+                (Lanes::SubBytesSigned, b(|w, v| (w as i8).saturating_sub(v as i8) as u8)),
+                (Lanes::EqualBytes, b(|w, v| if w == v { 0xff } else { 0 })),
+                (Lanes::GreaterBytes, b(|w, v| if w as i8 > v as i8 { 0xff } else { 0 })),
+                (Lanes::AddHalves, h(u16::wrapping_add)),
+                (Lanes::SubHalves, h(u16::wrapping_sub)),
+                (Lanes::AddHalvesUnsigned, h(u16::saturating_add)),
+                (Lanes::SubHalvesUnsigned, h(u16::saturating_sub)),
+                (Lanes::AddHalvesSigned, h(|w, v| (w as i16).saturating_add(v as i16) as u16)),
+                (Lanes::SubHalvesSigned, h(|w, v| (w as i16).saturating_sub(v as i16) as u16)),
+                (Lanes::EqualHalves, h(|w, v| if w == v { 0xffff } else { 0 })),
+                (Lanes::GreaterHalves, h(|w, v| if w as i16 > v as i16 { 0xffff } else { 0 })),
+                (Lanes::MaxHalves, h(|w, v| (w as i16).max(v as i16) as u16)),
+                (Lanes::MinHalves, h(|w, v| (w as i16).min(v as i16) as u16)),
+                (Lanes::InterleaveLowBytes, i(1, 0)),
+                (Lanes::InterleaveLowHalves, i(2, 0)),
+                (Lanes::InterleaveLowWords, i(4, 0)),
+                (Lanes::InterleaveLowDoubles, i(8, 0)),
+                (Lanes::InterleaveHighBytes, i(1, 8)),
+                (Lanes::InterleaveHighHalves, i(2, 8)),
+                (Lanes::InterleaveHighWords, i(4, 8)),
+                (Lanes::InterleaveHighDoubles, i(8, 8)),
+                (
+                    Lanes::PackBytesUnsigned,
+                    Box::new(|w, v| {
+                        std::array::from_fn(|k| {
+                            let (from, k) = if k < 8 { (w, k) } else { (v, k - 8) };
+                            i16::from_le_bytes([from[2 * k], from[2 * k + 1]]).clamp(0, 255) as u8
+                        })
+                    }),
+                ),
+            ];
+            let to_slots = |x: [u8; 16]| {
+                let x = u128::from_le_bytes(x);
+                [x as u64, (x >> 64) as u64]
+            };
+            let mut inputs = vec![
+                ([0x80; 16], [0x7f; 16]),
+                ([0x7f; 16], [0x80; 16]),
+                ([0xff; 16], [0xff; 16]),
+                ([0; 16], [1; 16]),
+            ];
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u128;
+            for _ in 0..64 {
+                seed = seed.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645) + 1;
+                let w = (seed ^ (seed >> 61)).to_le_bytes();
+                let mut v = w;
+                v.rotate_left(5);
+                v[3] = w[3];
+                inputs.push((w, v));
+            }
+            for (operation, reference) in cases {
+                let ops = [
+                    Op::LoadVector(W, 0),
+                    Op::LoadVector(V, 2),
+                    Op::Lanes(operation, W, V),
+                    Op::StoreVector(4, W),
+                ];
+                let block = Block::compile(&ops, slots(6)).unwrap();
+                for &(w, v) in &inputs {
+                    let ([a, b], [c, d]) = (to_slots(w), to_slots(v));
+                    let mut state = [a, b, c, d, 0, 0];
+                    block.run(&mut state, &mut [], &mut []);
+                    assert_eq!(
+                        state[4..],
+                        to_slots(reference(w, v)),
+                        "{operation:?} {w:x?} {v:x?}"
+                    );
+                }
+            }
+
+            // Shifts of halves and a shuffle within each half.
+            let mut ops = vec![Op::LoadVector(V, 0)];
+            let kinds = [LaneShiftKind::Left, LaneShiftKind::Right, LaneShiftKind::RightArithmetic];
+            for (n, kind) in kinds.into_iter().enumerate() {
+                ops.extend([Op::MoveVector(W, V), Op::HalfShift(kind, W, 5)]);
+                ops.push(Op::StoreVector(2 + 2 * n, W));
+            }
+            ops.extend([Op::ShuffleHalves(W, V, 0b11_00_01_10), Op::StoreVector(8, W)]);
+            let block = Block::compile(&ops, slots(10)).unwrap();
+            let value: [u16; 8] = [0x8001, 0x7fff, 0xffff, 0x1234, 0, 0xfedc, 0x0020, 0x8000];
+            let quad = |h: [u16; 8]| {
+                let mut out = [0; 16];
+                for (k, h) in h.into_iter().enumerate() {
+                    out[2 * k..2 * k + 2].copy_from_slice(&h.to_le_bytes());
+                }
+                to_slots(out)
+            };
+            let mut state = [0; 10];
+            state[..2].copy_from_slice(&quad(value));
+            block.run(&mut state, &mut [], &mut []);
+            assert_eq!(state[2..4], quad(value.map(|h| h << 5)));
+            assert_eq!(state[4..6], quad(value.map(|h| h >> 5)));
+            assert_eq!(state[6..8], quad(value.map(|h| ((h as i16) >> 5) as u16)));
+            let shuffled = [2, 1, 0, 3, 6, 5, 4, 7].map(|k: usize| value[k]);
+            assert_eq!(state[8..], quad(shuffled));
+            let long = Op::HalfShift(LaneShiftKind::Left, V, 16);
+            assert_eq!(Block::compile(&[long], slots(0)).unwrap_err(), Error::BadLane(16));
         }
 
         #[test]
