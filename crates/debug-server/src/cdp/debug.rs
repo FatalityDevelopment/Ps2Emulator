@@ -2,7 +2,7 @@
 
 use ps2_debug::{
     AccessKind, Action, AddressSpace, BreakpointSpec, ClientId, EeRegisters, IopRegisters,
-    MemoryError, PointId, Processor, WatchSpec, registers, space,
+    MemoryError, PointId, Processor, Rule, WatchSpec, registers, space,
 };
 use ps2_ee::Instruction;
 use tonic::{Request, Response, Status};
@@ -31,7 +31,7 @@ const READ_OVERHEAD: u64 = 64;
 const MAX_BATCH: usize = 65536;
 
 pub(super) fn space_of(id: &str) -> Result<AddressSpace, Status> {
-    describe::space_from_id(id).ok_or_else(|| Status::not_found(format!("no memory space {id:?}")))
+    AddressSpace::from_id(id).ok_or_else(|| Status::not_found(format!("no memory space {id:?}")))
 }
 
 fn address32(address: u64) -> Result<u32, Status> {
@@ -97,11 +97,6 @@ impl Breakpoints for Cdp {
             .into_inner()
             .breakpoint
             .ok_or_else(|| Status::invalid_argument("no breakpoint given"))?;
-        if !breakpoint.condition.is_empty() {
-            return Err(Status::unimplemented(
-                "conditions as expressions are not supported yet (ps2debug's structured conditions are)",
-            ));
-        }
         if breakpoint.temporary {
             return Err(Status::unimplemented(
                 "temporary breakpoints are not supported (use RunTo)",
@@ -112,6 +107,12 @@ impl Breakpoints for Cdp {
         let hit_count = u32::try_from(breakpoint.hit_target).unwrap_or(u32::MAX);
         let kind = BreakpointKind::try_from(breakpoint.kind).unwrap_or(BreakpointKind::Unspecified);
         let cpu = processor(&breakpoint.cpu)?;
+        let watch = !matches!(kind, BreakpointKind::Execute | BreakpointKind::Unspecified);
+        let mut rule = Rule::new(cpu, watch, &breakpoint.condition, &breakpoint.log_format)
+            .map_err(Status::invalid_argument)?;
+        if watch {
+            rule.hit_count = hit_count;
+        }
         let id = match kind {
             BreakpointKind::Execute | BreakpointKind::Unspecified => {
                 let code = match cpu {
@@ -133,9 +134,11 @@ impl Breakpoints for Cdp {
                 self.0
                     .host
                     .call(move |system, debugger| {
-                        debugger.set_breakpoint(system, ClientId(0), spec)
+                        let id = debugger.set_breakpoint(system, ClientId(0), spec);
+                        debugger.set_rule(id, rule).map(|()| id)
                     })
                     .await?
+                    .map_err(debug_error)?
             }
             BreakpointKind::Read | BreakpointKind::Write | BreakpointKind::Access => {
                 let default = if cpu == Processor::Iop { "iop-ram" } else { "ee" };
@@ -156,7 +159,8 @@ impl Breakpoints for Cdp {
                 self.0
                     .host
                     .call(move |system, debugger| {
-                        debugger.set_watchpoint(system, ClientId(0), spec)
+                        let id = debugger.set_watchpoint(system, ClientId(0), spec)?;
+                        debugger.set_rule(id, rule).map(|()| id)
                     })
                     .await?
                     .map_err(debug_error)?
@@ -219,8 +223,8 @@ impl Breakpoints for Cdp {
                         address: u64::from(b.spec.address),
                     }),
                     length: 4,
-                    // A ps2debug client may have set a structured condition; it is shown, not editable here.
-                    condition: b.spec.condition.map(|c| format!("{c:?}")).unwrap_or_default(),
+                    condition: rule_text(debugger.rule(b.id), Rule::condition),
+                    log_format: rule_text(debugger.rule(b.id), Rule::log_format),
                     action: action_to_wire(b.spec.action),
                     enabled: b.enabled,
                     hits: u64::from(b.hits),
@@ -237,13 +241,16 @@ impl Breakpoints for Cdp {
                     .into(),
                     cpu: cpu_id(w.cpu).into(),
                     address: Some(cdp::Address {
-                        space: describe::space_id(w.spec.space).into(),
+                        space: w.spec.space.id().into(),
                         address: w.spec.offset,
                     }),
                     length: w.spec.len,
                     action: action_to_wire(w.spec.action),
                     enabled: w.enabled,
                     hits: u64::from(w.hits),
+                    condition: rule_text(debugger.rule(w.id), Rule::condition),
+                    log_format: rule_text(debugger.rule(w.id), Rule::log_format),
+                    hit_target: debugger.rule(w.id).map_or(0, |r| u64::from(r.hit_count)),
                     ..Default::default()
                 });
                 execute.chain(watch).collect()
@@ -251,6 +258,10 @@ impl Breakpoints for Cdp {
             .await?;
         Ok(Response::new(cdp::ListBreakpointsReply { breakpoints }))
     }
+}
+
+fn rule_text(rule: Option<&Rule>, text: impl Fn(&Rule) -> &str) -> String {
+    rule.map(|r| text(r).to_owned()).unwrap_or_default()
 }
 
 fn point(id: u64) -> Result<PointId, Status> {

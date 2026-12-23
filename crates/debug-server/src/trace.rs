@@ -206,6 +206,7 @@ impl TraceService for Service {
                     accesses,
                     iop_accesses,
                     limit: r.limit as usize,
+                    ..TraceSpec::default()
                 };
                 Ok::<_, Status>(debugger.start_trace(spec, ClientId(r.client)).0)
             })

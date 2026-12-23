@@ -183,7 +183,7 @@ pub(crate) fn watchpoint_to_wire(watch: &Watchpoint) -> proto::WatchpointInfo {
     }
 }
 
-fn hit_to_wire(hit: &WatchHit) -> proto::WatchHit {
+fn hit_to_wire(hit: &WatchHit, message: String) -> proto::WatchHit {
     proto::WatchHit {
         id: hit.id.0,
         pc: hit.pc,
@@ -193,14 +193,16 @@ fn hit_to_wire(hit: &WatchHit) -> proto::WatchHit {
         value: Some(u128_to_wire(hit.value)),
         action: action_to_wire(hit.action),
         iop: hit.cpu == Processor::Iop,
+        message,
     }
 }
 
 pub(crate) fn event_to_wire(numbered: Numbered) -> proto::Event {
     use proto::event::Kind;
     let kind = match numbered.event {
-        Event::Paused { reason, pc, cpu } => {
-            let mut paused = proto::Paused { pc, iop: cpu == Processor::Iop, ..Default::default() };
+        Event::Paused { reason, pc, cpu, message } => {
+            let mut paused =
+                proto::Paused { pc, iop: cpu == Processor::Iop, message, ..Default::default() };
             let code = match reason {
                 StopReason::Requested(client) => {
                     paused.client = client.0;
@@ -211,7 +213,7 @@ pub(crate) fn event_to_wire(numbered: Numbered) -> proto::Event {
                     Reason::Breakpoint
                 }
                 StopReason::Watchpoint(hit) => {
-                    paused.watch = Some(hit_to_wire(&hit));
+                    paused.watch = Some(hit_to_wire(&hit, String::new()));
                     Reason::Watchpoint
                 }
                 StopReason::Step => Reason::Step,
@@ -226,14 +228,15 @@ pub(crate) fn event_to_wire(numbered: Numbered) -> proto::Event {
             Kind::Paused(paused)
         }
         Event::Resumed => Kind::Resumed(true),
-        Event::BreakpointLogged { id, pc, cpu } => {
+        Event::BreakpointLogged { id, pc, cpu, message } => {
             Kind::BreakpointLogged(proto::BreakpointLogged {
                 id: id.0,
                 pc,
                 iop: cpu == Processor::Iop,
+                message,
             })
         }
-        Event::WatchLogged(hit) => Kind::WatchLogged(hit_to_wire(&hit)),
+        Event::WatchLogged { hit, message } => Kind::WatchLogged(hit_to_wire(&hit, message)),
     };
     proto::Event { sequence: numbered.sequence, kind: Some(kind) }
 }

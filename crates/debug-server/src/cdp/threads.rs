@@ -11,7 +11,7 @@ use tonic::{Request, Response, Status};
 
 use super::{
     Cdp, Reply,
-    describe::{EE, IOP, space_id},
+    describe::{EE, IOP},
 };
 use crate::{
     cdp_proto::{
@@ -73,7 +73,7 @@ fn to_wire(cpu: Cpu, t: &os::Thread) -> cdp::Thread {
         Cpu::Iop => (IOP, AddressSpace::IopRam, 0x001f_ffff),
     };
     let stack = (t.stack_size > 0).then(|| AddressRange {
-        space: space_id(space).into(),
+        space: space.id().into(),
         address: u64::from(t.stack & mask),
         length: u64::from(t.stack_size),
     });
