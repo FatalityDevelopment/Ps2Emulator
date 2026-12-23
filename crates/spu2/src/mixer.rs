@@ -221,8 +221,8 @@ impl Spu2 {
                 self.fill_input(core);
             }
         }
-        for core in 0..2 {
-            if watch.hit[core] {
+        for (core, hit) in watch.hit.into_iter().enumerate() {
+            if hit {
                 self.raise_irq(core);
             }
         }
@@ -272,8 +272,8 @@ impl Spu2 {
             let modulator = (modulated & bit != 0).then_some(before);
             let mut end = false;
             if voice.envelope.phase == Phase::Stopped {
-                for side in 0..2 {
-                    voice.volume[side].advance(register(regs, at + 2 * side as u16));
+                for (side, volume) in voice.volume.iter_mut().enumerate() {
+                    volume.advance(register(regs, at + 2 * side as u16));
                 }
                 let pitch = register(regs, at + 4);
                 voice.idle(pitch, modulator, &self.sound_ram, watch, &mut end);
