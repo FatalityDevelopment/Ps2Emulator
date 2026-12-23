@@ -20,6 +20,7 @@ usage:
             [--trace N] [--window] [--debug-server <port | address:port> [--mcp [--readonly]]]
   ps2 mcp   [--attach <address:port>] [--readonly]
   ps2 bench [--steps N]
+  ps2 bench-math [--steps N]
   ps2 bench-gs [<trace>] [--steps N] [--renderer cpu|gpu|auto] [--gpu <name>]
   ps2 gpus  [--json]   the Vulkan devices the GPU renderer can use, its automatic choice
             first
@@ -36,7 +37,7 @@ usage:
             `-` reads standard input, its includes relative to the working folder
 
 options:
-  --steps N          instructions to execute (default: bios/elf 100000000, bench 200000000);
+  --steps N          instructions to execute (default: bios/elf 100000000, bench and bench-math 200000000);
                      frames to draw for bench-gs (default: 100; with a GS trace from
                      the REPL's `gsdump`, replays of it, default 3), programs to run for
                      bench-vu (default: 2000)
@@ -114,6 +115,8 @@ pub(crate) enum Command {
     },
     /// VU interpreter throughput; `steps` counts program runs.
     BenchVu,
+    /// Run the EE maths benchmark (COP2, FPU, MMI, divides).
+    BenchMath,
     /// The Vulkan devices, as text or JSON.
     Gpus {
         json: bool,
@@ -320,6 +323,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         "bios" => (Command::Bios { path: path()? }, 100_000_000),
         "elf" => (Command::Elf { path: path()?, bios }, 100_000_000),
         "bench" => (Command::Bench, 200_000_000),
+        "bench-math" => (Command::BenchMath, 200_000_000),
         "bench-gs" => {
             let trace = positional.pop();
             let steps = if trace.is_some() { 3 } else { 100 };
@@ -391,7 +395,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         && (trace > 0
             || matches!(
                 command,
-                Command::Bench | Command::BenchGs { .. } | Command::BenchVu | Command::Mcp { .. }
+                Command::Bench
+                    | Command::BenchGs { .. }
+                    | Command::BenchVu
+                    | Command::BenchMath
+                    | Command::Mcp { .. }
             ))
     {
         return Err("--window works with `bios` and `elf`, without --trace".into());
