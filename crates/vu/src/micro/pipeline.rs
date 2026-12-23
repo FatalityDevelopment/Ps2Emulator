@@ -117,6 +117,17 @@ pub(super) fn upper_info(op: u32) -> OpInfo {
     }
 }
 
+/// Whether upper operation `op` enters the FMAC pipeline, and whether it
+/// writes the clip flags: the part of [`upper_info`] macro mode needs.
+fn upper_flags(op: u32) -> (bool, bool) {
+    let function = op & 0x3f;
+    if function < 0x3c {
+        return (function < 0x30, false);
+    }
+    let index = ((op >> 4) & 0x7c) | (op & 3);
+    (index < 0x2f && index != 0x2b, index == 0x1f)
+}
+
 /// The VI register lower operation `op` writes late, or 0
 /// ([`OpInfo::vi_late`]).
 fn vi_late(op: u32) -> u8 {
@@ -573,6 +584,26 @@ impl Pipeline {
         }
     }
 
+    /// Whether nothing is in flight.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.fmac_len == 0 && self.fdiv.is_none() && self.efu.is_none() && self.loads.is_empty()
+    }
+
+    /// Completes upper operation `op`, just executed in macro mode with the
+    /// pipeline empty: the same as [`Pipeline::enter`] and then
+    /// [`Pipeline::finish`].
+    #[inline]
+    pub(super) fn complete_upper(&mut self, op: u32, visible: &mut Visible<'_>) {
+        debug_assert!(self.is_empty());
+        let (fmac, writes_clip) = upper_flags(op);
+        if fmac {
+            let entry = Fmac { writes_clip, flags: self.pending, ..Fmac::default() };
+            apply_flags(&entry, visible);
+        }
+        self.vi_backup = None;
+    }
+
     /// Writes back everything still in flight (end of a program, or after
     /// a macro-mode operation).
     pub(super) fn finish(&mut self, visible: &mut Visible<'_>) {
@@ -770,4 +801,46 @@ fn apply_fdiv(fdiv: Timed, visible: &mut Visible<'_>) {
     *visible.q = fdiv.value;
     let bits = fdiv.status & 0x30;
     *visible.status = (*visible.status & !0x30) | bits | (bits << 6);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upper_flags_agree_with_the_timing_information() {
+        for low in 0..1 << 11 {
+            let info = upper_info(low);
+            let expected = (info.pipe == Pipe::Fmac, info.writes_clip);
+            assert_eq!(upper_flags(low), expected, "{low:#x}");
+        }
+    }
+
+    #[test]
+    fn completing_at_once_matches_entering_and_finishing() {
+        let pending = Pending { mac: 0x1248, status: 0xb, clip: 0x12_3456, q: 7, p: 9 };
+        for low in 0..1 << 11 {
+            let run = |at_once: bool| {
+                let mut pipeline = Pipeline { pending, ..Pipeline::default() };
+                pipeline.backup_vi(3, 4);
+                let (mut mac, mut status, mut clip, mut q, mut p) = (1, 0xc50, 2, 3, 4);
+                let mut visible = Visible {
+                    mac: &mut mac,
+                    status: &mut status,
+                    clip: &mut clip,
+                    q: &mut q,
+                    p: &mut p,
+                };
+                if at_once {
+                    pipeline.complete_upper(low, &mut visible);
+                } else {
+                    pipeline.enter(0, &upper_info(low), &OpInfo::default());
+                    pipeline.finish(&mut visible);
+                }
+                assert!(pipeline.is_empty() && pipeline.vi_backup.is_none());
+                (mac, status, clip, q, p)
+            };
+            assert_eq!(run(true), run(false), "{low:#x}");
+        }
+    }
 }
