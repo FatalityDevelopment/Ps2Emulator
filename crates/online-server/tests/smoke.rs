@@ -30,13 +30,15 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Settings with every server on a free port and the data in `dir`.
+/// Settings with every server on a free port and the data in `dir`. NAT is
+/// off: it also takes SOCOM 1's fixed port, which only one test at a time
+/// could have.
 fn settings(dir: &Path, mls_port: u16) -> PathBuf {
     let json = serde_json(&[
         ("dataDirectory", format!("{:?}", dir.join("data").display().to_string())),
         ("dnasEnabled", "false".into()),
         ("dnsPort", free_udp().to_string()),
-        ("natPort", free_udp().to_string()),
+        ("natPort", "0".into()),
         ("patchPort", free_tcp().to_string()),
         ("muisPort", free_tcp().to_string()),
         ("masPort", free_tcp().to_string()),
