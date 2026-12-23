@@ -396,7 +396,9 @@ fn describe_pause(paused: &proto::Paused) -> String {
         Reason::Error => format!("stopped by an emulation error: {}", paused.error),
         Reason::Unspecified => "paused".into(),
     };
-    format!("{why}; pc {:08x}", paused.pc)
+    let note =
+        if paused.message.is_empty() { String::new() } else { format!(" ({})", paused.message) };
+    format!("{why}{note}; pc {:08x}", paused.pc)
 }
 
 /// `ps2_step`.

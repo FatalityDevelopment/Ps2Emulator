@@ -132,3 +132,45 @@ fn cdp_threads_are_empty_without_a_kernel_and_stacks_start_at_the_pc() {
         assert_eq!(no_cpu.code(), Code::NotFound);
     });
 }
+
+#[test]
+fn cdp_execution_traces_count_and_can_be_read_while_they_record() {
+    use cdp::trace_client::TraceClient;
+    let emulator = Emulator::start(false);
+    runtime().block_on(async {
+        let mut trace = TraceClient::connect(emulator.url()).await.unwrap();
+        let start = |ranges: Vec<cdp::AddressRange>, cpus: Vec<String>| cdp::StartTraceRequest {
+            kind: cdp::TraceKind::Execution.into(),
+            cpus,
+            ranges,
+            limit: 5,
+        };
+        let id = trace.start(start(vec![], vec![])).await.unwrap().into_inner().id;
+        let coverage = || cdp::CoverageRequest { id: id.clone() };
+        let mut early = Vec::new();
+        for _ in 0..500 {
+            early = trace.coverage(coverage()).await.unwrap().into_inner().entries;
+            if early.len() == 3 && early[0].count > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let main = u64::from(MAIN & 0x1fff_ffff);
+        let places: Vec<_> = early.iter().map(|e| (e.cpu.as_str(), e.address)).collect();
+        assert_eq!(places, [("ee", main), ("ee", main + 4), ("ee", main + 8)]);
+        let stopped = trace.stop(cdp::StopTraceRequest { id: id.clone() }).await.unwrap();
+        assert_eq!(stopped.into_inner().records, 5);
+        let all = trace.coverage(coverage()).await.unwrap().into_inner().entries;
+        assert!(all[0].count >= early[0].count);
+
+        // Only the ranges asked for, and only the EE.
+        let only = cdp::AddressRange { space: "ee".into(), address: MAIN.into(), length: 4 };
+        let id = trace.start(start(vec![only], vec![])).await.unwrap().into_inner().id;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trace.stop(cdp::StopTraceRequest { id: id.clone() }).await.unwrap();
+        let some = trace.coverage(cdp::CoverageRequest { id }).await.unwrap().into_inner().entries;
+        assert_eq!(some.iter().map(|e| e.address).collect::<Vec<_>>(), [main]);
+        let iop = trace.start(start(vec![], vec!["iop".into()])).await.unwrap_err();
+        assert_eq!(iop.code(), Code::Unimplemented);
+    });
+}

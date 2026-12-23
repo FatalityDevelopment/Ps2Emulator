@@ -1340,6 +1340,7 @@ dependencies = [
  "ps2-ee",
  "ps2-net",
  "ps2-sio2",
+ "ps2-spu2",
  "ps2-system",
  "regex",
  "tokio",

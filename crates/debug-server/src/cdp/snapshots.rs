@@ -8,10 +8,7 @@ use ps2_analysis::address;
 use ps2_debug::AddressSpace;
 use tonic::{Request, Response, Status};
 
-use super::{
-    Cdp, Reply,
-    describe::{space_from_id, space_id},
-};
+use super::{Cdp, Reply};
 use crate::{
     cdp_proto::{self as cdp, snapshots_server::Snapshots},
     search::{MAX_HISTORY_BYTES, SnapshotMeta},
@@ -29,7 +26,7 @@ const EE_RAM_SIZE: u32 = 0x0200_0000;
 /// The memory space a snapshot of an address holds, and the address's
 /// offset in it.
 pub(crate) fn snapshot_place(space: &str, address: u64) -> Result<(AddressSpace, usize), Status> {
-    let space = space_from_id(if space.is_empty() { "ee-ram" } else { space })
+    let space = AddressSpace::from_id(if space.is_empty() { "ee-ram" } else { space })
         .ok_or_else(|| Status::not_found(format!("no memory space {space:?}")))?;
     let refuse = || {
         Status::invalid_argument(
@@ -124,7 +121,7 @@ impl Snapshots for Cdp {
             .take(limit)
             .map(|c| cdp::SnapshotChange {
                 range: Some(cdp::AddressRange {
-                    space: space_id(space).into(),
+                    space: space.id().into(),
                     address: c.offset as u64,
                     length: c.length as u64,
                 }),

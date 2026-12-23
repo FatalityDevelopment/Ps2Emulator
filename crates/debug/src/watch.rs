@@ -96,7 +96,7 @@ pub struct WatchHit {
 
 /// Matches one instruction's accesses against the watchpoints.
 pub(crate) struct WatchObserver<'a> {
-    pub(crate) watches: &'a mut [Watchpoint],
+    pub(crate) watches: &'a [Watchpoint],
     pub(crate) pc: u32,
     pub(crate) hits: &'a mut Vec<WatchHit>,
 }
@@ -104,7 +104,7 @@ pub(crate) struct WatchObserver<'a> {
 impl WatchObserver<'_> {
     fn access(&mut self, address: u32, size: u8, write: bool, value: u128) {
         let end = address.saturating_add(u32::from(size));
-        for watch in self.watches.iter_mut().filter(|w| w.enabled) {
+        for watch in self.watches.iter().filter(|w| w.enabled) {
             let overlaps = address < watch.bus_range.end && watch.bus_range.start < end;
             if !overlaps || !watch.spec.kind.covers(write) {
                 continue;
@@ -113,7 +113,7 @@ impl WatchObserver<'_> {
             if watch.spec.value.is_some_and(|v| v & mask != value) {
                 continue;
             }
-            watch.hits = watch.hits.saturating_add(1);
+            // Counted once its rule holds (`Debugger::take_hits`).
             self.hits.push(WatchHit {
                 id: watch.id,
                 pc: self.pc,

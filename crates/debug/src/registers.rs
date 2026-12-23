@@ -3,6 +3,28 @@
 
 use ps2_system::System;
 
+use crate::Processor;
+
+/// MIPS general-purpose register names, `r0` to `r31`.
+pub const GPR_NAMES: [&str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
+    "ra",
+];
+
+/// R5900 COP0 register names; reserved ones are empty.
+pub const EE_COP0_NAMES: [&str; 32] = [
+    "index", "random", "entrylo0", "entrylo1", "context", "pagemask", "wired", "", "badvaddr",
+    "count", "entryhi", "compare", "status", "cause", "epc", "prid", "config", "", "", "", "", "",
+    "", "badpaddr", "debug", "perf", "", "", "taglo", "taghi", "errorepc", "",
+];
+
+/// R3000A (IOP) COP0 register names; reserved ones are empty.
+pub const IOP_COP0_NAMES: [&str; 32] = [
+    "", "", "", "bpc", "", "bda", "jumpdest", "dcic", "badvaddr", "bdam", "", "bpcm", "sr",
+    "cause", "epc", "prid", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+];
+
 /// Every EE register a debugger shows, captured at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EeRegisters {
@@ -163,4 +185,70 @@ pub fn set_register(
         Register::IopCop0(i) => system.iop.cop0_mut().write(index(i, 32)?, value as u32),
     }
     Ok(())
+}
+
+/// The register of `cpu` a debugger calls `name`: a general-purpose one by
+/// name or number (`a0`, `r4`, `s8`), `pc`, a COP0 one by name, and the EE's
+/// `hi`, `lo`, FPU (`f12`, `fcr31`) and VU0 integer (`vi01`) registers.
+pub fn find(cpu: Processor, name: &str) -> Option<Register> {
+    let numbered = |prefix: &str, count: u8| {
+        let digits = name.strip_prefix(prefix)?;
+        // No signs, as `parse` would take, nor other spellings of a number.
+        (!digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digits.parse().ok())?
+            .filter(|&n: &u8| n < count)
+    };
+    let named = |names: &[&str; 32]| {
+        names.iter().position(|&n| !n.is_empty() && n == name).map(|n| n as u8)
+    };
+    let gpr = match name {
+        "s8" => Some(30),
+        _ => named(&GPR_NAMES).or_else(|| numbered("r", 32)),
+    };
+    match cpu {
+        Processor::Ee => match name {
+            "pc" => Some(Register::EePc),
+            "hi" => Some(Register::EeHi),
+            "lo" => Some(Register::EeLo),
+            "fcr31" => Some(Register::EeFcr31),
+            _ => gpr
+                .map(Register::EeGpr)
+                .or_else(|| numbered("f", 32).map(Register::EeFpr))
+                .or_else(|| numbered("vi", 16).map(Register::Vu0Vi))
+                .or_else(|| named(&EE_COP0_NAMES).map(Register::EeCop0)),
+        },
+        Processor::Iop => match name {
+            "pc" => Some(Register::IopPc),
+            _ => {
+                gpr.map(Register::IopGpr).or_else(|| named(&IOP_COP0_NAMES).map(Register::IopCop0))
+            }
+        },
+    }
+}
+
+/// `register`'s value as conditions compare it: unsigned, and of the EE's
+/// 128-bit registers the low 64 bits. The EE keeps 32-bit values
+/// sign-extended; those are taken as the 32 bits they are, so that
+/// `a0 == 0x80100000` holds where the debugger shows `80100000`.
+pub fn value(system: &System, register: Register) -> i64 {
+    let ee = &system.ee;
+    let word = |v: u128| {
+        let v = v as i64;
+        if v == i64::from(v as i32) { i64::from(v as u32) } else { v }
+    };
+    match register {
+        Register::EePc => i64::from(ee.pc()),
+        Register::EeGpr(i) => word(ee.gpr(usize::from(i))),
+        Register::EeHi => word(ee.hi()),
+        Register::EeLo => word(ee.lo()),
+        Register::EeCop0(i) => i64::from(ee.cop0().read(usize::from(i))),
+        Register::EeFpr(i) => i64::from(ee.fpu().reg(usize::from(i))),
+        Register::EeFcr31 => i64::from(ee.fpu().control(31)),
+        // Wider than a condition compares: the x field.
+        Register::Vu0Vf(i) => i64::from(system.bus.vu0.vf[usize::from(i)][0]),
+        Register::Vu0Vi(i) => i64::from(system.bus.vu0.vi[usize::from(i)]),
+        Register::IopPc => i64::from(system.iop.pc()),
+        Register::IopGpr(i) => i64::from(system.iop.gpr(usize::from(i))),
+        Register::IopCop0(i) => i64::from(system.iop.cop0().read(usize::from(i))),
+    }
 }

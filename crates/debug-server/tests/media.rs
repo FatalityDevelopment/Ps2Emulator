@@ -77,3 +77,48 @@ async fn console_text_printed_before_subscribing_is_in_the_backlog() {
     let mut stream = media.console(ConsoleRequest { backlog: false }).await.unwrap().into_inner();
     assert!(tokio::time::timeout(Duration::from_millis(200), stream.next()).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_hears_what_the_spu2_plays() {
+    use ps2_debug_server::cdp_proto::{AudioRequest, media_client::MediaClient};
+
+    let emulator = Emulator::start_with(false, |system| {
+        let spu2 = &mut system.bus.spu2;
+        // One block of a square wave at word 0x5000, repeated for ever.
+        spu2.write(0x1aa, 0x5000);
+        for word in [0x0700, 0x4444, 0x4444, 0x4444, 0xcc44, 0xcccc, 0xcccc, 0xcccc] {
+            spu2.write(0x1ac, word);
+        }
+        // Core 1's voice 0: volumes, pitch, envelope, address; the master
+        // volumes; key on.
+        for (at, value) in [
+            (0x400, 0x3fff),
+            (0x402, 0x3fff),
+            (0x404, 0x1000),
+            (0x406, 0x00ff),
+            (0x408, 0x1fc0),
+            (0x5c2, 0x5000),
+            (0x788, 0x3fff),
+            (0x78a, 0x3fff),
+            (0x5a0, 1),
+        ] {
+            spu2.write(at, value);
+        }
+    });
+    let mut media = MediaClient::connect(emulator.url()).await.unwrap();
+    let mut chunks = media.audio(AudioRequest {}).await.unwrap().into_inner();
+    let mut loudest = 0;
+    for _ in 0..4 {
+        let chunk = tokio::time::timeout(Duration::from_secs(20), chunks.next())
+            .await
+            .expect("sound within the time")
+            .unwrap()
+            .unwrap();
+        assert_eq!((chunk.sample_rate, chunk.channels, chunk.pcm.len() % 4), (48_000, 2, 0));
+        // At most a field of samples.
+        assert!((1..=4 * 1000).contains(&chunk.pcm.len()), "{}", chunk.pcm.len());
+        let samples = chunk.pcm.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]));
+        loudest = loudest.max(samples.map(i16::unsigned_abs).max().unwrap());
+    }
+    assert!(loudest > 0x3000, "{loudest:#x}");
+}

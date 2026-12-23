@@ -38,6 +38,8 @@ pub enum Event {
         /// The processor that stopped (the IOP for its breakpoints and
         /// watches; the EE otherwise).
         cpu: Processor,
+        /// Why a condition could not be evaluated; else empty.
+        message: String,
     },
     /// Execution resumed.
     Resumed,
@@ -49,9 +51,16 @@ pub enum Event {
         pc: u32,
         /// The processor.
         cpu: Processor,
+        /// What its [`crate::Rule`] says (empty without one).
+        message: String,
     },
     /// A watchpoint with [`crate::Action::Log`] matched.
-    WatchLogged(WatchHit),
+    WatchLogged {
+        /// The access.
+        hit: WatchHit,
+        /// What its [`crate::Rule`] says (empty without one).
+        message: String,
+    },
 }
 
 /// An event and its place in the sequence of all events.
