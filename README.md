@@ -47,6 +47,7 @@ ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
 ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
 ps2 bench [--steps N]                            # interpreter throughput (MIPS)
 ps2 bench-gs [--steps FRAMES]                    # GS rasterizer throughput (ns/pixel)
+ps2 bench-math [--steps N]                       # EE maths (COP2, FPU, MMI, divides) throughput (MIPS)
 ps2 bench-vu [--steps RUNS]                      # VU micro-mode throughput (ns/instruction pair)
 ```
 
