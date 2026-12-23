@@ -159,12 +159,14 @@ pub struct Breakpoint {
 }
 
 impl Breakpoint {
-    /// Counts a visit (the breakpoint's address was reached) and tells
-    /// whether it fires.
-    pub(crate) fn visit(&mut self, system: &mut System) -> bool {
-        if !self.enabled || !self.spec.condition.is_none_or(|c| c.holds(system)) {
-            return false;
-        }
+    /// Whether a visit (its address was reached) counts, its [`crate::Rule`]
+    /// aside.
+    pub(crate) fn applies(&self, system: &mut System) -> bool {
+        self.enabled && self.spec.condition.is_none_or(|c| c.holds(system))
+    }
+
+    /// Counts a visit and tells whether it fires.
+    pub(crate) fn count(&mut self) -> bool {
         self.hits = self.hits.saturating_add(1);
         self.hits >= self.spec.hit_count
     }

@@ -109,9 +109,10 @@ const SERVICES: [&str; 19] = [
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols are listed
 /// and looked up here; pushing them stays in `ps2debug.v1`.
-const CAPABILITIES: [&str; 26] = [
+const CAPABILITIES: [&str; 28] = [
     "breakpoints.exec",
     "breakpoints.memory",
+    "breakpoints.condition",
     "breakpoints.log",
     "execution.step-over",
     "execution.step-out",
@@ -136,6 +137,7 @@ const CAPABILITIES: [&str; 26] = [
     "threads",
     "call-stack",
     "trace.access",
+    "trace.execution",
 ];
 
 /// The cheat format the patch engine applies: PS2 raw (decrypted) codes.
@@ -302,15 +304,15 @@ fn event_from_ps2(event: proto::Event) -> Option<event::Kind> {
             breakpoint_id: u64::from(logged.id),
             cpu: if logged.iop { IOP } else { EE }.into(),
             pc: u64::from(logged.pc),
-            message: String::new(),
+            message: logged.message,
             access: None,
         }),
         Kind::WatchLogged(hit) => event::Kind::BreakpointLogged(cdp::BreakpointLogged {
             breakpoint_id: u64::from(hit.id),
             cpu: if hit.iop { IOP } else { EE }.into(),
             pc: u64::from(hit.pc),
-            message: String::new(),
             access: Some(access_from_ps2(&hit)),
+            message: hit.message,
         }),
     })
 }
@@ -372,10 +374,12 @@ fn paused_from_ps2(paused: &proto::Paused) -> cdp::PauseInfo {
         reason: reason.into(),
         cpu: cpu.into(),
         pcs: [(cpu.into(), u64::from(paused.pc))].into(),
-        breakpoint_id: (reason == cdp::PauseReason::Breakpoint)
-            .then_some(u64::from(paused.breakpoint)),
+        breakpoint_id: match reason {
+            cdp::PauseReason::Breakpoint => Some(u64::from(paused.breakpoint)),
+            _ => paused.watch.as_ref().map(|hit| u64::from(hit.id)),
+        },
         access: paused.watch.as_ref().map(access_from_ps2),
-        message: paused.error.clone(),
+        message: if paused.error.is_empty() { &paused.message } else { &paused.error }.clone(),
     }
 }
 

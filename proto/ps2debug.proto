@@ -107,6 +107,8 @@ message WatchHit {
   Action action = 7;
   // The IOP made the access: `pc` is the IOP's, `address` IOP physical.
   bool iop = 8;
+  // What a logged hit says (a log message set through consoledbg.v1).
+  string message = 9;
 }
 
 message Paused {
@@ -132,6 +134,9 @@ message Paused {
   string error = 6;
   // The IOP stopped (its breakpoint or watch): `pc` is the IOP's.
   bool iop = 7;
+  // Why the breakpoint's or watchpoint's condition could not be evaluated
+  // (it then stops all the same).
+  string message = 8;
 }
 
 message BreakpointLogged {
@@ -139,6 +144,8 @@ message BreakpointLogged {
   uint32 pc = 2;
   // An IOP breakpoint: `pc` is the IOP's.
   bool iop = 3;
+  // What it says (a log message set through consoledbg.v1).
+  string message = 4;
 }
 
 message Event {

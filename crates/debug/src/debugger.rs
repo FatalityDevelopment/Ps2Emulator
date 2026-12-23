@@ -26,6 +26,7 @@ use crate::{
     Processor, StopReason, WatchHit, WatchSpec, Watchpoint,
     breakpoint::{Action, is_call},
     iop_owner::IopOwners,
+    rule::{Rule, Scope},
     space,
     trace::{Trace, TraceId, TraceObserver, TraceSpec},
     watch::WatchObserver,
@@ -57,11 +58,82 @@ impl std::fmt::Display for DebugError {
 
 impl std::error::Error for DebugError {}
 
+/// A reason to pause, with a note on it (see [`Event::Paused`]).
+#[derive(Debug)]
+struct Stop {
+    reason: StopReason,
+    message: String,
+}
+
+impl From<StopReason> for Stop {
+    fn from(reason: StopReason) -> Self {
+        Self { reason, message: String::new() }
+    }
+}
+
+/// Whether a hit of `id` counts under its rule, with the rule's note.
+fn allowed(
+    rules: &BTreeMap<PointId, Rule>,
+    id: PointId,
+    system: &mut System,
+    cpu: Processor,
+    hit: Option<WatchHit>,
+) -> Option<String> {
+    match rules.get(&id) {
+        Some(rule) => rule.holds(&mut Scope { system, cpu, hit }),
+        None => Some(String::new()),
+    }
+}
+
+/// Counts a watchpoint's hit if its rule lets it, logging it or giving the
+/// reason to stop.
+fn weigh_hit(
+    watch: &mut Watchpoint,
+    rules: &BTreeMap<PointId, Rule>,
+    events: &mut EventQueue,
+    system: &mut System,
+    hit: WatchHit,
+) -> Option<Stop> {
+    let note = allowed(rules, watch.id, system, watch.cpu, Some(hit))?;
+    watch.hits = watch.hits.saturating_add(1);
+    if rules.get(&watch.id).is_some_and(|r| watch.hits < r.hit_count) {
+        return None;
+    }
+    match hit.action {
+        Action::Break => Some(Stop { reason: StopReason::Watchpoint(hit), message: note }),
+        Action::Log => {
+            let message = logged(rules, watch.id, system, watch.cpu, Some(hit), note);
+            events.push(Event::WatchLogged { hit, message });
+            None
+        }
+    }
+}
+
+/// What a logged hit of `id` says: its rule's message, after `note`.
+fn logged(
+    rules: &BTreeMap<PointId, Rule>,
+    id: PointId,
+    system: &mut System,
+    cpu: Processor,
+    hit: Option<WatchHit>,
+    note: String,
+) -> String {
+    let message =
+        rules.get(&id).map(|r| r.message(&mut Scope { system, cpu, hit })).unwrap_or_default();
+    match (note.is_empty(), message.is_empty()) {
+        (true, _) => message,
+        (_, true) => note,
+        _ => format!("{message} ({note})"),
+    }
+}
+
 /// Debugger state for one emulated system.
 #[derive(Debug)]
 pub struct Debugger {
     paused: bool,
     breakpoints: BTreeMap<PointId, Breakpoint>,
+    /// Conditions and log messages of breakpoints and watchpoints.
+    rules: BTreeMap<PointId, Rule>,
     /// Breakpoints by the physical address of their instruction.
     by_address: BTreeMap<u32, Vec<PointId>>,
     /// IOP breakpoints by the physical address of their instruction.
@@ -111,6 +183,7 @@ impl Debugger {
         Self {
             paused: false,
             breakpoints: BTreeMap::new(),
+            rules: BTreeMap::new(),
             by_address: BTreeMap::new(),
             iop_by_address: BTreeMap::new(),
             iop_watches: Vec::new(),
@@ -193,18 +266,20 @@ impl Debugger {
         }
     }
 
-    fn stop(&mut self, system: &System, reason: StopReason) {
+    fn stop(&mut self, system: &System, stop: impl Into<Stop>) {
+        self.pause_at(stop.into(), system.ee.pc(), Processor::Ee);
+    }
+
+    fn pause_at(&mut self, Stop { reason, message }: Stop, pc: u32, cpu: Processor) {
         self.paused = true;
         self.advance = None;
-        self.events.push(Event::Paused { reason, pc: system.ee.pc(), cpu: Processor::Ee });
+        self.events.push(Event::Paused { reason, pc, cpu, message });
     }
 
     /// Pauses for the IOP, stopped at `pc`.
-    fn stop_iop(&mut self, reason: StopReason, pc: u32) {
+    fn stop_iop(&mut self, stop: Stop, pc: u32) {
         self.iop_stopped = true;
-        self.paused = true;
-        self.advance = None;
-        self.events.push(Event::Paused { reason, pc, cpu: Processor::Iop });
+        self.pause_at(stop, pc, Processor::Iop);
     }
 
     /// Hands the IOP's breakpoints and watches to the system.
@@ -232,7 +307,7 @@ impl Debugger {
 
     /// Whether the IOP stopped at one of its breakpoints or watches, as a
     /// reason to pause (log actions are recorded and the IOP let go).
-    fn check_iop(&mut self, system: &mut System) -> Option<(StopReason, u32)> {
+    fn check_iop(&mut self, system: &mut System) -> Option<(Stop, u32)> {
         let stop = system.iop_stop()?;
         let reason = match stop {
             IopStop::Breakpoint { pc } => {
@@ -242,17 +317,22 @@ impl Debugger {
                     if !breakpoint.enabled {
                         continue;
                     }
-                    breakpoint.hits = breakpoint.hits.saturating_add(1);
-                    if breakpoint.hits < breakpoint.spec.hit_count {
+                    let cpu = Processor::Iop;
+                    let Some(note) = allowed(&self.rules, id, system, cpu, None) else { continue };
+                    if !breakpoint.count() {
                         continue;
                     }
                     match breakpoint.spec.action {
-                        Action::Break => reason = reason.or(Some(StopReason::Breakpoint(id))),
-                        Action::Log => self.events.push(Event::BreakpointLogged {
-                            id,
-                            pc,
-                            cpu: Processor::Iop,
-                        }),
+                        Action::Break => {
+                            reason = reason.or(Some(Stop {
+                                reason: StopReason::Breakpoint(id),
+                                message: note,
+                            }));
+                        }
+                        Action::Log => {
+                            let message = logged(&self.rules, id, system, cpu, None, note);
+                            self.events.push(Event::BreakpointLogged { id, pc, cpu, message });
+                        }
                     }
                 }
                 reason.map(|r| (r, pc))
@@ -273,7 +353,6 @@ impl Debugger {
                     {
                         continue;
                     }
-                    watch.hits = watch.hits.saturating_add(1);
                     let hit = WatchHit {
                         id: watch.id,
                         pc,
@@ -284,10 +363,8 @@ impl Debugger {
                         value: u128::from(value),
                         action: watch.spec.action,
                     };
-                    match watch.spec.action {
-                        Action::Break => reason = reason.or(Some(StopReason::Watchpoint(hit))),
-                        Action::Log => self.events.push(Event::WatchLogged(hit)),
-                    }
+                    let stop = weigh_hit(watch, &self.rules, &mut self.events, system, hit);
+                    reason = reason.or(stop);
                 }
                 reason.map(|r| (r, pc))
             }
@@ -393,26 +470,32 @@ impl Debugger {
 
     /// Whether execution stops before the instruction at physical `key`;
     /// logs breakpoints with [`Action::Log`] on the way.
-    fn check_breakpoints(&mut self, system: &mut System, key: u32) -> Option<StopReason> {
+    fn check_breakpoints(&mut self, system: &mut System, key: u32) -> Option<Stop> {
         if self.run_to.remove(&key) {
             self.run_to.clear();
-            return Some(StopReason::RunTo);
+            return Some(StopReason::RunTo.into());
         }
         let ids = self.by_address.get(&key)?;
         let mut stop = None;
         for id in ids {
             let breakpoint = self.breakpoints.get_mut(id).expect("indexed breakpoints exist");
-            if !breakpoint.visit(system) {
+            if !breakpoint.applies(system) {
+                continue;
+            }
+            let cpu = Processor::Ee;
+            let Some(note) = allowed(&self.rules, *id, system, cpu, None) else { continue };
+            if !breakpoint.count() {
                 continue;
             }
             match breakpoint.spec.action {
-                Action::Break => stop = stop.or(Some(StopReason::Breakpoint(*id))),
+                Action::Break => {
+                    stop =
+                        stop.or(Some(Stop { reason: StopReason::Breakpoint(*id), message: note }));
+                }
                 Action::Log => {
-                    self.events.push(Event::BreakpointLogged {
-                        id: *id,
-                        pc: system.ee.pc(),
-                        cpu: Processor::Ee,
-                    });
+                    let message = logged(&self.rules, *id, system, cpu, None, note);
+                    let pc = system.ee.pc();
+                    self.events.push(Event::BreakpointLogged { id: *id, pc, cpu, message });
                 }
             }
         }
@@ -422,7 +505,7 @@ impl Debugger {
     /// Executes one instruction, watching its accesses if watchpoints
     /// exist. Logged hits become events; the first breaking hit is
     /// returned.
-    fn step_one(&mut self, system: &mut System) -> Result<Option<StopReason>, EeError> {
+    fn step_one(&mut self, system: &mut System) -> Result<Option<Stop>, EeError> {
         if self.traces.values().any(|(_, t)| t.needs_ee_steps()) {
             return self.step_traced(system);
         }
@@ -431,39 +514,42 @@ impl Debugger {
         }
         let mut hits = std::mem::take(&mut self.hits);
         let mut observer =
-            WatchObserver { watches: &mut self.watches, pc: system.ee.pc(), hits: &mut hits };
+            WatchObserver { watches: &self.watches, pc: system.ee.pc(), hits: &mut hits };
         let result = system.step_observed(&mut observer);
-        let stop = self.take_hits(&mut hits);
+        let stop = self.take_hits(system, &mut hits);
         self.hits = hits;
         result.map(|()| stop)
     }
 
-    /// Turns watch hits into events; the first breaking one is returned.
-    fn take_hits(&mut self, hits: &mut Vec<WatchHit>) -> Option<StopReason> {
+    /// Weighs watch hits: those that count become events or stop execution;
+    /// the first breaking one is returned.
+    fn take_hits(&mut self, system: &mut System, hits: &mut Vec<WatchHit>) -> Option<Stop> {
         let mut stop = None;
         for hit in hits.drain(..) {
-            match hit.action {
-                Action::Break => stop = stop.or(Some(StopReason::Watchpoint(hit))),
-                Action::Log => self.events.push(Event::WatchLogged(hit)),
-            }
+            let Some(watch) = self.watches.iter_mut().find(|w| w.id == hit.id) else { continue };
+            stop = stop.or(weigh_hit(watch, &self.rules, &mut self.events, system, hit));
         }
         stop
     }
 
     /// [`Debugger::step_one`] with traces armed: each sees the instruction
     /// before it runs, the accesses it logs, and where execution went.
-    fn step_traced(&mut self, system: &mut System) -> Result<Option<StopReason>, EeError> {
+    fn step_traced(&mut self, system: &mut System) -> Result<Option<Stop>, EeError> {
         let pc = system.ee.pc();
         let key = code_key(system, pc);
-        let word = system.ee.debug_read32(&mut system.bus, pc);
         for (_, trace) in self.traces.values_mut() {
             trace.before(pc, key);
         }
         let observe =
             !self.watches.is_empty() || self.traces.values().any(|(_, t)| t.watches_accesses());
+        if !observe && !self.traces.values().any(|(_, t)| t.follows_flow()) {
+            // Only which instructions run: seen before each.
+            return system.step().map(|()| None);
+        }
+        let word = system.ee.debug_read32(&mut system.bus, pc);
         let mut hits = std::mem::take(&mut self.hits);
         let result = if observe {
-            let inner = WatchObserver { watches: &mut self.watches, pc, hits: &mut hits };
+            let inner = WatchObserver { watches: &self.watches, pc, hits: &mut hits };
             let traces =
                 self.traces.values_mut().map(|(_, t)| t).filter(|t| t.watches_accesses()).collect();
             let fetch = system.ee.physical_address(pc);
@@ -472,7 +558,7 @@ impl Debugger {
         } else {
             system.step()
         };
-        let stop = self.take_hits(&mut hits);
+        let stop = self.take_hits(system, &mut hits);
         self.hits = hits;
         let (taken, now) = (system.ee.in_branch_delay(), system.ee.pc());
         for (_, trace) in self.traces.values_mut() {
@@ -487,7 +573,7 @@ impl Debugger {
         if !self.paused {
             return Err(DebugError::NotPaused);
         }
-        let mut reason = StopReason::Step;
+        let mut reason = Stop::from(StopReason::Step);
         for first in [true, false] {
             if !first && !system.ee.in_branch_delay() {
                 break;
@@ -499,7 +585,7 @@ impl Debugger {
                     break;
                 }
                 Err(e) => {
-                    reason = StopReason::Error(e);
+                    reason = StopReason::Error(e).into();
                     break;
                 }
             }
@@ -622,8 +708,29 @@ impl Debugger {
         Ok(id)
     }
 
+    /// Gives a breakpoint or watchpoint a condition and a log message (the
+    /// default [`Rule`] takes them away). The rule is made for the point's
+    /// processor and kind.
+    pub fn set_rule(&mut self, id: PointId, rule: Rule) -> Result<(), DebugError> {
+        if !self.breakpoints.contains_key(&id) && !self.watchpoints().any(|w| w.id == id) {
+            return Err(DebugError::NoSuchPoint(id));
+        }
+        if rule == Rule::default() {
+            self.rules.remove(&id);
+        } else {
+            self.rules.insert(id, rule);
+        }
+        Ok(())
+    }
+
+    /// A breakpoint's or watchpoint's rule, if it has one.
+    pub fn rule(&self, id: PointId) -> Option<&Rule> {
+        self.rules.get(&id)
+    }
+
     /// Removes a breakpoint or watchpoint.
     pub fn remove(&mut self, system: &System, id: PointId) -> Result<(), DebugError> {
+        self.rules.remove(&id);
         if let Some(breakpoint) = self.breakpoints.remove(&id) {
             let (index, key) = match breakpoint.spec.cpu {
                 Processor::Ee => (&mut self.by_address, code_key(system, breakpoint.spec.address)),

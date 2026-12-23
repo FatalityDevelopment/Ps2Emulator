@@ -2,7 +2,10 @@
 //! its memory spaces, the screen and the controller ports.
 
 use ps2_analysis::hardware::{self, Access};
-use ps2_debug::{AddressSpace, EeRegisters, IopRegisters, Register as Engine};
+use ps2_debug::{
+    AddressSpace, EeRegisters, IopRegisters, Register as Engine,
+    registers::{EE_COP0_NAMES, GPR_NAMES, IOP_COP0_NAMES},
+};
 use ps2_system::System;
 
 use crate::cdp_proto::{
@@ -15,37 +18,17 @@ use crate::cdp_proto::{
 pub(crate) const EE: &str = "ee";
 pub(crate) const IOP: &str = "iop";
 
-/// MIPS general-purpose register names, as the ids of `r0`-`r31`.
-pub(crate) const GPR: [&str; 32] = [
-    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
-    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
-    "ra",
-];
-
-/// R5900 COP0 register names; reserved ones are named by number.
-const EE_COP0: [&str; 32] = [
-    "index", "random", "entrylo0", "entrylo1", "context", "pagemask", "wired", "", "badvaddr",
-    "count", "entryhi", "compare", "status", "cause", "epc", "prid", "config", "", "", "", "", "",
-    "", "badpaddr", "debug", "perf", "", "", "taglo", "taghi", "errorepc", "",
-];
-
-/// R3000A (IOP) COP0 register names.
-const IOP_COP0: [&str; 32] = [
-    "", "", "", "bpc", "", "bda", "jumpdest", "dcic", "badvaddr", "bdam", "", "bpcm", "sr",
-    "cause", "epc", "prid", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
-];
-
 /// A COP0 register's id: its name, or `cop0-<n>` when reserved.
 pub(crate) fn cop0_id(names: &[&str; 32], n: usize) -> String {
     if names[n].is_empty() { format!("cop0-{n}") } else { names[n].to_owned() }
 }
 
 pub(crate) fn ee_cop0_id(n: usize) -> String {
-    cop0_id(&EE_COP0, n)
+    cop0_id(&EE_COP0_NAMES, n)
 }
 
 pub(crate) fn iop_cop0_id(n: usize) -> String {
-    cop0_id(&IOP_COP0, n)
+    cop0_id(&IOP_COP0_NAMES, n)
 }
 
 fn register(
@@ -71,7 +54,8 @@ fn group(id: &str, name: &str, registers: Vec<Register>) -> RegisterGroup {
 }
 
 fn gprs(bits: u32) -> Vec<Register> {
-    GPR.iter()
+    GPR_NAMES
+        .iter()
         .enumerate()
         .map(|(n, &name)| {
             let kind =
@@ -113,7 +97,7 @@ fn ee_groups() -> Vec<RegisterGroup> {
     vec![
         group("gpr", "General", gprs(128)),
         group("special", "PC, HI, LO, SA", special),
-        group("cop0", "COP0", cop0(&EE_COP0)),
+        group("cop0", "COP0", cop0(&EE_COP0_NAMES)),
         group("fpu", "FPU (COP1)", fpu),
         group("vu0", "VU0 (COP2)", vu0),
     ]
@@ -128,15 +112,16 @@ fn iop_groups() -> Vec<RegisterGroup> {
     vec![
         group("gpr", "General", gprs(32)),
         group("special", "PC, HI, LO", special),
-        group("cop0", "COP0", cop0(&IOP_COP0)),
+        group("cop0", "COP0", cop0(&IOP_COP0_NAMES)),
     ]
 }
 
 /// The CPU-scoped capabilities each CPU has. A CPU that lists capabilities has only those of the CPU-scoped
 /// ones: breakpoints, stepping and hints are the EE's; both CPUs disassemble.
-const EE_CAPABILITIES: [&str; 12] = [
+const EE_CAPABILITIES: [&str; 14] = [
     "breakpoints.exec",
     "breakpoints.memory",
+    "breakpoints.condition",
     "breakpoints.log",
     "execution.step-over",
     "execution.step-out",
@@ -147,10 +132,12 @@ const EE_CAPABILITIES: [&str; 12] = [
     "code.search",
     "threads",
     "call-stack",
+    "trace.execution",
 ];
-const IOP_CAPABILITIES: [&str; 8] = [
+const IOP_CAPABILITIES: [&str; 9] = [
     "breakpoints.exec",
     "breakpoints.memory",
+    "breakpoints.condition",
     "breakpoints.log",
     "code.disassemble",
     "code.assemble",
@@ -191,7 +178,7 @@ pub(crate) fn cpus() -> Vec<cdp::Cpu> {
             alternate_isas: Vec::new(),
             big_endian: false,
             address_bits: 32,
-            code_space: space_id(AddressSpace::EeVirtual).into(),
+            code_space: AddressSpace::EeVirtual.id().into(),
             register_groups: ee_groups(),
             independently_steppable: true,
             capabilities: EE_CAPABILITIES.iter().map(|&c| c.into()).collect(),
@@ -203,34 +190,12 @@ pub(crate) fn cpus() -> Vec<cdp::Cpu> {
             alternate_isas: Vec::new(),
             big_endian: false,
             address_bits: 32,
-            code_space: space_id(AddressSpace::IopRam).into(),
+            code_space: AddressSpace::IopRam.id().into(),
             register_groups: iop_groups(),
             independently_steppable: false,
             capabilities: IOP_CAPABILITIES.iter().map(|&c| c.into()).collect(),
         },
     ]
-}
-
-/// The CDP id of an address space.
-pub(crate) fn space_id(space: AddressSpace) -> &'static str {
-    match space {
-        AddressSpace::EeVirtual => "ee",
-        AddressSpace::EeRam => "ee-ram",
-        AddressSpace::Scratchpad => "scratchpad",
-        AddressSpace::Bios => "bios",
-        AddressSpace::IopRam => "iop-ram",
-        AddressSpace::Vu0Code => "vu0-code",
-        AddressSpace::Vu0Data => "vu0-data",
-        AddressSpace::Vu1Code => "vu1-code",
-        AddressSpace::Vu1Data => "vu1-data",
-        AddressSpace::GsLocal => "gs-vram",
-        AddressSpace::IopBus => "iop",
-    }
-}
-
-/// The address space a CDP id names.
-pub(crate) fn space_from_id(id: &str) -> Option<AddressSpace> {
-    AddressSpace::ALL.into_iter().find(|&space| space_id(space) == id)
 }
 
 fn space_name(space: AddressSpace) -> &'static str {
@@ -330,8 +295,7 @@ fn ee_hardware() -> Vec<Region> {
 fn iop_regions(system: &System) -> Vec<Region> {
     let ram = AddressSpace::IopRam.size(system);
     let bios = AddressSpace::Bios.size(system);
-    let mirror_of =
-        |of: AddressSpace| Some(cdp::Address { space: space_id(of).into(), address: 0 });
+    let mirror_of = |of: AddressSpace| Some(cdp::Address { space: of.id().into(), address: 0 });
     let memories = [
         Region {
             mirror_of: mirror_of(AddressSpace::IopRam),
@@ -369,7 +333,7 @@ fn ee_regions(system: &System) -> Vec<Region> {
     let scratchpad = AddressSpace::Scratchpad.size(system);
     let mirror =
         |id: &str, name: &str, start: u64, length: u64, view: &str, of: AddressSpace| Region {
-            mirror_of: Some(cdp::Address { space: space_id(of).into(), address: 0 }),
+            mirror_of: Some(cdp::Address { space: of.id().into(), address: 0 }),
             ..region(id, name, start, length, RegionKind::Mirror, view)
         };
     vec![
@@ -442,7 +406,7 @@ pub(crate) fn spaces(system: &System) -> Vec<MemorySpace> {
                 _ => (SpaceKind::Memory, vec![EE.into()], Vec::new()),
             };
             MemorySpace {
-                id: space_id(space).into(),
+                id: space.id().into(),
                 name: space_name(space).into(),
                 kind: kind.into(),
                 size: space.size(system),
@@ -568,7 +532,7 @@ pub(crate) fn ee_values(r: &EeRegisters) -> Vec<(String, cdp::Value)> {
         ("fcr31".into(), value(u128::from(r.fcr[1]), 32)),
         ("vu0-acc".into(), value(vector(r.vu0_acc), 128)),
     ];
-    out.extend(GPR.iter().zip(r.gpr).map(|(&name, v)| (name.to_owned(), value(v, 128))));
+    out.extend(GPR_NAMES.iter().zip(r.gpr).map(|(&name, v)| (name.to_owned(), value(v, 128))));
     out.extend(r.cop0.iter().enumerate().map(|(n, &v)| (ee_cop0_id(n), value(u128::from(v), 32))));
     out.extend(r.fpr.iter().enumerate().map(|(n, &v)| (format!("f{n}"), value(u128::from(v), 32))));
     out.extend(
@@ -587,14 +551,16 @@ pub(crate) fn iop_values(r: &IopRegisters) -> Vec<(String, cdp::Value)> {
         ("hi".into(), value(u128::from(r.hi), 32)),
         ("lo".into(), value(u128::from(r.lo), 32)),
     ];
-    out.extend(GPR.iter().zip(r.gpr).map(|(&name, v)| (name.to_owned(), value(u128::from(v), 32))));
+    out.extend(
+        GPR_NAMES.iter().zip(r.gpr).map(|(&name, v)| (name.to_owned(), value(u128::from(v), 32))),
+    );
     out.extend(r.cop0.iter().enumerate().map(|(n, &v)| (iop_cop0_id(n), value(u128::from(v), 32))));
     out
 }
 
 /// The register group each EE register id is in, for reading only some groups.
 pub(crate) fn ee_group_of(id: &str) -> &'static str {
-    if GPR.contains(&id) {
+    if GPR_NAMES.contains(&id) {
         "gpr"
     } else if matches!(id, "pc" | "hi" | "lo" | "sa") {
         "special"
@@ -609,7 +575,7 @@ pub(crate) fn ee_group_of(id: &str) -> &'static str {
 
 /// The IOP register group of an id.
 pub(crate) fn iop_group_of(id: &str) -> &'static str {
-    if GPR.contains(&id) {
+    if GPR_NAMES.contains(&id) {
         "gpr"
     } else if matches!(id, "pc" | "hi" | "lo") {
         "special"
@@ -623,7 +589,7 @@ pub(crate) fn engine_register(cpu: &str, id: &str) -> Option<Engine> {
     let index = |prefix: &str, max: usize| {
         id.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok()).filter(|&n| n < max)
     };
-    let gpr = GPR
+    let gpr = GPR_NAMES
         .iter()
         .position(|&name| name == id)
         .or_else(|| index("r", 32))
@@ -727,7 +693,7 @@ mod tests {
     #[test]
     fn describes_the_ee_hardware_registers() {
         let spaces = spaces(&system());
-        let ee = spaces.iter().find(|s| s.id == space_id(AddressSpace::EeVirtual)).unwrap();
+        let ee = spaces.iter().find(|s| s.id == AddressSpace::EeVirtual.id()).unwrap();
         let io = ee.regions.iter().find(|r| r.id == "ee-io").unwrap();
         let dmac = io.children.iter().find(|r| r.id == "dmac").unwrap();
         let stat = dmac.io_registers.iter().find(|r| r.name == "D_STAT").unwrap();
@@ -750,8 +716,8 @@ mod tests {
     #[test]
     fn space_ids_round_trip() {
         for space in AddressSpace::ALL {
-            assert_eq!(space_from_id(space_id(space)), Some(space));
+            assert_eq!(AddressSpace::from_id(space.id()), Some(space));
         }
-        assert_eq!(space_from_id("nope"), None);
+        assert_eq!(AddressSpace::from_id("nope"), None);
     }
 }

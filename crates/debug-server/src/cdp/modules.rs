@@ -10,10 +10,7 @@
 use ps2_debug::os::{self, Module};
 use tonic::{Request, Response};
 
-use super::{
-    Cdp, Reply,
-    describe::{IOP, space_id},
-};
+use super::{Cdp, Reply, describe::IOP};
 use crate::cdp_proto::{
     self as cdp, AddressRange, ListModulesReply, ListModulesRequest, ModuleSection,
     modules_server::Modules,
@@ -55,7 +52,7 @@ impl ModuleWatch {
 
 /// A module as CDP lists it: its sections in IOP RAM, one after another.
 fn to_wire(m: &Module) -> cdp::Module {
-    let space = space_id(AddressSpace::IopRam);
+    let space = AddressSpace::IopRam.id();
     let mut at = u64::from(m.text);
     let sections = [("text", m.text_size), ("data", m.data_size), ("bss", m.bss_size)]
         .into_iter()
