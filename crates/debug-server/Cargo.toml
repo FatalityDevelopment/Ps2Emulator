@@ -15,6 +15,7 @@ ps2-dev9 = { path = "../dev9" }
 ps2-net = { path = "../net" }
 ps2-ee = { path = "../ee" }
 ps2-sio2 = { path = "../sio2" }
+ps2-spu2 = { path = "../spu2" }
 ps2-system = { path = "../system" }
 prost = "0.14"
 regex = "1"

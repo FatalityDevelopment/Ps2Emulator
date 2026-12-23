@@ -109,7 +109,7 @@ const SERVICES: [&str; 19] = [
 /// Optional features this server implements (see the protocol's capabilities.md). Breakpoints and stepping
 /// hold for the EE only; each CPU's `capabilities` say which CPU-scoped ones it has. Symbols are listed
 /// and looked up here; pushing them stays in `ps2debug.v1`.
-const CAPABILITIES: [&str; 28] = [
+const CAPABILITIES: [&str; 29] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.condition",
@@ -124,6 +124,7 @@ const CAPABILITIES: [&str; 28] = [
     "code.hints",
     "code.search",
     "input.inject",
+    "media.audio",
     "cheats.native",
     "state.save",
     "state.load",

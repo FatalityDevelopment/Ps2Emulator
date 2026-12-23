@@ -2,7 +2,7 @@
 //! handlers (frames, pads, patches) and convert, so both protocols share
 //! one frame capture, one set of held pad input and one patch list.
 
-use tokio_stream::StreamExt;
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use tonic::{Request, Response, Status, Streaming};
 
 use super::{CHEAT_FORMAT, Cdp, Reply, Streamed, describe};
@@ -71,7 +71,10 @@ impl Media for Cdp {
     type AudioStream = Streamed<cdp::AudioChunk>;
 
     async fn audio(&self, _: Request<cdp::AudioRequest>) -> Reply<Self::AudioStream> {
-        Err(Status::unimplemented("audio streaming is not available yet"))
+        // A lagging client misses chunks: late sound is of no use.
+        let chunks = BroadcastStream::new(self.0.shared.audio.subscribe())
+            .filter_map(|chunk| chunk.ok().map(Ok));
+        Ok(Response::new(Box::pin(chunks)))
     }
 }
 
