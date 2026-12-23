@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ps2_jit::{Label, Op, Region, Temp, Width};
+use ps2_jit::{Label, LaneShiftKind, Lanes, Op, Region, Temp, Vector, Width};
 
 use super::{
     BRANCH_TARGET, BUDGET, CODE_LINE_SIZE, CODE_LINE_SLOTS, CODE_LINES, COP1_USABLE, DELAY_SLOT,
@@ -28,6 +28,10 @@ const E: Temp = Temp(4);
 /// Whether the block's branch is taken ([`Taken`]), kept across its delay
 /// slot.
 const TAKEN: Temp = Temp(5);
+/// The vectors packed (MMI) instructions work in: `rs`, `rt` and scratch.
+const S: Vector = Vector(0);
+const T: Vector = Vector(1);
+const X: Vector = Vector(2);
 /// The temporaries [`cache_registers`] uses.
 const CACHING: [Temp; 5] = [Temp(6), Temp(7), Temp(8), Temp(9), Temp(10)];
 
@@ -456,6 +460,9 @@ impl Builder {
                 // MULT, MULTU
                 0x18 => self.multiply(i, 0, true, false),
                 0x19 => self.multiply(i, 0, false, false),
+                // DIV, DIVU
+                0x1a => self.divide(i, 0, true),
+                0x1b => self.divide(i, 0, false),
                 // DSLLV, DSRLV, DSRAV
                 0x14 => {
                     self.shift_by(i, None, 0x3f, Op::ShiftLeftBy);
@@ -588,7 +595,10 @@ impl Builder {
                 0x19 => self.multiply(i, 1, false, false),
                 0x20 => self.multiply(i, 1, true, true),
                 0x21 => self.multiply(i, 1, false, true),
-                _ => return false,
+                // DIV1, DIVU1
+                0x1a => self.divide(i, 1, true),
+                0x1b => self.divide(i, 1, false),
+                _ => return self.packed(i),
             },
             0x1e => self.load_quad(i, exit),
             0x1f => self.store_quad(i, exit),
@@ -681,6 +691,214 @@ impl Builder {
         self.op(Op::SignExtend32(A));
         self.op(Op::Store(HI_SLOT + pipe, A));
         self.set(i.rd(), B);
+    }
+
+    /// `DIV`/`DIVU` on pipeline `pipe`: the quotient goes to its half of LO
+    /// and the remainder to that of HI, both sign-extended words.
+    ///
+    /// The quotient is that of the operands as `f64`s, truncated. That is
+    /// exact: two 32-bit integers divide either evenly or to at least
+    /// 2^-32 (relatively) short of the next integer, far more than `f64`
+    /// rounding moves the result. Nothing here can fault, unlike the
+    /// host's integer division.
+    fn divide(&mut self, i: Instruction, pipe: usize, signed: bool) {
+        let extend = if signed { Op::SignExtend32 } else { Op::ZeroExtend32 };
+        let (by_zero, done) = (self.label(), self.label());
+        self.get(A, i.rs());
+        self.op(extend(A));
+        self.get(B, i.rt());
+        self.op(extend(B));
+        self.op(Op::JumpIfZero(B, by_zero));
+        // C = the quotient, A = the remainder.
+        self.op(Op::Move(C, A));
+        self.op(Op::IntToFloat(C));
+        self.op(Op::Move(D, B));
+        self.op(Op::IntToFloat(D));
+        self.op(Op::FloatDiv(C, D));
+        self.op(Op::FloatToInt(C));
+        self.op(Op::Move(D, C));
+        self.op(Op::Mul(D, B));
+        self.op(Op::Sub(A, D));
+        self.op(Op::Jump(done));
+        // By zero: -1, or 1 for a negative dividend, which remains.
+        self.op(Op::Label(by_zero));
+        if signed {
+            self.op(Op::Move(C, A));
+            self.op(Op::ShiftRightArithmetic(C, 63));
+            self.op(Op::ShiftLeft(C, 1));
+            self.op(Op::XorImmediate(C, -1));
+        } else {
+            self.op(Op::Const(C, u64::MAX));
+        }
+        self.op(Op::Label(done));
+        self.op(Op::SignExtend32(C));
+        self.op(Op::Store(LO_SLOT + pipe, C));
+        self.op(Op::SignExtend32(A));
+        self.op(Op::Store(HI_SLOT + pipe, A));
+    }
+
+    /// The packed (128-bit) instructions of MMI that map onto a few vector
+    /// operations. Returns `false` for the others.
+    fn packed(&mut self, i: Instruction) -> bool {
+        use Lanes::*;
+        self.op(Op::LoadVector(S, 2 * i.rs()));
+        self.op(Op::LoadVector(T, 2 * i.rt()));
+        // `rs op rt`, and `rt op rs` for the interleaving instructions,
+        // whose even places are `rt`'s.
+        let st = |operation| Some((S, Op::Lanes(operation, S, T)));
+        let ts = |operation| Some((T, Op::Lanes(operation, T, S)));
+        let words = |order| Some((T, Op::Shuffle(T, T, order)));
+        let halves = |order| Some((T, Op::ShuffleHalves(T, T, order)));
+        let shift = |kind| Some((T, Op::LaneShift(kind, T, i.sa() as u8)));
+        let half_shift = |kind| Some((T, Op::HalfShift(kind, T, i.sa() as u8 & 0xf)));
+        // The vector holding the result, after the last operation.
+        let (result, last) = match (i.funct(), i.sa()) {
+            // MMI0
+            (0x08, sa) => match sa {
+                0x00 => st(Add),
+                0x01 => st(Sub),
+                0x02 => st(Greater),
+                0x04 => st(AddHalves),
+                0x05 => st(SubHalves),
+                0x06 => st(GreaterHalves),
+                0x07 => st(MaxHalves),
+                0x08 => st(AddBytes),
+                0x09 => st(SubBytes),
+                0x0a => st(GreaterBytes),
+                // PEXTLW
+                0x12 => ts(InterleaveLowWords),
+                // PPACW: the even words of each, side by side.
+                0x13 => {
+                    self.op(Op::Shuffle(S, S, 0b10_00));
+                    self.op(Op::Shuffle(T, T, 0b10_00));
+                    ts(InterleaveLowDoubles)
+                }
+                0x14 => st(AddHalvesSigned),
+                0x15 => st(SubHalvesSigned),
+                // PEXTLH
+                0x16 => ts(InterleaveLowHalves),
+                // PPACH: sign-extended, the low halves pack unchanged.
+                0x17 => {
+                    for vector in [S, T] {
+                        self.op(Op::LaneShift(LaneShiftKind::Left, vector, 16));
+                        self.op(Op::LaneShift(LaneShiftKind::RightArithmetic, vector, 16));
+                    }
+                    ts(PackWords)
+                }
+                0x18 => st(AddBytesSigned),
+                0x19 => st(SubBytesSigned),
+                // PEXTLB
+                0x1a => ts(InterleaveLowBytes),
+                // PPACB: zero-extended, the low bytes pack unchanged.
+                0x1b => {
+                    self.op(Op::Const(A, 0x00ff_00ff));
+                    self.op(Op::Splat(X, A));
+                    self.op(Op::Lanes(And, S, X));
+                    self.op(Op::Lanes(And, T, X));
+                    ts(PackBytesUnsigned)
+                }
+                // PMAXW
+                0x03 => self.select_greater(S, T),
+                _ => None,
+            },
+            // MMI1
+            (0x28, sa) => match sa {
+                0x02 => st(Equal),
+                // PMINW
+                0x03 => self.select_greater(T, S),
+                0x06 => st(EqualHalves),
+                0x07 => st(MinHalves),
+                0x0a => st(EqualBytes),
+                // PEXTUW
+                0x12 => ts(InterleaveHighWords),
+                0x14 => st(AddHalvesUnsigned),
+                0x15 => st(SubHalvesUnsigned),
+                // PEXTUH
+                0x16 => ts(InterleaveHighHalves),
+                0x18 => st(AddBytesUnsigned),
+                0x19 => st(SubBytesUnsigned),
+                // PEXTUB
+                0x1a => ts(InterleaveHighBytes),
+                _ => None,
+            },
+            // MMI2
+            (0x09, sa) => match sa {
+                // PMFHI, PMFLO
+                0x08 => Some((T, Op::LoadVector(T, HI_SLOT))),
+                0x09 => Some((T, Op::LoadVector(T, LO_SLOT))),
+                // PINTH: rt's lower halves and rs's upper ones.
+                0x0a => {
+                    self.op(Op::Shuffle(S, S, 0b11_10));
+                    ts(InterleaveLowHalves)
+                }
+                // PCPYLD
+                0x0e => ts(InterleaveLowDoubles),
+                0x12 => st(And),
+                0x13 => st(Xor),
+                // PEXEH, PREVH, PEXEW, PROT3W
+                0x1a => halves(0b11_00_01_10),
+                0x1b => halves(0b00_01_10_11),
+                0x1e => words(0b11_00_01_10),
+                0x1f => words(0b11_00_10_01),
+                _ => None,
+            },
+            // MMI3
+            (0x29, sa) => match sa {
+                // PMTHI, PMTLO
+                0x08 | 0x09 => {
+                    let slot = if sa == 0x08 { HI_SLOT } else { LO_SLOT };
+                    self.op(Op::StoreVector(slot, S));
+                    return true;
+                }
+                // PINTEH: the even halves of each.
+                0x0a => {
+                    self.op(Op::LaneShift(LaneShiftKind::Left, T, 16));
+                    self.op(Op::LaneShift(LaneShiftKind::Right, T, 16));
+                    self.op(Op::LaneShift(LaneShiftKind::Left, S, 16));
+                    st(Or)
+                }
+                // PCPYUD
+                0x0e => st(InterleaveHighDoubles),
+                0x12 => st(Or),
+                // PNOR
+                0x13 => {
+                    self.op(Op::Lanes(Or, S, T));
+                    self.op(Op::Lanes(Equal, X, X));
+                    Some((S, Op::Lanes(Xor, S, X)))
+                }
+                // PEXCH, PCPYH, PEXCW
+                0x1a => halves(0b11_01_10_00),
+                0x1b => halves(0),
+                0x1e => words(0b11_01_10_00),
+                _ => None,
+            },
+            // PSLLH, PSRLH, PSRAH, PSLLW, PSRLW, PSRAW
+            (0x34, _) => half_shift(LaneShiftKind::Left),
+            (0x36, _) => half_shift(LaneShiftKind::Right),
+            (0x37, _) => half_shift(LaneShiftKind::RightArithmetic),
+            (0x3c, _) => shift(LaneShiftKind::Left),
+            (0x3e, _) => shift(LaneShiftKind::Right),
+            (0x3f, _) => shift(LaneShiftKind::RightArithmetic),
+            _ => None,
+        }
+        .unzip();
+        let (Some(result), Some(last)) = (result, last) else { return false };
+        self.op(last);
+        if i.rd() != 0 {
+            self.op(Op::StoreVector(2 * i.rd(), result));
+        }
+        true
+    }
+
+    /// The words of `S` or `T` chosen by `S > T`: those of `greater` where
+    /// it holds, of `other` elsewhere (as [`Builder::packed`]'s result and
+    /// last operation).
+    fn select_greater(&mut self, greater: Vector, other: Vector) -> Option<(Vector, Op)> {
+        self.op(Op::MoveVector(X, S));
+        self.op(Op::Lanes(Lanes::Greater, X, T));
+        self.op(Op::Lanes(Lanes::And, greater, X));
+        self.op(Op::Lanes(Lanes::AndNot, X, other));
+        Some((greater, Op::Lanes(Lanes::Or, greater, X)))
     }
 
     /// Leaves through `exit` unless COP1 is usable (the interpreter then
@@ -872,6 +1090,38 @@ impl Builder {
         self.op(Op::Store(to, A));
     }
 
+    /// `DIV.S`. A zero divisor leaves through `exit` (it sets flags).
+    fn float_divide(&mut self, i: Instruction, exit: Label) {
+        self.require_exponent(fpr(i.ft()), exit);
+        self.set_fcr31(flag::I | flag::D, None);
+        self.float_operand(A, fpr(i.fs()));
+        self.float_operand(B, fpr(i.ft()));
+        self.op(Op::FloatDiv(A, B));
+        self.float_round(false);
+        self.op(Op::Store(fpr(i.fd()), A));
+    }
+
+    /// `SQRT.S`. Zeros and negative numbers leave through `exit`.
+    fn float_square_root(&mut self, i: Instruction, exit: Label) {
+        self.require_exponent(fpr(i.ft()), exit);
+        self.op(Op::JumpIfAnySet(A, SIGN, exit));
+        self.set_fcr31(flag::I | flag::D, None);
+        self.float_operand(A, fpr(i.ft()));
+        self.op(Op::FloatSqrt(A, A));
+        self.float_round(false);
+        self.op(Op::Store(fpr(i.fd()), A));
+    }
+
+    /// `A` = the PS2 float in `slot`; leaves through `exit` if its
+    /// exponent is zero (it reads as zero).
+    fn require_exponent(&mut self, slot: usize, exit: Label) {
+        let nonzero = self.label();
+        self.op(Op::Load(A, slot));
+        self.op(Op::JumpIfAnySet(A, 0x7f80_0000, nonzero));
+        self.op(Op::Jump(exit));
+        self.op(Op::Label(nonzero));
+    }
+
     fn cop1(&mut self, i: Instruction, exit: Label) -> bool {
         let (rt, fs, ft, fd) = (i.rt(), i.fs(), i.ft(), i.fd());
         self.require_cop1(exit);
@@ -914,6 +1164,9 @@ impl Builder {
                 0x00 => self.float_arithmetic(i, Op::FloatAdd, false, fpr(fd)),
                 0x01 => self.float_arithmetic(i, Op::FloatSub, false, fpr(fd)),
                 0x02 => self.float_arithmetic(i, Op::FloatMul, false, fpr(fd)),
+                // DIV.S, SQRT.S
+                0x03 => self.float_divide(i, exit),
+                0x04 => self.float_square_root(i, exit),
                 // ADDA.S, SUBA.S, MULA.S
                 0x18 => self.float_arithmetic(i, Op::FloatAdd, false, FPU_ACC),
                 0x19 => self.float_arithmetic(i, Op::FloatSub, false, FPU_ACC),
@@ -1339,6 +1592,9 @@ fn cache_registers(ops: Vec<Op>) -> Vec<Op> {
             Op::Store(slot, _) if slot < ARCH_SLOTS => {
                 *loaded_next = std::mem::replace(&mut next[slot], false);
             }
+            Op::StoreVector(slot, _) if slot + 1 < ARCH_SLOTS => {
+                (next[slot], next[slot + 1]) = (false, false);
+            }
             _ => {}
         }
     }
@@ -1400,8 +1656,16 @@ fn cache_registers(ops: Vec<Op>) -> Vec<Op> {
                     state[k] = None;
                 }
             }
-            // Lowering uses no vectors; they would span two slots.
-            Op::LoadVector(..) | Op::StoreVector(..) => return ops,
+            // Vectors work on the slots themselves (which every store
+            // reaches): one written makes the two it spans stale.
+            Op::StoreVector(slot, _) => {
+                for held in now.get_or_insert_default() {
+                    if held.is_some_and(|held| held == slot || held == slot + 1) {
+                        *held = None;
+                    }
+                }
+                out.push(op);
+            }
             _ => {
                 out.push(op);
                 if matches!(op, Op::Jump(_) | Op::Return(_) | Op::Link(_) | Op::Dispatch(_)) {

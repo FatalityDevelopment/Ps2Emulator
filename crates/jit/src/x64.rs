@@ -88,6 +88,60 @@ pub(crate) enum Packed {
     PackBytes,
     /// `pshufb` (SSSE3).
     ShuffleBytes,
+    /// `paddb`.
+    AddBytes,
+    /// `paddw`.
+    AddHalves,
+    /// `psubb`.
+    SubBytes,
+    /// `psubw`.
+    SubHalves,
+    /// `paddsb`.
+    AddBytesSigned,
+    /// `paddsw`.
+    AddHalvesSigned,
+    /// `psubsb`.
+    SubBytesSigned,
+    /// `psubsw`.
+    SubHalvesSigned,
+    /// `paddusb`.
+    AddBytesUnsigned,
+    /// `paddusw`.
+    AddHalvesUnsigned,
+    /// `psubusb`.
+    SubBytesUnsigned,
+    /// `psubusw`.
+    SubHalvesUnsigned,
+    /// `pcmpeqb`.
+    EqualBytes,
+    /// `pcmpeqw`.
+    EqualHalves,
+    /// `pcmpgtb`.
+    GreaterBytes,
+    /// `pcmpgtw`.
+    GreaterHalves,
+    /// `pmaxsw`.
+    MaxHalves,
+    /// `pminsw`.
+    MinHalves,
+    /// `packuswb`.
+    PackBytesUnsigned,
+    /// `punpcklbw`.
+    InterleaveLowBytes,
+    /// `punpcklwd`.
+    InterleaveLowHalves,
+    /// `punpckldq`.
+    InterleaveLowWords,
+    /// `punpcklqdq`.
+    InterleaveLowDoubles,
+    /// `punpckhbw`.
+    InterleaveHighBytes,
+    /// `punpckhwd`.
+    InterleaveHighHalves,
+    /// `punpckhdq`.
+    InterleaveHighWords,
+    /// `punpckhqdq`.
+    InterleaveHighDoubles,
 }
 
 impl Packed {
@@ -112,6 +166,33 @@ impl Packed {
             Self::PackWords => (Some(0x66), &[0x6b]),
             Self::PackBytes => (Some(0x66), &[0x63]),
             Self::ShuffleBytes => (Some(0x66), &[0x38, 0x00]),
+            Self::AddBytes => (Some(0x66), &[0xfc]),
+            Self::AddHalves => (Some(0x66), &[0xfd]),
+            Self::SubBytes => (Some(0x66), &[0xf8]),
+            Self::SubHalves => (Some(0x66), &[0xf9]),
+            Self::AddBytesSigned => (Some(0x66), &[0xec]),
+            Self::AddHalvesSigned => (Some(0x66), &[0xed]),
+            Self::SubBytesSigned => (Some(0x66), &[0xe8]),
+            Self::SubHalvesSigned => (Some(0x66), &[0xe9]),
+            Self::AddBytesUnsigned => (Some(0x66), &[0xdc]),
+            Self::AddHalvesUnsigned => (Some(0x66), &[0xdd]),
+            Self::SubBytesUnsigned => (Some(0x66), &[0xd8]),
+            Self::SubHalvesUnsigned => (Some(0x66), &[0xd9]),
+            Self::EqualBytes => (Some(0x66), &[0x74]),
+            Self::EqualHalves => (Some(0x66), &[0x75]),
+            Self::GreaterBytes => (Some(0x66), &[0x64]),
+            Self::GreaterHalves => (Some(0x66), &[0x65]),
+            Self::MaxHalves => (Some(0x66), &[0xee]),
+            Self::MinHalves => (Some(0x66), &[0xea]),
+            Self::PackBytesUnsigned => (Some(0x66), &[0x67]),
+            Self::InterleaveLowBytes => (Some(0x66), &[0x60]),
+            Self::InterleaveLowHalves => (Some(0x66), &[0x61]),
+            Self::InterleaveLowWords => (Some(0x66), &[0x62]),
+            Self::InterleaveLowDoubles => (Some(0x66), &[0x6c]),
+            Self::InterleaveHighBytes => (Some(0x66), &[0x68]),
+            Self::InterleaveHighHalves => (Some(0x66), &[0x69]),
+            Self::InterleaveHighWords => (Some(0x66), &[0x6a]),
+            Self::InterleaveHighDoubles => (Some(0x66), &[0x6d]),
         }
     }
 }
@@ -273,7 +354,7 @@ impl Assembler {
     }
 
     /// The scalar double operation `opcode` (`addsd` 0x58, `mulsd` 0x59,
-    /// `subsd` 0x5c) on `destination` and `source` as `f64` bit patterns,
+    /// `subsd` 0x5c, `divsd` 0x5e, `sqrtsd` 0x51 of `source` alone) on `destination` and `source` as `f64` bit patterns,
     /// through `xmm0` and `xmm1`: `movq xmm0, destination; movq xmm1,
     /// source; op xmm0, xmm1; movq destination, xmm0`.
     pub(crate) fn scalar_double(&mut self, opcode: u8, destination: Reg, source: Reg) {
@@ -285,6 +366,25 @@ impl Assembler {
         self.code.extend([0xf2, 0x0f, opcode, 0xc1]);
         // movq destination, xmm0
         self.code.extend([0x66, 0x48 | (d >> 3), 0x0f, 0x7e, 0xc0 | (d & 7)]);
+    }
+
+    /// `register` as an `i64` converted to `f64` bits, rounded to nearest,
+    /// through `xmm0`: `xorps xmm0, xmm0` (which breaks the dependency on
+    /// its old value); `cvtsi2sd xmm0, register; movq register, xmm0`.
+    pub(crate) fn double_from_integer(&mut self, register: Reg) {
+        let r = register as u8;
+        self.code.extend([0x0f, 0x57, 0xc0]);
+        self.code.extend([0xf2, 0x48 | (r >> 3), 0x0f, 0x2a, 0xc0 | (r & 7)]);
+        self.code.extend([0x66, 0x48 | (r >> 3), 0x0f, 0x7e, 0xc0 | (r & 7)]);
+    }
+
+    /// `register` as `f64` bits truncated to an `i64` (`1 << 63` if it does
+    /// not fit), through `xmm0`: `movq xmm0, register; cvttsd2si register,
+    /// xmm0`.
+    pub(crate) fn integer_from_double(&mut self, register: Reg) {
+        let r = register as u8;
+        self.code.extend([0x66, 0x48 | (r >> 3), 0x0f, 0x6e, 0xc0 | (r & 7)]);
+        self.code.extend([0xf2, 0x48 | ((r >> 3) << 2), 0x0f, 0x2c, 0xc0 | ((r & 7) << 3)]);
     }
 
     /// `mov destination, source`.
@@ -480,6 +580,23 @@ impl Assembler {
     pub(crate) fn lane_shift(&mut self, shift: LaneShift, register: Xmm, count: u8) {
         self.sse_registers(Some(0x66), &[0x72], shift as u8, register.0);
         self.code.push(count);
+    }
+
+    /// Shifts each 16-bit integer of `register` by `count` (< 16).
+    pub(crate) fn half_shift(&mut self, shift: LaneShift, register: Xmm, count: u8) {
+        self.sse_registers(Some(0x66), &[0x71], shift as u8, register.0);
+        self.code.push(count);
+    }
+
+    /// `pshuflw destination, source, order; pshufhw destination,
+    /// destination, order`: 16-bit integer `k` of each half of
+    /// `destination` is integer `(order >> 2k) & 3` of that half of
+    /// `source`.
+    pub(crate) fn shuffle_halves(&mut self, destination: Xmm, source: Xmm, order: u8) {
+        self.sse_registers(Some(0xf2), &[0x70], destination.0, source.0);
+        self.code.push(order);
+        self.sse_registers(Some(0xf3), &[0x70], destination.0, destination.0);
+        self.code.push(order);
     }
 
     /// `pshufd destination, source, order`: lane `k` of `destination` is
@@ -810,6 +927,36 @@ mod tests {
         assert_eq!(
             assemble(|a| a.packed(Packed::ShuffleBytes, x2, x3)),
             [0x66, 0x0f, 0x38, 0x00, 0xd3]
+        );
+    }
+
+    #[test]
+    fn integer_vector_and_conversion_encodings() {
+        let (x2, x3, x11) = (Xmm(2), Xmm(3), Xmm(11));
+        // paddw xmm2, xmm3 / punpckhqdq xmm11, xmm2 / psraw xmm11, 3
+        assert_eq!(assemble(|a| a.packed(Packed::AddHalves, x2, x3)), [0x66, 0x0f, 0xfd, 0xd3]);
+        assert_eq!(
+            assemble(|a| a.packed(Packed::InterleaveHighDoubles, x11, x2)),
+            [0x66, 0x44, 0x0f, 0x6d, 0xda]
+        );
+        assert_eq!(
+            assemble(|a| a.half_shift(LaneShift::RightArithmetic, x11, 3)),
+            [0x66, 0x41, 0x0f, 0x71, 0xe3, 3]
+        );
+        // pshuflw xmm2, xmm3, 0x1b; pshufhw xmm2, xmm2, 0x1b
+        assert_eq!(
+            assemble(|a| a.shuffle_halves(x2, x3, 0x1b)),
+            [0xf2, 0x0f, 0x70, 0xd3, 0x1b, 0xf3, 0x0f, 0x70, 0xd2, 0x1b]
+        );
+        // xorps xmm0, xmm0; cvtsi2sd xmm0, r9; movq r9, xmm0
+        assert_eq!(
+            assemble(|a| a.double_from_integer(Reg::R9)),
+            [0x0f, 0x57, 0xc0, 0xf2, 0x49, 0x0f, 0x2a, 0xc1, 0x66, 0x49, 0x0f, 0x7e, 0xc1]
+        );
+        // movq xmm0, r9; cvttsd2si r9, xmm0
+        assert_eq!(
+            assemble(|a| a.integer_from_double(Reg::R9)),
+            [0x66, 0x49, 0x0f, 0x6e, 0xc1, 0xf2, 0x4c, 0x0f, 0x2c, 0xc8]
         );
     }
 

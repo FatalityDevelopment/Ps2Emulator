@@ -5,14 +5,19 @@
 //! it does not compile, at the end of the 4 KiB page or after
 //! [`MAX_BLOCK`] instructions. [`lower`] decides what compiles: integer
 //! arithmetic (the trapping `ADD`, `ADDI` and `SUB` leave before an
-//! overflow), branches and jumps, loads and stores, multiplies and HI/LO
-//! moves, and the FPU's moves, loads, stores, compares, branches,
-//! conversions and arithmetic (`ADD`, `SUB`, `MUL` and the `MADD` family,
-//! in `f64` like the interpreter, rounded with integer operations).
-//! Everything else (FPU
-//! division and square roots, COP0, COP2, most of MMI, divides, traps,
-//! system calls) is left to the interpreter, which stays the reference: a
-//! block must leave exactly the state stepping its instructions would.
+//! overflow), branches and jumps, loads and stores, multiplies, divides
+//! and HI/LO moves, the MMI operations that map onto a few host vector
+//! instructions, and the FPU (in `f64` like the interpreter, rounded with
+//! integer operations). Everything else (COP0, COP2, the rest of MMI,
+//! unaligned loads and stores, traps, system calls) is left to the
+//! interpreter, which stays the reference: a block must leave exactly the
+//! state stepping its instructions would.
+//!
+//! Between blocks, [`Recompiler::run`] interprets *self-contained*
+//! instructions itself ([`Ee::step_self_contained`]): those only registers,
+//! VU0, RAM and the scratchpad can tell ran. The host has nothing to do
+//! before or after them, so the run goes on; anything else (COP0, device
+//! registers, exceptions) ends it.
 //!
 //! An exit that continues at a known address is *linked* to the block
 //! there once both exist: it jumps straight into that block instead of
@@ -240,8 +245,10 @@ impl Recompiler {
     /// anything was executed.
     ///
     /// Running blocks back to back is the same as returning between them:
-    /// a block moves no deadline and leaves interrupts as they were, and
-    /// the run stops at any delay slot a block leaves pending.
+    /// a block, or a self-contained instruction interpreted between them,
+    /// moves no deadline and leaves interrupts as they were. The run stops
+    /// at a delay slot a block leaves pending unless that is
+    /// self-contained too.
     fn run<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, stop: u64) -> bool {
         while let Some(line) = bus.take_written_code_line() {
             self.check_line(bus, line);
@@ -251,6 +258,8 @@ impl Recompiler {
             self.tail = false;
         }
         let budget = stop - ee.cop0.cycle;
+        // Instructions of the budget that were interpreted here.
+        let mut interpreted = 0;
         ee.state[BUDGET] = budget;
         ee.state[COP1_USABLE] = u64::from(ee.cop0.coprocessor_usable(1));
         // The unlinked exit the last block left through, if any.
@@ -260,7 +269,14 @@ impl Recompiler {
             let lookup = self.lookup[(pc / 4) as usize % LOOKUP_SIZE];
             let clears = self.clears;
             let entry = if lookup.pc == pc { lookup.entry } else { self.find(ee, bus, pc) };
-            let Some(index) = entry.checked_sub(FIRST_BLOCK) else { break };
+            let Some(index) = entry.checked_sub(FIRST_BLOCK) else {
+                // In a tail the interpreter must be seen stepping on.
+                if self.tail || !self.interpret(ee, bus, &mut interpreted) {
+                    break;
+                }
+                exit = None;
+                continue;
+            };
             let (Some(arena), Some(ram)) = (&mut self.arena, bus.ram()) else { break };
             let block = &mut self.blocks[index as usize];
             if ee.state[BUDGET] < u64::from(block.len) {
@@ -298,24 +314,60 @@ impl Recompiler {
                 ee.pc = result as u32;
                 ee.next_pc = ee.state[BRANCH_TARGET] as u32;
                 ee.branch_pending = true;
-                break;
+                if !self.interpret(ee, bus, &mut interpreted) {
+                    break;
+                }
+                exit = None;
+                continue;
             }
             ee.pc = result as u32;
             ee.next_pc = ee.pc.wrapping_add(4);
             if ee.state[BUDGET] == before {
-                // Nothing ran: no room, or a side exit at once.
-                break;
+                // Nothing ran, though there was room: a side exit at once.
+                if !self.interpret(ee, bus, &mut interpreted) {
+                    break;
+                }
+                exit = None;
+                continue;
             }
             exit = arena.returned_link(result);
         }
         let executed = budget - ee.state[BUDGET];
         ee.cop0.cycle += executed;
-        self.executed += executed;
+        self.executed += executed - interpreted;
         if executed != 0 {
             self.stepped_to = NOT_STEPPED;
             self.tail = false;
         }
         executed != 0
+    }
+
+    /// Interprets the next instruction (and its delay slot, if it is a
+    /// taken branch) if it is self-contained and the budget has a cycle for
+    /// it, counting in `interpreted`. Returns whether the run can go on
+    /// after it: not if it did not run, if a delay slot is left pending, or
+    /// if it raised an exception that changed `Status`, which decides when
+    /// interrupts are taken.
+    #[inline]
+    fn interpret<B: Bus>(&mut self, ee: &mut Ee, bus: &mut B, interpreted: &mut u64) -> bool {
+        let status = ee.cop0.status();
+        loop {
+            if ee.state[BUDGET] == 0 || !ee.step_self_contained(bus) {
+                return false;
+            }
+            ee.state[BUDGET] -= 1;
+            *interpreted += 1;
+            // It may have stored to code.
+            while let Some(line) = bus.take_written_code_line() {
+                self.check_line(bus, line);
+            }
+            if ee.cop0.status() != status {
+                return false;
+            }
+            if !ee.branch_pending {
+                return true;
+            }
+        }
     }
 
     /// The page entry for virtual `pc`, compiling a block there if it was
