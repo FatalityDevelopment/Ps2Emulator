@@ -20,7 +20,7 @@ use tonic::{service::Routes, transport::server::TcpIncoming};
 
 use crate::{
     cdp::modules::{MODULE_CHECK_FIELDS, module_id},
-    convert,
+    cdp_proto, convert,
     host::{Host, Job, Shared},
     proto::{self, console_text::Source},
     service::Service,
@@ -207,6 +207,7 @@ impl Server {
         if field % MODULE_CHECK_FIELDS == 0 {
             self.check_modules(system);
         }
+        self.send_audio(system, field);
         if self.shared.frame_subscribers.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -249,6 +250,22 @@ impl Server {
     /// swap cards).
     pub fn memcard_paths(&self) -> crate::MemcardPaths {
         self.shared.memcards.clone()
+    }
+
+    /// Sends what the SPU2 played since the last field to the clients that
+    /// listen.
+    fn send_audio(&self, system: &mut System, field: u64) {
+        let spu2 = &mut system.bus.spu2;
+        spu2.listen(self.shared.audio.receiver_count() > 0);
+        let samples = spu2.take_output();
+        if !samples.is_empty() {
+            let _ = self.shared.audio.send(cdp_proto::AudioChunk {
+                sample_rate: ps2_spu2::SAMPLE_RATE,
+                channels: 2,
+                pcm: samples.iter().flat_map(|sample| sample.to_le_bytes()).collect(),
+                frame: field,
+            });
+        }
     }
 
     /// Fields counted by [`Server::field_done`].

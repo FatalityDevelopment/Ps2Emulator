@@ -8,9 +8,23 @@
 //! side effects on `STATX`, transfers through the data port (`TSA` +
 //! `0x1ac`), DMA blocks (IOP channel 4 feeds core 0, channel 7 core 1;
 //! driven by `ps2-system`), auto-DMA (`ADMAS`) into the core's input
-//! buffer, and the SPU2 interrupt raised when a transfer passes `IRQA`.
-//! Voice synthesis and reverb are not implemented yet, so voices and the
-//! input buffer never trigger `IRQA`.
+//! buffer, and the sound: 24 ADPCM voices a core with envelopes, volume
+//! slides, noise and pitch modulation, the input buffers, reverb, and the
+//! mix of both cores at 48 kHz ([`Spu2::run`], [`Spu2::take_output`]). The
+//! SPU2 interrupt is raised when a transfer, a voice or the mixer passes
+//! `IRQA`.
+//!
+//! Not modelled: the SPDIF output's own modes (AC-3 bitstreams, 24-bit CD
+//! audio) and the PlayStation mode.
+
+mod gauss;
+mod mixer;
+mod ramp;
+mod reverb;
+mod voice;
+
+use mixer::Mixer;
+use ps2_state::{Error, Reader, State, Writer};
 
 /// Base physical address of the SPU2 registers (IOP side).
 pub const SPU2_BASE: u32 = 0x1f90_0000;
@@ -19,6 +33,8 @@ pub const SPU2_END: u32 = 0x1f90_0800;
 
 /// Sound RAM size in 16-bit words (2 MiB).
 pub const SOUND_RAM_WORDS: usize = 1 << 20;
+/// Output samples a second.
+pub const SAMPLE_RATE: u32 = 48_000;
 /// IOP cycles per output sample (36.864 MHz / 48 kHz).
 pub const IOP_CYCLES_PER_SAMPLE: u64 = 768;
 /// IOP cycles a plain DMA spends per 16-bit word (PCSX2's measured rate).
@@ -29,6 +45,10 @@ const ADDRESS_MASK: u32 = SOUND_RAM_WORDS as u32 - 1;
 
 /// Per-core register offsets (core 1 adds `CORE1`).
 mod reg {
+    /// Voices with their pitch bent by the voice before.
+    pub(crate) const PMON: u16 = 0x180;
+    /// Voices that play noise.
+    pub(crate) const NON: u16 = 0x184;
     pub(crate) const VMIXL: u16 = 0x188;
     pub(crate) const VMIXEL: u16 = 0x18c;
     pub(crate) const VMIXR: u16 = 0x190;
@@ -36,13 +56,33 @@ mod reg {
     pub(crate) const MMIX: u16 = 0x198;
     pub(crate) const ATTR: u16 = 0x19a;
     pub(crate) const IRQA: u16 = 0x19c;
+    pub(crate) const KON: u16 = 0x1a0;
+    pub(crate) const KON_HIGH: u16 = 0x1a2;
+    pub(crate) const KOFF: u16 = 0x1a4;
+    pub(crate) const KOFF_HIGH: u16 = 0x1a6;
     pub(crate) const TSA: u16 = 0x1a8;
     pub(crate) const DATA: u16 = 0x1ac;
     pub(crate) const ADMAS: u16 = 0x1b0;
+    /// Voice addresses, 12 bytes each: start, loop start, next.
+    pub(crate) const SSA: u16 = 0x1c0;
+    pub(crate) const SSA_END: u16 = 0x2e0;
+    pub(crate) const ENDX: u16 = 0x340;
+    pub(crate) const ENDX_HIGH: u16 = 0x342;
     pub(crate) const STATX: u16 = 0x344;
     pub(crate) const CORE1: u16 = 0x400;
     /// Start of the shared (non-core) registers.
     pub(crate) const SHARED: u16 = 0x760;
+    /// From core 0's shared registers to core 1's.
+    pub(crate) const SHARED_CORE1: u16 = 0x28;
+    // Volumes: left, then right.
+    pub(crate) const MASTER_VOLUME: u16 = 0x760;
+    pub(crate) const EFFECT_VOLUME: u16 = 0x764;
+    /// Core 0's output in core 1.
+    pub(crate) const EXTERNAL_VOLUME: u16 = 0x768;
+    pub(crate) const INPUT_VOLUME: u16 = 0x76c;
+    /// The master volume a slide is at.
+    pub(crate) const MASTER_NOW: u16 = 0x770;
+    pub(crate) const MASTER_NOW_RIGHT: u16 = 0x772;
     /// SPDIF `IRQINFO`: bit `2 + core` is set while that core's IRQ is
     /// flagged.
     pub(crate) const IRQINFO: u16 = 0x7c2;
@@ -55,6 +95,8 @@ mod attr {
     pub(crate) const DMA_MODE: u16 = 0b11 << 4;
     /// `IRQA` interrupt enable.
     pub(crate) const IRQ_ENABLE: u16 = 1 << 6;
+    /// The reverb writes its buffer.
+    pub(crate) const EFFECTS: u16 = 1 << 7;
 }
 
 /// `STATX` bits, as PCSX2 drives them: `DMA_READY` is set while a DMA
@@ -87,9 +129,59 @@ pub struct Spu2 {
     adma_half: [u32; 2],
     /// The SPU2 interrupt line rose since the last `take_interrupt`.
     interrupt: bool,
+    mixer: Box<Mixer>,
 }
 
-ps2_state::fields!(Spu2 { regs, sound_ram, dma_busy, dma_irq, adma_half, interrupt });
+impl State for Spu2 {
+    fn save(&self, w: &mut Writer) {
+        self.regs.save(w);
+        self.sound_ram.save(w);
+        self.dma_busy.save(w);
+        self.dma_irq.save(w);
+        self.adma_half.save(w);
+        self.interrupt.save(w);
+        self.mixer.save(w);
+    }
+
+    /// States from before the SPU2 made sound end after `interrupt`.
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<(), Error> {
+        self.regs.load(r)?;
+        self.sound_ram.load(r)?;
+        self.dma_busy.load(r)?;
+        self.dma_irq.load(r)?;
+        self.adma_half.load(r)?;
+        self.interrupt.load(r)?;
+        if r.remaining() == 0 {
+            let listening = self.mixer.listening();
+            *self.mixer = self.mixer_from_registers();
+            self.listen(listening);
+            return Ok(());
+        }
+        self.mixer.load(r)
+    }
+}
+
+/// The addresses that raise the interrupt while a sample is made.
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    /// Per core: its `IRQA`, or an address outside sound RAM.
+    at: [u32; 2],
+    hit: [bool; 2],
+}
+
+impl Watch {
+    fn new(at: [Option<u32>; 2]) -> Self {
+        Self { at: at.map(|address| address.unwrap_or(u32::MAX)), hit: [false; 2] }
+    }
+
+    /// The SPU2 reads or writes `address`.
+    #[inline]
+    fn touch(&mut self, address: u32) {
+        for core in 0..2 {
+            self.hit[core] |= self.at[core] == address;
+        }
+    }
+}
 
 impl Default for Spu2 {
     fn default() -> Self {
@@ -105,8 +197,9 @@ impl Spu2 {
             sound_ram: vec![0; SOUND_RAM_WORDS].into_boxed_slice(),
             dma_busy: [false; 2],
             dma_irq: [false; 2],
-            adma_half: [0; 2],
+            adma_half: [1; 2],
             interrupt: false,
+            mixer: Box::default(),
         };
         for core in 0..2 {
             let base = core_base(core);
@@ -116,6 +209,11 @@ impl Spu2 {
             }
             spu2.set(base + reg::MMIX, if core == 0 { 0xff0 } else { 0xffc });
             spu2.set(base + reg::IRQA + 2, 0x800);
+            let shared = if core == 0 { 0 } else { reg::SHARED_CORE1 };
+            for side in [0, 2] {
+                spu2.set(reg::EXTERNAL_VOLUME + shared + side, 0x7fff);
+                spu2.set(reg::INPUT_VOLUME + shared + side, 0x7fff);
+            }
         }
         spu2
     }
@@ -124,7 +222,8 @@ impl Spu2 {
     /// core's `DATA` port, whose reads advance the transfer address.
     pub fn peek(&self, offset: u16) -> Option<u16> {
         let (_, local) = split(offset);
-        (local != reg::DATA || offset >= reg::SHARED).then(|| self.get(offset))
+        (local != reg::DATA || offset >= reg::SHARED)
+            .then(|| self.live(offset).unwrap_or_else(|| self.get(offset)))
     }
 
     /// Reads the 16-bit register at `offset` from [`SPU2_BASE`].
@@ -134,7 +233,7 @@ impl Spu2 {
             let address = self.advance_tsa(core, 1);
             return self.sound_ram[address as usize];
         }
-        self.get(offset)
+        self.live(offset).unwrap_or_else(|| self.get(offset))
     }
 
     /// Writes the 16-bit register at `offset` from [`SPU2_BASE`].
@@ -157,6 +256,7 @@ impl Spu2 {
                 _ => {}
             }
         }
+        self.control(offset, value);
         self.set(offset, value);
     }
 
@@ -186,9 +286,7 @@ impl Spu2 {
     pub fn dma_write(&mut self, core: usize, words: usize, mut next: impl FnMut() -> u16) -> u64 {
         self.dma_busy[core] = true;
         if self.get(core_base(core) + reg::ADMAS) & (1 << core) != 0 {
-            self.adma_write(core, words, next);
-            // A block holds one sample of each channel per word pair.
-            return (words as u64 / 2).max(1) * IOP_CYCLES_PER_SAMPLE;
+            return self.adma_write(core, words, next);
         }
         self.begin_plain_dma(core);
         let start = self.advance_tsa(core, words as u32);
@@ -236,19 +334,20 @@ impl Spu2 {
         self.set(base + reg::STATX, (status & !statx::DMA_READY) | statx::DMA_BUSY);
     }
 
-    /// Fills the input buffer block by block, alternating halves.
-    fn adma_write(&mut self, core: usize, words: usize, mut next: impl FnMut() -> u16) {
-        let buffer = ADMA_BUFFER + 0x400 * core as u32;
-        for k in 0..words {
-            let position = k % ADMA_BLOCK;
-            let channel = if position < ADMA_BLOCK / 2 { 0 } else { 0x200 };
-            let half = self.adma_half[core] * 0x100;
-            let address = buffer + channel + half + (position % 0x100) as u32;
-            self.sound_ram[address as usize] = next();
-            if position == ADMA_BLOCK - 1 {
-                self.adma_half[core] ^= 1;
-            }
+    /// Queues blocks for the input buffer, whose halves take one each as
+    /// they are played. Returns the IOP cycles until the last one plays:
+    /// the next transfer then has its time to arrive.
+    fn adma_write(&mut self, core: usize, words: usize, mut next: impl FnMut() -> u16) -> u64 {
+        let input = &mut self.mixer.cores[core].input;
+        input.clear();
+        input.extend((0..words).map(|_| next()));
+        let mut halves = words.div_ceil(ADMA_BLOCK) as u64;
+        if self.mixer.cores[core].input_wanted {
+            self.fill_input(core);
+            halves = halves.saturating_sub(1);
         }
+        let samples = self.samples_left_in_half() + halves * (ADMA_BLOCK as u64 / 2);
+        samples * IOP_CYCLES_PER_SAMPLE
     }
 
     /// Flags the IRQ of each core whose `IRQA` lies strictly inside the
@@ -311,16 +410,33 @@ impl Spu2 {
 
     /// A sound RAM address held in a high/low register pair.
     fn address_pair(&self, offset: u16) -> u32 {
-        ((u32::from(self.get(offset)) << 16) | u32::from(self.get(offset + 2))) & ADDRESS_MASK
+        pair(&self.regs, offset)
     }
 
     fn get(&self, offset: u16) -> u16 {
-        self.regs[usize::from(offset >> 1) & 0x3ff]
+        register(&self.regs, offset)
     }
 
     fn set(&mut self, offset: u16, value: u16) {
         self.regs[usize::from(offset >> 1) & 0x3ff] = value;
     }
+}
+
+/// The register at `offset`.
+#[inline]
+fn register(regs: &[u16; 0x400], offset: u16) -> u16 {
+    regs[usize::from(offset >> 1) & 0x3ff]
+}
+
+/// A sound RAM address held in a high/low register pair.
+#[inline]
+fn pair(regs: &[u16; 0x400], offset: u16) -> u32 {
+    ((u32::from(register(regs, offset)) << 16) | u32::from(register(regs, offset + 2)))
+        & ADDRESS_MASK
+}
+
+fn clamp16(value: i32) -> i32 {
+    value.clamp(-0x8000, 0x7fff)
 }
 
 /// Splits an offset into (core, core-local offset).
@@ -499,11 +615,15 @@ mod tests {
             word
         });
         assert_eq!(cycles, ADMA_BLOCK as u64 * IOP_CYCLES_PER_SAMPLE);
+        // The first half plays: block 1 fills the second one, left then
+        // right, and block 2 the first once it is free.
         let ram = spu2.sound_ram();
-        // Block 1: left half 0 then right half 0; block 2: the other halves.
-        assert_eq!((ram[0x2400], ram[0x24ff]), (1, 0x100));
-        assert_eq!((ram[0x2600], ram[0x26ff]), (0x101, 0x200));
-        assert_eq!((ram[0x2500], ram[0x2700]), (0x201, 0x301));
+        assert_eq!((ram[0x2500], ram[0x25ff]), (1, 0x100));
+        assert_eq!((ram[0x2700], ram[0x27ff]), (0x101, 0x200));
+        assert_eq!((ram[0x2400], ram[0x2600]), (0, 0));
+        spu2.run(256 * IOP_CYCLES_PER_SAMPLE);
+        let ram = spu2.sound_ram();
+        assert_eq!((ram[0x2400], ram[0x2600]), (0x201, 0x301));
         assert_eq!(ram[0x9000], 0, "TSA untouched");
         assert_eq!(spu2.read(reg::CORE1 + reg::TSA + 2), 0x9000);
     }

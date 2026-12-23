@@ -1,4 +1,4 @@
-//! SPU2 DMA: IOP channel 4 feeds SPU2 core 0 and channel 7 core 1.
+//! The SPU2 in the system: its clock and its DMA. IOP channel 4 feeds SPU2 core 0 and channel 7 core 1.
 //!
 //! A started channel transfers at the next IOP sync, as in PCSX2: `CHCR`
 //! `0x0100_0201` moves IOP RAM into sound RAM, `0x0100_0200` the other
@@ -11,7 +11,7 @@ use ps2_spu2::Spu2;
 
 use crate::{
     EE_CYCLES_PER_IOP_CYCLE, System, bus::IOP_RAM_SIZE, iop_dma::IopChannel,
-    iop_intc::IopInterrupt, memory::Memory, scheduler::Event,
+    iop_intc::IopInterrupt, memory::Memory, scheduler::Event, system::IOP_SLICE,
 };
 
 /// IOP DMA channel of each SPU2 core.
@@ -22,10 +22,21 @@ const CHCR_WRITE: u32 = 0x0100_0201;
 const CHCR_READ: u32 = 0x0100_0200;
 
 impl System {
+    /// Runs the SPU2 up to this IOP sync, then its DMA.
+    #[inline]
+    pub(crate) fn run_spu2(&mut self, now: u64) {
+        let bus = &mut self.bus;
+        if bus.spu2.run(IOP_SLICE / EE_CYCLES_PER_IOP_CYCLE) && bus.spu2.take_interrupt() {
+            bus.iop_intc.raise(IopInterrupt::Spu2);
+            bus.iop_lines_dirty = true;
+        }
+        self.run_spu2_dma(now);
+    }
+
     /// Starts newly started SPU2 DMA transfers. Cheap when neither channel
     /// is busy.
     #[inline]
-    pub(crate) fn run_spu2_dma(&mut self, now: u64) {
+    fn run_spu2_dma(&mut self, now: u64) {
         let channels = &self.bus.iop_dma.channels;
         if channels[CHANNELS[0]].busy() || channels[CHANNELS[1]].busy() {
             self.start_spu2_dma(now);

@@ -44,6 +44,9 @@ pub(crate) struct Shared {
     /// The number of the last presented frame sent to `frames`
     /// (`ps2_gs::Gs::presented_after`).
     pub(crate) frame_seen: AtomicU64,
+    /// The game's sound, a chunk each field; the SPU2 only keeps what it
+    /// plays while there are subscribers.
+    pub(crate) audio: broadcast::Sender<cdp_proto::AudioChunk>,
     pub(crate) next_client: AtomicU32,
     pub(crate) fields: AtomicU64,
     /// Symbols and code indexes (no emulation state).
@@ -76,6 +79,7 @@ impl Shared {
             frames: watch::channel(None).0,
             frame_subscribers: AtomicUsize::new(0),
             frame_seen: AtomicU64::new(0),
+            audio: broadcast::channel(64).0,
             next_client: AtomicU32::new(1),
             fields: AtomicU64::new(0),
             analysis: AnalysisState::new(),
