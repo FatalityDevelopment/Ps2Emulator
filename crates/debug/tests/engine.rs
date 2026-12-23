@@ -127,6 +127,114 @@ fn conditions_and_hit_counts_filter_hits() {
     );
 }
 
+/// The messages of what was logged, with what paused last, if anything.
+fn messages(debugger: &mut Debugger) -> (Vec<String>, Option<String>) {
+    let (mut said, mut paused) = (Vec::new(), None);
+    for event in debugger.events().drain() {
+        match event.event {
+            Event::BreakpointLogged { message, .. } | Event::WatchLogged { message, .. } => {
+                said.push(message);
+            }
+            Event::Paused { message, .. } => paused = Some(message),
+            Event::Resumed => {}
+        }
+    }
+    (said, paused)
+}
+
+#[test]
+fn rules_filter_breakpoints_and_write_their_messages() {
+    use ps2_debug::{Processor, Rule};
+    let mut system = system();
+    let mut debugger = Debugger::new();
+    let mut at = |address, action, condition: &str, message: &str| {
+        let spec = BreakpointSpec { action, ..BreakpointSpec::at(address) };
+        let id = debugger.set_breakpoint(&system, CLIENT, spec);
+        debugger
+            .set_rule(id, Rule::new(Processor::Ee, false, condition, message).unwrap())
+            .unwrap();
+        id
+    };
+    let never = at(MAIN + 0x10, Action::Break, "t0 == 5", "");
+    at(FUNC, Action::Log, "ra == 0x8001000c", "t0 is {t0} from {ra}");
+    // Reads the word the store before it wrote.
+    let once = at(MAIN + 0x14, Action::Break, "u32[a0] == 2 && t0 == 2", "");
+    debugger.run(&mut system, 1000).unwrap();
+    assert!(debugger.paused());
+    assert_eq!(system.ee.pc(), MAIN + 0x14);
+    let hits = |d: &Debugger, id| d.breakpoints().find(|b| b.id == id).unwrap().hits;
+    assert_eq!((hits(&debugger, never), hits(&debugger, once)), (0, 1));
+    assert_eq!(
+        messages(&mut debugger),
+        (vec!["t0 is 00000001 from 8001000C".into()], Some(String::new()))
+    );
+
+    // Without its rule it hits always; a condition that cannot be evaluated
+    // stops, and says why.
+    debugger.set_rule(once, Rule::default()).unwrap();
+    assert!(debugger.rule(once).is_none());
+    debugger.remove(&system, never).unwrap();
+    assert!(debugger.rule(never).is_none(), "a removed point's rule goes");
+    assert!(debugger.set_rule(never, Rule::default()).is_err());
+    let failing = debugger.set_breakpoint(&system, CLIENT, BreakpointSpec::at(MAIN + 0x18));
+    let rule = Rule::new(Processor::Ee, false, "1 / (t0 - 2)", "").unwrap();
+    debugger.set_rule(failing, rule).unwrap();
+    debugger.resume(&system);
+    debugger.run(&mut system, 1000).unwrap();
+    let (_, note) = messages(&mut debugger);
+    assert_eq!(note.as_deref(), Some("its condition failed: division by zero"));
+}
+
+#[test]
+fn watch_rules_see_the_access_and_count_only_what_holds() {
+    use ps2_debug::{Processor, Rule};
+    let mut system = system();
+    let mut debugger = Debugger::new();
+    let spec = WatchSpec {
+        space: AddressSpace::EeVirtual,
+        offset: DATA.into(),
+        len: 4,
+        kind: AccessKind::ReadWrite,
+        value: None,
+        action: Action::Log,
+    };
+    let mut watch = |condition: &str, hit_count| {
+        let id = debugger.set_watchpoint(&system, CLIENT, spec).unwrap();
+        let mut rule =
+            Rule::new(Processor::Ee, true, condition, "{address}={value} by {pc}").unwrap();
+        rule.hit_count = hit_count;
+        debugger.set_rule(id, rule).unwrap();
+        id
+    };
+    // The store and the load of the program both move 2.
+    let both = watch("value == 2", 2);
+    let other = watch("value == 3 || size != 4", 0);
+    debugger.run(&mut system, 1000).unwrap();
+    let hits = |id| debugger.watchpoints().find(|w| w.id == id).unwrap().hits;
+    assert_eq!((hits(both), hits(other)), (2, 0));
+    let (said, _) = messages(&mut debugger);
+    assert_eq!(said, ["00020000=00000002 by 80010014"], "from the second hit on");
+}
+
+#[test]
+fn iop_rules_read_the_iop() {
+    use ps2_debug::{Processor, Rule};
+    let mut system = iop_system();
+    let mut debugger = Debugger::new();
+    let id = debugger.set_breakpoint(&system, CLIENT, BreakpointSpec::iop_at(0x8000_1008));
+    let rule = |text| Rule::new(Processor::Iop, false, text, "").unwrap();
+    debugger.set_rule(id, rule("u32[0x1000] == 0")).unwrap();
+    debugger.run(&mut system, 100_000).unwrap();
+    assert!(!debugger.paused(), "the program is not zeros");
+
+    let mut system = iop_system();
+    let mut debugger = Debugger::new();
+    let id = debugger.set_breakpoint(&system, CLIENT, BreakpointSpec::iop_at(0x8000_1008));
+    debugger.set_rule(id, rule("u32[0x1000] == u32[iop-ram:0x1000] && pc != 0")).unwrap();
+    debugger.run(&mut system, 100_000).unwrap();
+    assert!(debugger.paused());
+}
+
 #[test]
 fn log_breakpoints_record_and_continue() {
     let mut system = system();
@@ -139,7 +247,15 @@ fn log_breakpoints_record_and_continue() {
     debugger.run(&mut system, 1000).unwrap();
     assert!(!debugger.paused());
     let logged: Vec<_> = debugger.events().drain().map(|e| e.event).collect();
-    assert_eq!(logged, [Event::BreakpointLogged { id, pc: FUNC, cpu: ps2_debug::Processor::Ee }]);
+    assert_eq!(
+        logged,
+        [Event::BreakpointLogged {
+            id,
+            pc: FUNC,
+            cpu: ps2_debug::Processor::Ee,
+            message: String::new()
+        }]
+    );
 }
 
 #[test]
@@ -184,7 +300,7 @@ fn read_watchpoints_can_log_with_a_value_filter() {
     let hits: Vec<_> = debugger
         .events()
         .drain()
-        .filter_map(|e| if let Event::WatchLogged(hit) = e.event { Some(hit) } else { None })
+        .filter_map(|e| if let Event::WatchLogged { hit, .. } = e.event { Some(hit) } else { None })
         .collect();
     assert_eq!(hits.len(), 1, "one load of the value, via an uncached alias of the range");
     assert_eq!((hits[0].id, hits[0].pc, hits[0].write), (id, MAIN + 0x14, false));
@@ -464,7 +580,7 @@ fn paused_cpu(debugger: &mut Debugger) -> Option<(StopReason, u32, ps2_debug::Pr
         .events()
         .drain()
         .filter_map(|e| match e.event {
-            Event::Paused { reason, pc, cpu } => Some((reason, pc, cpu)),
+            Event::Paused { reason, pc, cpu, .. } => Some((reason, pc, cpu)),
             _ => None,
         })
         .last()

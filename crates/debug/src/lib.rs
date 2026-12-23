@@ -21,10 +21,12 @@
 mod breakpoint;
 mod debugger;
 mod event;
+mod expr;
 mod iop_owner;
 pub mod os;
 pub mod patch;
 pub mod registers;
+mod rule;
 pub mod space;
 pub mod symbols;
 pub mod syscalls;
@@ -37,9 +39,10 @@ pub use breakpoint::{
 pub use debugger::{DebugError, Debugger};
 pub use event::{Event, EventQueue, Numbered, StopReason};
 pub use registers::{EeRegisters, IopRegisters, NoSuchRegister, Register};
+pub use rule::Rule;
 pub use space::{AddressSpace, MemoryError};
 pub use symbols::{Symbol, SymbolKind, SymbolMap};
-pub use trace::{AccessRange, Coverage, Record, Trace, TraceId, TraceSpec, TracedModule};
+pub use trace::{AccessRange, Counts, Coverage, Record, Trace, TraceId, TraceSpec, TracedModule};
 pub use watch::{AccessKind, WatchHit, WatchSpec, Watchpoint};
 
 /// Identifies a client of the debugger, so its breakpoints and watchpoints

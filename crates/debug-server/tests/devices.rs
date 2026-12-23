@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use common::Emulator;
 use ps2_debug_server::proto::{
-    self, AddressSpace, Empty, PadButton, memory_client::MemoryClient, pads_client::PadsClient,
-    patches_client::PatchesClient, session_client::SessionClient,
+    self, AddressSpace, Empty, PadButton, execution_client::ExecutionClient,
+    memory_client::MemoryClient, pads_client::PadsClient, patches_client::PatchesClient,
+    session_client::SessionClient,
 };
 use tonic::Code;
 
@@ -99,7 +100,11 @@ fn pads_hold_and_press() {
             sticks: None,
             fields: 2,
         };
+        // Paused, so that no field ends before the answer is made.
+        let mut execution = ExecutionClient::new(channel.clone());
+        execution.pause(proto::PauseRequest { client: 0 }).await.unwrap();
         assert_eq!(pads.press(press).await.unwrap().into_inner().fields_left, 2);
+        execution.resume(Empty {}).await.unwrap();
         wait_fields(&channel, 4).await;
         let after = pads.get(proto::PadPort { port: 0 }).await.unwrap().into_inner();
         assert!(after.held.is_empty(), "the press ended: {after:?}");

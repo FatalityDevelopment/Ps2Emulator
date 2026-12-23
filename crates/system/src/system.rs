@@ -20,7 +20,7 @@ use crate::{
 pub const EE_CYCLES_PER_IOP_CYCLE: u64 = 8;
 /// How often (in EE cycles) the IOP catches up with the EE. Smaller is
 /// tighter EE/IOP synchronisation at a higher scheduling cost.
-const IOP_SLICE: u64 = 256;
+pub(crate) const IOP_SLICE: u64 = 256;
 
 /// Kernel mode, COP0/1/2 usable, normal exception vectors, interrupts off.
 const STATUS_BARE_METAL: u32 = 0x7000_0000;
@@ -260,7 +260,7 @@ impl System {
                 self.run_sif_dma();
                 self.run_sio2_dma();
                 self.run_cdvd_dma(at);
-                self.run_spu2_dma(at);
+                self.run_spu2(at);
                 self.run_dev9();
                 self.bus.scheduler.schedule(Event::IopSync, at + IOP_SLICE);
                 continue;

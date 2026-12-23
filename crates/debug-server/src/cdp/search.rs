@@ -14,7 +14,7 @@ use ps2_analysis::{
 use ps2_debug::AddressSpace;
 use tonic::{Request, Response, Status};
 
-use super::{Cdp, Reply, describe::space_id, snapshots::snapshot_place};
+use super::{Cdp, Reply, snapshots::snapshot_place};
 use crate::cdp_proto::{self as cdp, ScanComparison, ScanValueType, search_server::Search};
 
 /// Results a page returns by default and at most.
@@ -214,7 +214,7 @@ impl Search for Cdp {
         let r = request.into_inner();
         let id = self.current_search()?;
         let limit = if r.limit == 0 { DEFAULT_PAGE } else { r.limit.min(MAX_PAGE) } as usize;
-        let space = space_id(self.0.scan_status(id).await?.space);
+        let space = self.0.scan_status(id).await?.space.id();
         let (rows, set) = self.0.scan_page(id, r.offset as usize, limit, true).await?;
         let results = rows
             .into_iter()
@@ -270,7 +270,7 @@ impl Search for Cdp {
                 .into_iter()
                 .map(|c| cdp::PointerChain {
                     base: Some(cdp::Address {
-                        space: space_id(AddressSpace::EeRam).into(),
+                        space: AddressSpace::EeRam.id().into(),
                         address: u64::from(c.base),
                     }),
                     offsets: c.offsets.into_iter().map(i64::from).collect(),

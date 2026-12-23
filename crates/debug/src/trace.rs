@@ -6,13 +6,13 @@
 //! instruction, loads and stores to chosen ranges ("who writes this"), and
 //! the IOP's loads and stores to device registers in chosen ranges ("every
 //! instruction touching the CDVD S-command registers"). Records are
-//! bounded; coverage is not (a bit per RAM word). While a trace records
+//! bounded; coverage is not (a bit per RAM word, and a counter where asked). While a trace records
 //! anything of the EE's the debugger runs the interpreter one instruction
 //! at a time, as it does for breakpoints, so traces cost nothing otherwise;
 //! IOP accesses are recorded by the bus at full speed (see
 //! [`ps2_system::iop_access`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use ps2_analysis::usage::{Flow, usage};
@@ -58,6 +58,11 @@ pub struct AccessRange {
 pub struct TraceSpec {
     /// Which instructions run.
     pub coverage: bool,
+    /// How often each instruction runs ([`Trace::counts`]).
+    pub counts: bool,
+    /// Physical code addresses `coverage`, `counts` and `instructions` are
+    /// kept for (empty: all).
+    pub code: Vec<Range<u32>>,
     /// Calls (`jal`, `jalr`, `bal`) and returns (`jr ra`).
     pub calls: bool,
     /// Taken branches and jumps (not calls or returns).
@@ -208,6 +213,44 @@ impl Coverage {
     }
 }
 
+/// Instructions per page of [`Counts`].
+const COUNT_PAGE: usize = 1024;
+
+/// How often instructions ran, by physical address.
+#[derive(Clone, Debug, Default)]
+pub struct Counts {
+    /// Main RAM's words, a page at a time as code runs in it.
+    ram: Vec<Option<Box<[u64; COUNT_PAGE]>>>,
+    /// Everything else (the boot ROM, the scratchpad).
+    other: BTreeMap<u32, u64>,
+}
+
+impl Counts {
+    fn add(&mut self, address: u32) {
+        if (address as usize) < RAM_SIZE {
+            if self.ram.is_empty() {
+                self.ram = vec![None; RAM_SIZE / 4 / COUNT_PAGE];
+            }
+            let word = address as usize / 4;
+            let page = self.ram[word / COUNT_PAGE].get_or_insert_with(|| Box::new([0; COUNT_PAGE]));
+            page[word % COUNT_PAGE] += 1;
+        } else {
+            *self.other.entry(address).or_default() += 1;
+        }
+    }
+
+    /// The addresses that ran and how often, ascending.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        let ram = self.ram.iter().enumerate().filter_map(|(k, page)| Some((k, page.as_ref()?)));
+        let ram = ram.flat_map(|(k, page)| {
+            page.iter()
+                .enumerate()
+                .map(move |(n, &count)| (((k * COUNT_PAGE + n) * 4) as u32, count))
+        });
+        ram.filter(|&(_, count)| count > 0).chain(self.other.iter().map(|(&a, &n)| (a, n)))
+    }
+}
+
 /// A call or jump waiting for its delay slot, after which its target is
 /// where the EE is.
 #[derive(Clone, Copy, Debug)]
@@ -233,6 +276,7 @@ pub struct Trace {
     /// Records past the limit, not kept.
     dropped: u64,
     coverage: Coverage,
+    counts: Counts,
     instructions: u64,
     pending: Option<Pending>,
 }
@@ -250,6 +294,7 @@ impl Trace {
             modules: Vec::new(),
             dropped: 0,
             coverage: Coverage::default(),
+            counts: Counts::default(),
             instructions: 0,
             pending: None,
         }
@@ -289,6 +334,11 @@ impl Trace {
         &self.coverage
     }
 
+    /// How often each instruction ran.
+    pub fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
     /// Instructions run while it was armed.
     pub fn instructions(&self) -> u64 {
         self.instructions
@@ -303,7 +353,12 @@ impl Trace {
     /// instruction at a time.
     pub(crate) fn needs_ee_steps(&self) -> bool {
         let s = &self.spec;
-        s.coverage || s.calls || s.branches || s.instructions || !s.accesses.is_empty()
+        s.coverage || s.counts || s.calls || s.branches || s.instructions || !s.accesses.is_empty()
+    }
+
+    /// Whether it needs to see where instructions lead ([`Trace::after`]).
+    pub(crate) fn follows_flow(&self) -> bool {
+        self.spec.calls || self.spec.branches
     }
 
     /// IOP accesses the bus logged (for every trace's ranges), and how many
@@ -386,8 +441,14 @@ impl Trace {
     /// Before the instruction `word` at `pc` (physical `key`) runs.
     pub(crate) fn before(&mut self, pc: u32, key: u32) {
         self.instructions += 1;
+        if !self.spec.code.is_empty() && !self.spec.code.iter().any(|r| r.contains(&key)) {
+            return;
+        }
         if self.spec.coverage {
             self.coverage.insert(key);
+        }
+        if self.spec.counts {
+            self.counts.add(key);
         }
         if self.spec.instructions {
             self.push(Record::Instruction { pc });

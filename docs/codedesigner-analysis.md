@@ -354,10 +354,11 @@ Stage 7's network part:
   host; all four frames came back as packet table rows (`TX UDP
   192.0.2.100:49152 -> 192.0.2.1:53`, ...), and an ARP-only filter kept
   only the ARP frames.
-- **Audio is deferred:** the SPU2 does not synthesise sound yet, so there
-  is nothing to stream or mute.
+- **Audio** came later: the SPU2 plays its voices, input buffers and
+  reverb, and CDP's `Media.Audio` streams the 48 kHz stereo mix, a chunk
+  each field. The SPU2 only keeps it while a client listens.
 - **Not yet:** the `State` service (with the save-state project) and
-  Code Designer's save-state panel; audio once the SPU2 makes sound.
+  Code Designer's save-state panel.
 
 Stage 8, the emulator's side (the emulator MCP covers what Code
 Designer's emulator tools did, except save states):

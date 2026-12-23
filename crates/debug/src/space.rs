@@ -97,6 +97,28 @@ impl AddressSpace {
         Self::IopBus,
     ];
 
+    /// The space's name in the Console Debug Protocol.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::EeVirtual => "ee",
+            Self::EeRam => "ee-ram",
+            Self::Scratchpad => "scratchpad",
+            Self::Bios => "bios",
+            Self::IopRam => "iop-ram",
+            Self::Vu0Code => "vu0-code",
+            Self::Vu0Data => "vu0-data",
+            Self::Vu1Code => "vu1-code",
+            Self::Vu1Data => "vu1-data",
+            Self::GsLocal => "gs-vram",
+            Self::IopBus => "iop",
+        }
+    }
+
+    /// The space [`AddressSpace::id`] names.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|space| space.id() == id)
+    }
+
     /// The space's size in bytes on `system`.
     pub fn size(self, system: &System) -> u64 {
         match self {
