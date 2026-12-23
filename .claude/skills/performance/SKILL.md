@@ -47,6 +47,7 @@ loop on the full system bus:
 ```sh
 cargo run --release -p ps2 -- bench            # prints MIPS (million instr/s)
 cargo run --release -p ps2 -- bench --steps 500000000
+cargo run --release -p ps2 -- bench-math       # COP2 macro, FPU, MMI and divides
 ```
 
 Workflow for a hot-path change — always A/B, and gate on the
@@ -170,6 +171,19 @@ Boot to SOCOM II's first menu (14 G cycles): 268 s → 201 s.
 | Recompiler stage 1: integer, branch and RAM load/store blocks as native code (72% of EE cycles in SOCOM's boot; the rest is FPU, COP2, MMI and scratchpad code) | 122 → 148 | 60 s → 52 s (the boot is GS-bound: EE ~25% of samples) |
 | Blocks back to back in one `Recompiler::run`, through a lookup by virtual address (dispatch 25% → 18% of SOCOM samples) | 146 → 166 | 43.7 s → 42.5 s (median of 3, interleaved) |
 | Block linking: exits jump into the next block through the arena's link table; cycle budget in a state slot; writes to code reported per 128-byte line | 180 → 210 | 40.4 s → 37.8 s (median of 3, interleaved); 8 G cycles 63 s → 56 s |
+
+| EE change | `bench` (MIPS, median of 7) | `bench-math` (MIPS, median of 7) | icount `bench` / `bench-math` |
+|---|---|---|---|
+| Self-contained instructions interpreted inside `Recompiler::run`; most MMI, `DIV`/`DIVU`, `DIV.S`, `SQRT.S` as native code; VU0 macro operations skip the pipeline ring when nothing is in flight | 265 → 471 | 66 → 93 | 55.48 → 30.37 / 204.81 → 130.31 |
+
+`bench-math` runs the loop of a game's own transform code (COP2 macro
+operations, `LQC2`/`SQC2`, FPU divide and square root, MMI packing,
+integer divide). An instruction blocks do not compile used to end the run
+and go through `System::run_compiled`: ~250 host instructions a time, more
+than the instruction itself. Now only instructions the rest of the machine
+can notice (COP0, device registers, exceptions) do. What is left of
+`bench-math` is mostly the VU0 arithmetic in the interpreter's handlers:
+compiling macro operations is the next step there.
 
 **Measure in gameplay, not just the boot.** Live play of SOCOM II's
 first mission (Nov 2026, GPU renderer) spent ~30% of host time compiling:

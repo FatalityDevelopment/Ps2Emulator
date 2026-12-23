@@ -226,6 +226,7 @@ fn run(args: &Args) -> Result<(), String> {
             system
         }
         Command::Bench => bench::system(),
+        Command::BenchMath => bench::math_system(),
         Command::BenchGs { .. }
         | Command::BenchVu
         | Command::HardwareMap { .. }
@@ -370,6 +371,7 @@ fn run(args: &Args) -> Result<(), String> {
             Command::Bench
             | Command::BenchGs { .. }
             | Command::BenchVu
+            | Command::BenchMath
             | Command::HardwareMap { .. }
             | Command::Gpus { .. }
             | Command::Mcp { .. }
@@ -629,8 +631,8 @@ fn execute(system: &mut System, args: &Args) {
     let elapsed = started.elapsed();
     let executed = system.ee.cycles() - start_cycles;
     report(system, executed, elapsed.as_secs_f64(), &trace);
-    if args.command == Command::Bench {
-        // The benchmark loop never idles: every cycle is an instruction.
+    if matches!(args.command, Command::Bench | Command::BenchMath) {
+        // The benchmark loops never idle: every cycle is an instruction.
         let mips = executed as f64 / elapsed.as_secs_f64().max(f64::EPSILON) / 1e6;
         println!("{mips:.1} MIPS");
     }

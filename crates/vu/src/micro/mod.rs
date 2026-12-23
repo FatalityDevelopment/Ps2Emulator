@@ -584,6 +584,17 @@ impl Vu {
     /// micro-mode encoding): its flags and `Q` are visible to the EE at
     /// once.
     fn settle_macro(&mut self, op: u32, upper: bool) {
+        if upper && self.pipeline.is_empty() {
+            let mut visible = pipeline::Visible {
+                mac: &mut self.mac,
+                status: &mut self.status,
+                clip: &mut self.clip,
+                q: &mut self.q,
+                p: &mut self.p,
+            };
+            self.pipeline.complete_upper(op, &mut visible);
+            return;
+        }
         let none = pipeline::OpInfo::default();
         // Nothing stays in flight between macro operations, so the fields
         // written need not be tracked.
@@ -649,10 +660,10 @@ impl Vu {
 
 /// Writes the fields of `value` selected by `mask` (x = bit 3).
 fn write_masked(target: &mut [u32; 4], mask: u8, value: [u32; 4]) {
+    // Without branches: which fields a program writes is unpredictable.
     for (k, slot) in target.iter_mut().enumerate() {
-        if mask & (8 >> k) != 0 {
-            *slot = value[k];
-        }
+        let chosen = 0u32.wrapping_sub(u32::from(mask >> (3 - k)) & 1);
+        *slot = (*slot & !chosen) | (value[k] & chosen);
     }
 }
 
