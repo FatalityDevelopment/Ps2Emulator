@@ -15,9 +15,9 @@ compute backend for the GS, see `docs/gpu-renderer.md`), `crates/debug`
 component implements its `State`; `System::save_state`/`load_state`),
 `crates/dev9` (expansion-bay network adapter: SPEED, SMAP, EEPROM, packet
 capture, and its ATA hard disk), `crates/net` (user-mode NAT network backend),
-`crates/online` (private online servers: DNS, DNAS, patch, Medius),
-`crates/online-server` (the standalone `ps2-online` program that runs them,
-reached by `ps2 --online-server`) and `crates/frontend` (`ps2` CLI). Only two crates may use `unsafe`, each
+and `crates/frontend` (`ps2` CLI). The private online servers
+`ps2 --online-server` leads a console to (DNS, DNAS, patch, Medius) are a
+repository of their own, PS2Online. Only two crates may use `unsafe`, each
 confined to one module behind a safe API: `crates/jit` in its `memory.rs`
 and `crates/gpu` in its `vk.rs`.
 
