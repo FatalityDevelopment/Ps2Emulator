@@ -87,6 +87,12 @@ impl PatchMemory for Ram<'_> {
         let _ =
             space::write(self.0, AddressSpace::EeRam, u64::from(address), &bytes[..size as usize]);
     }
+
+    fn write_iop(&mut self, address: u32, size: u8, value: u32) {
+        let bytes = value.to_le_bytes();
+        let _ =
+            space::write(self.0, AddressSpace::IopRam, u64::from(address), &bytes[..size as usize]);
+    }
 }
 
 impl DeviceState {
