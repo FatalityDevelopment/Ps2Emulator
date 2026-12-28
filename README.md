@@ -1,30 +1,44 @@
-# Ps2Emulator
+<p align="center">
+  <a href="https://github.com/FatalityDevelopment/CodeDesignerStudio"><img src="https://raw.githubusercontent.com/FatalityDevelopment/CodeDesignerStudio/main/docs/images/memory.webp" alt="SOCOM II running in Ps2Emulator, beside its memory in Code Designer Studio" width="900"></a>
+</p>
 
-A PlayStation 2 emulator written in Rust.
+<h1 align="center">Ps2Emulator</h1>
+
+<p align="center">
+  A PlayStation 2 emulator written in Rust, made to be debugged.
+</p>
+
+<p align="center">
+  <a href="#status">Status</a> ·
+  <a href="#building">Building</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#code-designer-studio">Code Designer Studio</a> ·
+  <a href="#layout">Layout</a>
+</p>
+
+*SOCOM II running in Ps2Emulator, shown in [Code Designer Studio](https://github.com/FatalityDevelopment/CodeDesignerStudio) with its memory beside it.*
+
+> **Work in progress.** SOCOM II plays, as in the picture; other games may not, and speed varies with the game and the PC.
 
 ## Status
 
-| Component | State |
+| Part | State |
 |---|---|
-| EE (R5900) interpreter | Integer ISA, MMI, COP0, FPU (COP1), exceptions, interrupts, scratchpad, disassembler |
-| System | EE memory map, BIOS loading/ROMDIR, INTC, RDRAM init (MCH), debug console, ELF loader |
-| Timing | Event scheduler, EE timers (lazy, interrupts), NTSC/PAL vblank; idle EE time (`INTC_STAT` polling, the kernel's idle thread) skipped to the next event |
-| DMAC / SIF | Register files, INT1 and CPCOND0; SIF0/SIF1 (EE↔IOP), GIF, VIF0/VIF1 and scratchpad (normal, chain, interleave) transfers; IPU in/out; no MFIFO |
-| GS | GIF PATH3 (DMA + FIFO), software rasterizer (points/lines/triangles/sprites; textures with CLUTs and bilinear filtering; fog, alpha/depth tests, blending), every pixel format in transfers, 32/16-bit display capture; no mipmapping or dithering |
-| Frontend | `ps2` CLI: boot a BIOS, run an ELF, trace, benchmark |
-| VU0 macro mode (COP2) | QMFC2/QMTC2/CFC2/CTC2, LQC2/SQC2, BC2, every macro op, VCALLMS(R), CMSAR1 starts VU1 |
-| TLB translation | Registers/instructions only; fixed mapping used |
-| IOP (R3000A) | Interpreter with load delay, COP0/RFE, cache isolation; IOP INTC, SIF, scratchpad, timers |
-| IOP DMA | Register file, DICR/DICR2 interrupts; CDVD, SPU2, SIF and SIO2 channels transfer |
-| CDVD | ISO disc images (PS2 CD/DVD and dual-layer detection, timed sector reads via DMA, CD/DVD TOC); MechaCon S-commands; no CD audio |
-| SPU2 | Register file, sound RAM data port, DMA (channels 4/7, auto-DMA input buffer), 48 ADPCM voices, reverb, 48 kHz stereo mix (heard through the debug server), IRQA interrupt; no SPDIF modes |
-| SIO2 | Command queue, FIFOs and DMA; DualShock 2 in port 1; 8 MiB memory cards (`.ps2` images) |
-| VIF / VU | VIF0/VIF1 commands, DMA and FIFOs; VU micro-mode interpreter (flag, Q/P and VI pipeline latencies and stalls) run by MSCAL; XGKICK (PATH1) and DIRECT (PATH2) |
-| IPU | Registers, FIFOs, DMA; every command: MPEG-2 decoding (IDEC intra slices to RGB, BDEC macroblocks, VDEC symbols; bit-exact with PCSX2's integer IDCT), CSC/PACK colour conversion, SETIQ/SETVQ/SETTH |
+| EE (R5900) | Recompiler to x86-64, with the interpreter as the reference (`--interpreter`): integer, MMI, COP0, FPU, VU0 macro mode, exceptions and interrupts. The TLB is a fixed mapping |
+| VU0 and VU1 | Micro mode with pipeline timing; VU1 compiled to native code and run on a thread of its own; VIF, XGKICK and DIRECT |
+| GS | Two renderers checked against each other: Vulkan compute (the default), and a software rasterizer. Every pixel format, texturing, fog, depth, alpha and blending. No mipmapping |
+| IOP (R3000A) | Interpreter, DMA, timers, SIF |
+| IPU | Every command, for MPEG-2 video |
+| SPU2 | 48 ADPCM voices, reverb, 48 kHz stereo, heard through the debug server. No SPDIF |
+| Discs | ISO images of CDs and DVDs, dual layer included. No CD audio |
+| Controllers and cards | DualShock 2; memory cards as `.ps2` images or folders, in both slots |
+| Network and hard disk | The expansion bay's network adapter on a user-mode NAT, and its hard disk as a raw image |
+| Tools | Save states, a debug server, an MCP server for AI assistants, an assembler and disassembler, and the Code Designer Script compiler |
 
 ## Building
 
-Requires a stable Rust toolchain (1.85+).
+You need [Rust](https://rustup.rs), a current stable version. The GPU renderer needs a Vulkan driver to run; without one the
+software renderer is used.
 
 ```sh
 cargo build --release
@@ -33,33 +47,25 @@ cargo test --workspace
 
 ## Usage
 
+You need a BIOS dumped from your own console.
+
 ```sh
-ps2 bios <bios.bin> [--steps N] [--trace N]      # boot from the reset vector
-         [--memcard card.ps2]                    # slot 1 card; created if missing, saved on exit
-         [--disc game.iso]                       # insert an ISO disc image
-         [--nvram bios.nvm]                      # MechaCon NVRAM (BIOS settings); see below
-         [--screenshot frame.ppm]                # save the displayed frame on exit
-         [--screenshot-every N]                  # ...and frame-<k>.ppm every N instructions
-         [--press cross@21g,start@25g]           # scripted port 1 taps (headless runs)
-         [--window]                              # live display at console speed, keyboard/virtual controller
-         [--interactive]                         # commands on stdin (run, tap, shot, hot, ...; see repl.rs)
-         [--network]                             # network adapter (DEV9) on a user-mode NAT
-ps2 elf <program.elf> [--bios <bios.bin>]        # bare-metal ELF start
-ps2 bench [--steps N]                            # interpreter throughput (MIPS)
-ps2 bench-gs [--steps FRAMES]                    # GS rasterizer throughput (ns/pixel)
-ps2 bench-math [--steps N]                       # EE maths (COP2, FPU, MMI, divides) throughput (MIPS)
-ps2 bench-vu [--steps RUNS]                      # VU micro-mode throughput (ns/instruction pair)
+ps2 bios bios.bin --disc game.iso --window                 # play a disc in a window
+ps2 bios bios.bin --disc game.iso --window --fast-boot     # straight to the game
+ps2 bios bios.bin --disc game.iso --window --memcard card.ps2 --nvram bios.nvm
+ps2 bios bios.bin --disc game.iso --window --online-server 127.0.0.1
+ps2 elf program.elf --window                               # homebrew, without a BIOS
+ps2 gpus                                                   # the Vulkan devices it can use
+ps2 bench                                                  # speed, in MIPS
 ```
 
-(`cargo run --release -p ps2 -- <args>` during development.)
+- In the window, F1 saves the whole machine to a file (`--state`) and F3 loads it.
+- `--memcard`, `--memcard2` and `--nvram` files are created when missing and saved on exit. A new NVRAM may stop at the
+  BIOS's first-run language screen: go through it once and it is remembered.
+- `--renderer cpu|gpu|auto` and `--gpu <name>` choose how and on what the picture is drawn.
+- `ps2` alone prints every command and option.
 
-A new NVRAM has no language or clock settings, so the BIOS stops at its
-first-run "Select language" screen instead of booting the disc. Pass
-`--nvram` with a configured image (PCSX2 keeps one beside the BIOS dump),
-or go through the setup once with `--window --nvram file.nvm`; the settings
-are saved on exit. Counts accept `_` separators and `k`/`m`/`g` suffixes;
-`--steps` and `run` count EE cycles (one per instruction, plus the idle
-time that is skipped).
+(`cargo run --release -p ps2 -- <args>` during development.)
 
 ### Network
 
@@ -70,6 +76,21 @@ answers DNS (with the host's resolver), ARP and pings, and forwards UDP and
 TCP through host sockets. The gateway address itself reaches the host's
 loopback interface, for servers running on the host. Pings beyond the
 gateway are not forwarded (they would need raw sockets).
+
+`--online-server <ip>` leads the console to the private servers of [PS2Online](https://github.com/FatalityDevelopment/PS2Online)
+instead of the official ones that are gone.
+
+## Code Designer Studio
+
+[Code Designer Studio](https://github.com/FatalityDevelopment/CodeDesignerStudio) is the window for this emulator: the game,
+its code, memory, registers, breakpoints and cheats in one workbench. It starts the emulator by itself and drives it over
+the Console Debug Protocol (gRPC), which it serves only when asked:
+
+```sh
+ps2 bios bios.bin --disc game.iso --debug-server 28100
+```
+
+`ps2 mcp` gives an AI assistant the same debugger as MCP tools (`--readonly` leaves out those that write).
 
 ## Layout
 
@@ -83,14 +104,21 @@ crates/spu2      ps2-spu2 — SPU2 sound processor
 crates/sio2      ps2-sio2 — SIO2 controller/memory card interface
 crates/vu        ps2-vu — vector units (micro mode) and the VIF
 crates/ipu       ps2-ipu — image processing unit (MPEG decoder)
-crates/jit       ps2-jit — native code backend (x86-64); the only crate with unsafe code
+crates/jit       ps2-jit — native code backend (x86-64)
 crates/dev9      ps2-dev9 — DEV9 network adapter (SPEED, SMAP, EEPROM, packet capture) and its ATA hard disk
 crates/net       ps2-net — network backends (user-mode NAT over host sockets)
+crates/gpu       ps2-gpu — the GS on the GPU (Vulkan compute)
+crates/cds       ps2-cds — Code Designer Script compiler
+crates/state     ps2-state — save states
+crates/debug     ps2-debug — debugger engine; crates/debug-server serves it, crates/mcp gives it to AI assistants
 crates/frontend  ps2 — command-line frontend
 scripts/         bench-ab.sh — A/B performance (wall clock or --icount)
                  sample-profile.py — sampling profiler for Windows
 .claude/    AI assistant skills describing architecture and conventions
 ```
+
+[docs/gpu-renderer.md](docs/gpu-renderer.md) describes the GPU renderer, and
+[docs/remaining-work.md](docs/remaining-work.md) what is left to do.
 
 ## Legal
 
