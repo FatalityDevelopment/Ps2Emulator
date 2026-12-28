@@ -18,8 +18,10 @@ pub(crate) struct SetPatchArgs {
     /// Its name (setting the same name again replaces it).
     pub(crate) name: String,
     /// Raw (decrypted) PS2 cheat codes, `AAAAAAAA VVVVVVVV` per line:
-    /// 0/1/2 writes, 3 increments, 4 serial writes, B timers, C/D/E
-    /// compares.
+    /// 0/1/2 writes, 3 increments, 4 serial writes, 5 copies, 6 pointer
+    /// writes, 7 bitwise, B timers, C/D compares (guarding the rest of the
+    /// cheat), E compares (guarding the next lines), F0/F1/F2 IOP RAM
+    /// writes. A name or blank line starts the next cheat.
     pub(crate) codes: String,
     /// Apply it (default true).
     pub(crate) enabled: Option<bool>,

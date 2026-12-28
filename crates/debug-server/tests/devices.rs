@@ -46,13 +46,18 @@ fn patches_hold_values_against_the_game() {
 
         let set = proto::SetPatchRequest {
             name: "Infinite health".into(),
-            codes: "Infinite health\n20030000 000003E7\n70000000 00000000\n".into(),
+            codes: "Infinite health\n20030000 000003E7\nF21F0000 DEADBEEF\n80000000 00000000\n"
+                .into(),
             enabled: true,
         };
         let info = patches.set(set).await.unwrap().into_inner();
-        assert_eq!((info.rows, info.errors.len()), (1, 1), "{info:?}");
+        assert_eq!((info.rows, info.errors.len()), (2, 1), "{info:?}");
         wait_fields(&channel, 2).await;
         assert_eq!(word(&mut memory, 0x30000).await, 999);
+        let iop =
+            proto::ReadRequest { space: AddressSpace::IopRam.into(), offset: 0x1f_0000, length: 4 };
+        let data = memory.read(iop).await.unwrap().into_inner().data;
+        assert_eq!(data, 0xdead_beef_u32.to_le_bytes(), "F2 writes IOP RAM");
 
         // The "game" writes; the patch writes back the next field.
         let write = proto::WriteRequest {

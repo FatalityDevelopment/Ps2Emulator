@@ -302,9 +302,11 @@ Stage 7 as built so far (patches and pads):
 - **`crates/debug` `patch`:** raw (decrypted) PS2 cheat codes, translated
   and run as Code Designer's cheat engine does (its `RawCodeTranslator`
   and the MIPS engine it injects): constant writes (0, 1, 2), increments
-  and decrements (3), serial writes (4), the timer (B) and compares that
-  guard the lines after them (C, D, E, unsigned); hook and master codes
-  (9, F) are not needed and ignored. The emulator applies enabled patches
+  and decrements (3), serial writes (4), copies (5), pointer writes (6),
+  bitwise operations (7), the timer (B), compares that guard the rest of
+  their cheat (C, D) or the lines after them (E), all unsigned, and writes
+  to IOP RAM (F0, F1, F2); hook codes (9, other F codes) are not needed
+  and ignored. The emulator applies enabled patches
   at the start of every field through the bus (so patched code is
   recompiled), with nothing injected into or hooked in the game.
 - **Pads:** clients hold buttons and sticks on a port, or press them for

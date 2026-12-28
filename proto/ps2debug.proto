@@ -1313,9 +1313,10 @@ message StackWalkReply {
 // Raw PS2 cheat codes (decrypted: AAAAAAAA VVVVVVVV lines) the emulator
 // applies itself at the start of every field, as Code Designer's injected
 // cheat engine would, with no hook in the game: constant writes (types 0,
-// 1, 2), increments (3), serial writes (4), the timer (B) and compares
-// guarding the lines after them (C, D, E). Hook and master codes (9, F)
-// are ignored.
+// 1, 2), increments (3), serial writes (4), copies (5), pointer writes
+// (6), bitwise operations (7), the timer (B), compares guarding the rest
+// of their cheat (C, D) or the lines after them (E), and writes to IOP
+// RAM (F0, F1, F2). Hook codes (9, other F codes) are ignored.
 service Patches {
   // Adds a patch, or replaces the one with its name.
   rpc Set(SetPatchRequest) returns (PatchInfo);
